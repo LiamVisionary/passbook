@@ -88,6 +88,66 @@ def test_the_pipe_is_restricted_to_this_user():
         passbook_pipe._kernel32.LocalFree(descriptor)
 
 
+@pytest.mark.skipif(not WINDOWS, reason="pipe ownership is a Windows concern")
+def test_a_second_server_cannot_join_a_name_that_is_already_held():
+    """Pipe names are machine-wide and this one can be worked out by anybody, so
+    whoever creates it first owns it. Without FILE_FLAG_FIRST_PIPE_INSTANCE a
+    broker starting second would quietly add itself to a stranger's pipe, and
+    the stranger's instances would go on answering clients."""
+    import passbook_pipe
+
+    name = passbook_pipe.pipe_name(REPO / "held-first")
+    first = passbook_pipe.PipeServer(name)
+    try:
+        with pytest.raises(PermissionError):
+            passbook_pipe.PipeServer(name)
+    finally:
+        first.close()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="pipe ownership is a Windows concern")
+def test_a_client_can_tell_its_own_broker_from_somebody_elses():
+    """What the client checks before it writes anything, against a real pipe:
+    the owner the system recorded is this account (or one that outranks it)."""
+    import threading
+
+    import passbook_pipe
+
+    name = passbook_pipe.pipe_name(REPO / "owned-by-us")
+    server = passbook_pipe.PipeServer(name)
+    accepted = []
+    waiter = threading.Thread(target=lambda: accepted.append(server.accept()), daemon=True)
+    waiter.start()
+    try:
+        client = passbook_pipe.connect(name, 5.0)
+        try:
+            owner = passbook_pipe.owner_sid(client._handle)
+            assert owner == passbook_pipe.current_user_sid() or owner in passbook_pipe._TRUSTED_OWNERS
+            assert passbook_pipe._is_ours(client._handle)
+        finally:
+            client.close()
+        waiter.join(5)
+    finally:
+        for connection in accepted:
+            connection.close()
+        server.close()
+
+
+def test_the_client_checks_whose_pipe_it_is_before_it_writes():
+    """Read from the source so it holds on every platform's CI, as the timeout
+    test below does: the first thing a client writes can be a vault password,
+    so the owner check has to sit between opening the pipe and handing it back,
+    and the open has to stop the server acting as this user."""
+    source = (Path(__file__).resolve().parents[1] / "src" / "passbook_pipe.py").read_text()
+    dial = source[source.index("def connect("):]
+    opened = dial.index("CreateFileW(")
+    checked = dial.index("_is_ours(handle)")
+    handed = dial.index("PipeConnection(handle, server_side=False)")
+    assert opened < checked < handed
+    assert "SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION" in dial[opened:checked]
+    assert "FILE_FLAG_FIRST_PIPE_INSTANCE if first" in source
+
+
 # ── the detach ─────────────────────────────────────────────────────────────
 
 

@@ -52,13 +52,23 @@ PIPE_READMODE_BYTE = 0x00000000
 PIPE_WAIT = 0x00000000
 PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
+# Asked for on the first instance a server makes: "fail unless nobody holds this
+# name yet". Without it CreateNamedPipe quietly adds an instance to a pipe some
+# other process made first, and that process's instances keep answering clients.
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
+# How much of this client the server may borrow. Without these two a pipe
+# server may act as the user who connected to it; with them it may only learn
+# who that user is. The broker never impersonates, so nothing is lost.
+SECURITY_SQOS_PRESENT = 0x00100000
+SECURITY_IDENTIFICATION = 0x00010000
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 ERROR_FILE_NOT_FOUND = 2
+ERROR_ACCESS_DENIED = 5
 ERROR_BROKEN_PIPE = 109
 ERROR_PIPE_BUSY = 231
 ERROR_NO_DATA = 232
@@ -66,6 +76,13 @@ ERROR_PIPE_NOT_CONNECTED = 233
 ERROR_PIPE_CONNECTED = 535
 
 SDDL_REVISION_1 = 1
+SE_KERNEL_OBJECT = 6
+OWNER_SECURITY_INFORMATION = 0x00000001
+# Owners a pipe may have besides this user and still be this user's broker: a
+# broker started from an elevated prompt is owned by the Administrators group,
+# and one run as a service by SYSTEM. Either could already read this account's
+# files, so accepting them gives away nothing a stranger's pipe would.
+_TRUSTED_OWNERS = ("S-1-5-18", "S-1-5-32-544")
 TOKEN_QUERY = 0x0008
 # The TOKEN_INFORMATION_CLASS value, kept out of the way of the structure of
 # the same name below -- defining the class second silently replaced this, and
@@ -138,6 +155,12 @@ def _declare() -> None:
         ctypes.POINTER(wintypes.DWORD)]
     a.ConvertSidToStringSidW.restype = wintypes.BOOL
     a.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+    a.GetSecurityInfo.restype = wintypes.DWORD
+    a.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
     a.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
     a.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
@@ -202,6 +225,52 @@ def current_user_sid() -> str:
             _kernel32.LocalFree(text)
     finally:
         _kernel32.CloseHandle(token)
+
+
+def owner_sid(handle: int) -> str:
+    """Which account owns the pipe this handle is open on, as an SDDL string.
+
+    The owner is set by the system from the token of whoever created the pipe,
+    and naming somebody else as owner takes a privilege an ordinary account
+    does not have. So it says who is on the other end in a way that the other
+    end cannot choose.
+    """
+    owner = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    failed = _advapi32.GetSecurityInfo(
+        wintypes.HANDLE(handle), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+        ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+    if failed:
+        raise OSError(f"GetSecurityInfo failed (Windows error {failed})")
+    try:
+        text = wintypes.LPWSTR()
+        if not _advapi32.ConvertSidToStringSidW(owner, ctypes.byref(text)):
+            raise _fail("ConvertSidToStringSid")
+        try:
+            return str(text.value)
+        finally:
+            _kernel32.LocalFree(text)
+    finally:
+        _kernel32.LocalFree(descriptor)
+
+
+def _is_ours(handle: int) -> bool:
+    """Is the pipe on this handle one this account's broker could have made?
+
+    A pipe name is one machine-wide namespace and this one can be worked out by
+    anybody: it is a digest of the store's path and the user's SID, neither of
+    which is secret. So another account on the machine can create it first,
+    while no broker is running, and wait. The next `passbook signin` would then
+    write the vault password to that account's process.
+
+    Anything that cannot be answered is "no": a pipe whose owner will not be
+    read is not one to send a password to.
+    """
+    try:
+        owner = owner_sid(handle)
+        return owner == current_user_sid() or owner in _TRUSTED_OWNERS
+    except OSError:
+        return False
 
 
 def _security_attributes() -> tuple[SECURITY_ATTRIBUTES, ctypes.c_void_p]:
@@ -346,28 +415,53 @@ class PipeServer:
         self._name = name
         self._lock = threading.Lock()
         self._closed = False
-        self._pending = self._instance()
+        self._pending = self._first_instance()
 
     @property
     def name(self) -> str:
         return self._name
 
-    def _instance(self) -> int:
+    def _first_instance(self) -> int:
+        """Take the name, or refuse to start if somebody else already holds it.
+
+        A broker that has just stopped can still be closing its last instance,
+        so "already held" is waited out for a moment before it is believed.
+        After that it is not a race: another process owns this broker's name,
+        and joining it would leave that process answering some of the clients.
+        """
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                return self._instance(first=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) != ERROR_ACCESS_DENIED:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise PermissionError(
+                        "another process already holds the pipe PassBook listens on") from None
+                time.sleep(0.05)
+
+    def _instance(self, *, first: bool = False) -> int:
         attributes, descriptor = _security_attributes()
         try:
             handle = _kernel32.CreateNamedPipeW(
                 self._name,
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | (FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0),
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 _BUFFER_BYTES, _BUFFER_BYTES,
                 0,
                 ctypes.byref(attributes),
             )
+            # Read now: the LocalFree below is another call, and the reason
+            # this one failed is what `_first_instance` decides on.
+            code = _last_error()
         finally:
             _kernel32.LocalFree(descriptor)
         if handle == INVALID_HANDLE_VALUE or handle is None:
-            raise _fail("CreateNamedPipe")
+            error = OSError(f"CreateNamedPipe failed (Windows error {code})")
+            error.winerror = code
+            raise error
         return handle
 
     def settimeout(self, seconds: float | None) -> None:
@@ -457,8 +551,15 @@ def connect(name: str, timeout: float | None) -> PipeConnection:
     deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
     while True:
         handle = _kernel32.CreateFileW(
-            name, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+            name, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, None)
         if handle not in (INVALID_HANDLE_VALUE, None):
+            if not _is_ours(handle):
+                # Before a single byte is written: the first thing a client
+                # sends can be a vault password.
+                _kernel32.CloseHandle(wintypes.HANDLE(handle))
+                raise PermissionError(
+                    "the pipe PassBook listens on belongs to another account, so nothing was sent to it")
             connection = PipeConnection(handle, server_side=False)
             connection.settimeout(timeout)
             return connection

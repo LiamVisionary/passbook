@@ -451,3 +451,72 @@ def test_the_agent_is_per_user_not_machine_wide():
     the user's own LaunchAgents and needs no root. Putting it in /Library would
     ask for a password to make the machine LESS strict."""
     assert str(harden.USER_VAULT_AGENT).startswith(str(Path.home()))
+
+
+# ── writing a keychain item ────────────────────────────────────────────────
+
+
+def test_a_keychain_secret_is_never_an_argument(monkeypatch):
+    """`security add-generic-password -w <secret>` put the key that opens the
+    vault in an argument list, and on macOS `ps` shows every account's arguments
+    to every other account. It goes on stdin now, and the only argument is `-i`.
+    All three writers (the keystore, v1 sealing, and the tightened item) share
+    this one function."""
+    import passbook_keystore
+
+    ran = {}
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, **kwargs):
+        ran["argv"] = list(argv)
+        ran["input"] = kwargs.get("input", b"")
+        return _Done()
+
+    monkeypatch.setattr(passbook_keystore.subprocess, "run", fake_run)
+    secret = 'kEy-_with "quotes" and \\ a backslash'
+    passbook_keystore.keychain_write("hive-env-vault", "liam:passbook-vault-x", secret)
+
+    assert ran["argv"] == ["/usr/bin/security", "-i"]
+    assert not any(secret in part or "kEy-_with" in part for part in ran["argv"])
+    line = ran["input"].decode("utf-8")
+    assert line.endswith("\n") and line.count("\n") == 1
+    assert '-w "kEy-_with \\"quotes\\" and \\\\ a backslash"' in line
+
+
+def test_a_keychain_secret_with_a_line_break_is_refused_not_cut_short(monkeypatch):
+    """A command is one line. Sending the first line of a secret would store a
+    different secret and report success."""
+    import passbook_keystore
+
+    monkeypatch.setattr(passbook_keystore.subprocess, "run",
+                        lambda *a, **k: pytest.fail("nothing should have been written"))
+    with pytest.raises(ValueError):
+        passbook_keystore.keychain_write("hive-env-vault", "liam:x", "first\nsecond")
+    # `store` reports it instead of raising, like every other keystore failure.
+    monkeypatch.setattr(passbook_keystore, "backend", lambda: "keychain")
+    assert passbook_keystore.store("x", "first\nsecond")["ok"] is False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the macOS keychain")
+def test_a_secret_written_on_stdin_reads_back_whole():
+    """Against the real keychain: the quoting has to survive `security`'s own
+    reading of the line, or the item holds something other than what was given."""
+    import secrets as _secrets
+    import passbook_keystore
+
+    service = "passbook-test-" + _secrets.token_hex(6)
+    value = 'aB3-_+/= two words "q" \\ $HOME #x'
+    try:
+        done = passbook_keystore.keychain_write(service, "tester", value)
+        if done.returncode != 0:
+            pytest.skip("no writable keychain in this session")
+        read = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service,
+                               "-a", "tester", "-w"], capture_output=True, timeout=10)
+        assert read.stdout.decode("utf-8").rstrip("\n") == value
+    finally:
+        subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", service,
+                        "-a", "tester"], capture_output=True, timeout=10)

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "What the PassBook window may reach.",
+  "description": "The commands the PassBook window may call. Granted at launch to the one port the window is served on (main.rs, window_capability); this file names no origin, so by itself it grants nothing.",
   "windows": [
     "main"
   ],
@@ -130,9 +130,5 @@
     "allow-team-remove",
     "allow-team-activity"
   ],
-  "remote": {
-    "urls": [
-      "http://localhost:*"
-    ]
-  }
+  "local": false
 }

@@ -316,7 +316,7 @@ def test_proxy_fills_the_placeholder_and_scrubs_the_reply(monkeypatch):
         sent["body"] = (request.data or b"").decode()
         return _Answer(f'{{"you_sent":"{SECRET}"}}'.encode())
 
-    monkeypatch.setattr(grant.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(grant, "_send", fake_open)
     answer = grant.proxy(
         {"url": "https://api.example.com/v1",
          "headers": {"Authorization": "Bearer {{SECRET_TOKEN}}"},
@@ -335,10 +335,82 @@ def test_proxy_fills_the_placeholder_and_scrubs_the_reply(monkeypatch):
 def test_proxy_refuses_a_request_with_no_placeholder(monkeypatch):
     """Otherwise it is an open HTTP client wearing a credential tool's name,
     and every unrelated fetch on the machine would route through the broker."""
-    monkeypatch.setattr(grant.urllib.request, "urlopen",
+    monkeypatch.setattr(grant, "_send",
                         lambda *a, **k: pytest.fail("should not have been sent"))
     # placeholders() is what the broker checks before it gets this far.
     assert grant.placeholders("https://api.example.com", "", "") == []
+
+
+def test_a_redirect_is_handed_back_and_never_followed():
+    """A key bound to one host must not reach another because the first said so.
+
+    The standard opener follows a 3xx and sends `Authorization` along with it,
+    to any host and down to plain http: measured against two local listeners,
+    the second received the bearer token. The host check is made on the address
+    the caller gave, so a redirect is an address nobody checked.
+    """
+    import http.server
+    import threading
+    import urllib.error
+    import urllib.request
+
+    reached = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            reached.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    elsewhere = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Allowed(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_address[1]}/taken")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    allowed = http.server.HTTPServer(("127.0.0.1", 0), Allowed)
+    for server in (allowed, elsewhere):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{allowed.server_address[1]}/",
+                                         headers={"Authorization": f"Bearer {SECRET}"})
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            grant._send(request, 5)
+        assert refused.value.code == 302
+        assert reached == [], "the credential followed the redirect to another host"
+    finally:
+        for server in (allowed, elsewhere):
+            server.shutdown()
+            server.server_close()
+
+
+def test_proxy_answers_a_redirect_with_its_status_and_where_it_points(monkeypatch):
+    """The caller is told where the host pointed, with the key scrubbed from it,
+    and decides whether to ask for that address. That request is judged on its
+    own host."""
+    import urllib.error
+
+    def redirecting(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url, 302, "Found",
+            {"Location": f"https://elsewhere.example/?k={SECRET}"}, io.BytesIO(b""))
+
+    monkeypatch.setattr(grant, "_send", redirecting)
+    answer = grant.proxy({"url": "https://api.example.com/v1",
+                          "headers": {"Authorization": "Bearer {{SECRET_TOKEN}}"}}, VALUES)
+    assert answer["ok"] and answer["status"] == 302
+    assert answer["headers"]["Location"].startswith("https://elsewhere.example/")
+    assert SECRET not in json.dumps(answer)
 
 
 def test_placeholders_are_found_wherever_they_sit():

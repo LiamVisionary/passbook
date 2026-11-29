@@ -4,6 +4,43 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Five ways a key or the window could be reached by somebody else, closed
+
+Liam, 2026-11-29, asking for the code to be vetted: "we have to make sure that there is no possible way that any data
+can be taken or stolen". The review found nine things. These are the five that needed no decision from him. Nothing
+here changes what a person sees or does.
+
+- **The window can no longer be answered by another program.** The window opens `http://localhost:17817`, and
+  `localhost` is two addresses. PassBook held `127.0.0.1` and not `::1`, which is the one a page loader tries first
+  (measured: curl, Python and Apple's URLSession, ten times in ten). Any program on the machine, another account's or
+  a container's included, could hold `[::1]:17817` and have its page drawn in the PassBook window, with every command
+  the window may call and a sign-in form that looked like ours. PassBook now takes a port only when it holds both
+  addresses. Checked by running the app beside a listener on `::1`: the app moved to the next port and the listener
+  was never asked for anything.
+- **Commands are granted to the window's own port.** The grant was `http://localhost:*`: any page on any local port,
+  had it ever been loaded in the window. It is made at launch now, for the one port in use, and the window refuses to
+  go to any other address.
+- **The window's page says what may run in it.** A Content-Security-Policy: only PassBook's own scripts run, and the
+  page can load from and talk to nothing but itself. No text drawn in the window was found to run as script; this is
+  for the day one does.
+- **`proxy_request` no longer follows a redirect.** A key is bound to the hosts its owner named, and that was checked
+  on the address the caller gave. A redirect from that host then carried the same `Authorization` header to wherever
+  it pointed, plain http included. The redirect now comes back as its status and `Location`, as the standard already
+  required of `--capture`.
+- **A key for the macOS keychain is no longer an argument.** `security add-generic-password -w <key>` showed the key
+  that opens the vault to every account on the machine through `ps` while it ran. It goes on stdin (`security -i`),
+  for the device factor, standing access and the old v1 sealing key alike.
+- **Windows: PassBook checks whose pipe it is talking to.** A pipe's name can be worked out by anyone and is shared by
+  the whole machine, so another account could create it first and be sent the vault password at the next sign-in. The
+  broker now refuses to start on a name somebody else holds, and a client checks the pipe's owner before it writes
+  anything, and no longer lets the other end act as it.
+- **The app's Python cache is private, and it will not run a command line another account could have replaced.** On
+  Linux the cache was in `/tmp`, where another account could leave compiled code for the app to run. It is under
+  `~/.cache/passbook` now, closed to everyone else.
+
+Not fixed by this, and still true: a program running as you can replace your own `~/.local/bin/passbook`, which the
+window pipes the vault password to. Closing that means the app carrying its own runtime on every platform.
+
 ## [1.10.31] — 2026-11-27
 
 ### Who's working? lines up, whatever the workspaces are called

@@ -251,7 +251,9 @@ An implementation that offers this must hold to all of:
    given, and may not obtain anything beyond the key set it was started with
 5. a key may be bound to the commands it may enter and the hosts it may be sent
    to; where no host is bound, sending it to one is refused rather than allowed,
-   because an unbound outbound path is an exfiltration primitive
+   because an unbound outbound path is an exfiltration primitive. A redirect
+   from a bound host is returned to the caller and never followed: it names a
+   host nobody checked, and following it would carry the key there
 6. using a key is recorded distinctly from reading one — a record that said
    `read` would assert the single thing that did not happen
 7. neither the record nor any status surface may echo a value back, including

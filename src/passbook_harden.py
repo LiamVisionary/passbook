@@ -571,6 +571,11 @@ def require_keychain_prompt(*, service: str = KEYCHAIN_SERVICE) -> dict[str, Any
         # delete a working device factor and write back nothing.
         return {"ok": False,
                 "why": "could not read the existing item, so it was left alone"}
+    if any(mark in secret + account for mark in ("\n", "\r", "\0")):
+        # Checked before the delete, for the same reason as above: the write
+        # below is one line on stdin and would refuse this after the item is gone.
+        return {"ok": False,
+                "why": "the existing item spans more than one line, so it was left alone"}
 
     try:
         subprocess.run(["/usr/bin/security", "delete-generic-password",
@@ -578,9 +583,13 @@ def require_keychain_prompt(*, service: str = KEYCHAIN_SERVICE) -> dict[str, Any
                        capture_output=True, timeout=10, check=True)
         # No -T at all: an empty trusted-application list, so every reader is
         # asked. -U updates in place if anything raced us to recreate it.
-        subprocess.run(["/usr/bin/security", "add-generic-password", "-U",
-                        "-s", service, "-a", account, "-w", secret],
-                       capture_output=True, timeout=10, check=True)
+        # The secret goes on stdin: an argument is readable by every account
+        # on the machine through `ps` (passbook_keystore.keychain_write).
+        import passbook_keystore
+
+        written = passbook_keystore.keychain_write(service, account, secret)
+        if written.returncode != 0:
+            raise subprocess.CalledProcessError(written.returncode, "security", stderr=written.stderr)
     except subprocess.CalledProcessError as error:
         return {"ok": False,
                 "why": f"security failed: {(error.stderr or b'').decode()[:160]}"}

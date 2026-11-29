@@ -87,11 +87,35 @@ def describe() -> str:
 # ── macOS ──────────────────────────────────────────────────────────────────
 
 
+def _security_word(text: str) -> str:
+    """One argument, quoted the way `security -i` reads a command line."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def keychain_write(service: str, account: str, secret: str, *,
+                   timeout: float = _TIMEOUT) -> "subprocess.CompletedProcess[bytes]":
+    """Add or replace a generic-password item, with the secret on stdin.
+
+    `security add-generic-password -w <secret>` puts the secret in an argument
+    list, and on macOS `ps` shows every account's argument lists to every other
+    account. What is stored here is a key that opens the vault, so for as long
+    as that command ran, anybody logged in to the machine could read it.
+
+    `security -i` reads its commands from stdin instead, so the only thing in
+    the argument list is `-i`. The exit status is the command's own (measured:
+    44 for an item that is not there), and a value containing a line break is
+    refused rather than cut short, because a command is one line.
+    """
+    if any(mark in text for text in (service, account, secret) for mark in ("\n", "\r", "\0")):
+        raise ValueError("a keychain item cannot hold a line break")
+    line = ("add-generic-password -U -s {} -a {} -w {}\n"
+            .format(_security_word(service), _security_word(account), _security_word(secret)))
+    return subprocess.run(["/usr/bin/security", "-i"], input=line.encode("utf-8"),
+                          check=False, capture_output=True, timeout=timeout)
+
+
 def _keychain_store(name: str, value: str) -> dict[str, Any]:
-    done = subprocess.run(
-        ["/usr/bin/security", "add-generic-password", "-U",
-         "-s", SERVICE, "-a", f"{_account()}:{name}", "-w", value],
-        check=False, capture_output=True, timeout=_TIMEOUT)
+    done = keychain_write(SERVICE, f"{_account()}:{name}", value)
     if done.returncode != 0:
         return {"ok": False, "backend": "keychain", "detail": "the keychain refused the item"}
     return {"ok": True, "backend": "keychain", "detail": "stored in the macOS keychain"}

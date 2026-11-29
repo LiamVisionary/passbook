@@ -102,11 +102,10 @@ def _key(*, create: bool = True) -> bytes:
         raise RuntimeError("The hive env sealing key is not in this machine's keychain")
 
     created = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
-    written = subprocess.run(
-        ["/usr/bin/security", "add-generic-password", "-U",
-         "-s", KEYCHAIN_SERVICE, "-a", account, "-w", created],
-        check=False, capture_output=True, timeout=10,
-    )
+    # On stdin, never as an argument: `ps` shows other accounts' arguments.
+    import passbook_keystore
+
+    written = passbook_keystore.keychain_write(KEYCHAIN_SERVICE, account, created)
     if written.returncode != 0:
         raise RuntimeError("Could not store the hive env sealing key in the keychain")
     return _decode_key(created)

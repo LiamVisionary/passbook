@@ -751,6 +751,38 @@ def placeholders(*texts: str) -> list[str]:
     return sorted(set(found))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer for the caller, never an instruction to us.
+
+    The standard opener follows a 3xx and sends the same headers to wherever it
+    points, `Authorization` included, on any host and down to plain http. A key
+    is bound to the hosts its owner named (`host_allowed`), and that check is
+    made on the address the caller gave. Following a redirect would send the key
+    to an address nobody checked: any allowed host with a redirect on it would
+    carry the key to whichever host it names.
+
+    So the redirect is not followed. Declining it makes the opener raise the
+    3xx as an `HTTPError`, which `proxy` already returns as a status with its
+    headers, `Location` among them. The caller may ask again for that address,
+    and that request is decided on its own host. The same rule the capture
+    proxy keeps (docs/SPEC.md, "Standing in for a credential", rule 7).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+_OPENER: urllib.request.OpenerDirector | None = None
+
+
+def _send(request: urllib.request.Request, timeout: float):
+    """Open one request without following a redirect. The seam the tests replace."""
+    global _OPENER
+    if _OPENER is None:
+        _OPENER = urllib.request.build_opener(_NoRedirect)
+    return _OPENER.open(request, timeout=timeout)  # noqa: S310 — the caller checked the scheme
+
+
 def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
           timeout: float = 30.0) -> dict[str, Any]:
     """Make one HTTP request with credentials filled in, and return the reply.
@@ -762,6 +794,8 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
     The response is redacted too. An API that echoes your key back — and several
     do, in an error message about it — would otherwise hand it straight to the
     caller through the reply body.
+
+    A redirect comes back as its 3xx status and is not followed (`_NoRedirect`).
     """
     url = str(spec.get("url") or "").strip()
     if not url:
@@ -795,7 +829,7 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
         url_filled, method=method, headers=headers,
         data=body_filled.encode("utf-8") if body_filled else None)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as answer:  # noqa: S310
+        with _send(request, timeout) as answer:
             status = answer.status
             payload = answer.read(MAX_OUTPUT + 1)
             got = dict(answer.headers)

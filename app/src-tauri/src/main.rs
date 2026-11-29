@@ -59,6 +59,50 @@ fn home() -> Option<PathBuf> {
     None
 }
 
+/// Could another account on this machine have written this program?
+///
+/// The window pipes the vault password to the CLI it finds, so a CLI somebody
+/// else could replace is somebody else's keyboard. A file is passed over when
+/// it (after following links) or the folder it sits in belongs to a third
+/// account, or can be written by everyone. Owned by this account or by root is
+/// the ordinary case and is taken.
+///
+/// This is about OTHER accounts. A program running as this account can replace
+/// this account's own files, and nothing here claims otherwise.
+#[cfg(unix)]
+fn others_could_have_written(program: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let me = my_uid();
+    let foreign = |at: &Path, is_folder: bool| match std::fs::metadata(at) {
+        Ok(found) => {
+            let owner = found.uid();
+            // A sticky folder (/tmp) lets everyone add files and nobody replace
+            // another's, so there it is the file's own owner that decides.
+            let open = found.mode() & 0o002 != 0 && !(is_folder && found.mode() & 0o1000 != 0);
+            (owner != me && owner != 0) || open
+        }
+        Err(_) => true,
+    };
+    let resolved = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    foreign(&resolved, false) || resolved.parent().is_some_and(|folder| foreign(folder, true))
+}
+
+#[cfg(not(unix))]
+fn others_could_have_written(_program: &Path) -> bool {
+    false
+}
+
+/// The account this process runs as.
+#[cfg(unix)]
+fn my_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes nothing, cannot fail and touches no memory.
+    unsafe { geteuid() }
+}
+
 /// The first entry on PATH that names an executable file.
 ///
 /// `Command::new("passbook")` defers this to spawn time, which is fine when
@@ -82,7 +126,7 @@ fn on_path(program: &str) -> Option<PathBuf> {
     for directory in std::env::split_paths(&path) {
         for suffix in &suffixes {
             let candidate = directory.join(format!("{program}{suffix}"));
-            if candidate.is_file() {
+            if candidate.is_file() && !others_could_have_written(&candidate) {
                 return Some(candidate);
             }
         }
@@ -117,6 +161,41 @@ fn bundled_python(resources: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Where Python may keep compiled copies of the bundled modules.
+///
+/// Python runs what it finds there without asking who put it there: a compiled
+/// file whose header matches the source's size and time is loaded as that
+/// source. This was `<temp>/passbook-pycache`, and on Linux `<temp>` is `/tmp`,
+/// which every account can write to. Another account could make that folder
+/// first and leave a compiled `passbook_cli` in it, and it would run as whoever
+/// next opened this app, holding their vault password.
+///
+/// So the folder is under this account's own home, made for this account only,
+/// and used only if it is still this account's and closed to everyone else.
+/// (macOS and Windows hand each account its own temp folder, so this changes
+/// where the cache is there, not who could reach it.)
+fn pycache() -> Option<PathBuf> {
+    let folder = home()?.join(".cache").join("passbook").join("pycache");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder);
+        // `symlink_metadata`: a link planted where the folder should be is not the folder.
+        let found = std::fs::symlink_metadata(&folder).ok()?;
+        if !found.is_dir() || found.uid() != my_uid() {
+            return None;
+        }
+        if found.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).ok()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&folder).ok()?;
+    }
+    Some(folder)
+}
+
 /// The copy of the CLI carried inside this app, if it is there and runnable.
 fn bundled_command() -> Option<Command> {
     let resources = RESOURCES.get()?;
@@ -132,7 +211,12 @@ fn bundled_command() -> Option<Command> {
     // Program Files, and on macOS is sealed by the notarised signature, which
     // Gatekeeper then rejects on a later launch. Somewhere else, then: still
     // cached, so the window is not recompiling three thousand lines per click.
-    command.env("PYTHONPYCACHEPREFIX", std::env::temp_dir().join("passbook-pycache"));
+    match pycache() {
+        Some(folder) => command.env("PYTHONPYCACHEPREFIX", folder),
+        // Nowhere private to keep one: compile each time instead of trusting
+        // a folder somebody else could fill.
+        None => command.env("PYTHONDONTWRITEBYTECODE", "1"),
+    };
     Some(command)
 }
 
@@ -147,7 +231,7 @@ fn passbook_command() -> Command {
         return Command::new(explicit);
     }
     if let Some(installed) = home().map(|home| home.join(".local/bin/passbook")) {
-        if installed.is_file() {
+        if installed.is_file() && !others_could_have_written(&installed) {
             return Command::new(installed);
         }
     }
@@ -282,7 +366,16 @@ fn unlock(duration: String, reason: String) -> Result<Value, String> {
 }
 
 #[tauri::command(async)]
-fn lock() -> Result<Value, String> {
+fn lock(id: Option<String>) -> Result<Value, String> {
+    // One grant, when the row it was pressed on names it: ending "Claude Code may
+    // use this key for a month" must not also end everything else that is open.
+    if let Some(id) = id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() > 32 {
+            return Err("That is not something PassBook can end.".into());
+        }
+        run(&["lock", id])?;
+        return state();
+    }
     // Whatever is on screen was decrypted before the lock and would outlive it
     // by up to the hold. A lock that leaves a readable value behind it is the
     // kind of thing this app has already been wrong about once: the sidebar
@@ -292,9 +385,36 @@ fn lock() -> Result<Value, String> {
     state()
 }
 
+/// Whether an approval lasts long enough that it should take a person, not a click.
+///
+/// Once, or an hour, is answered with one press: it is the common answer and it
+/// ends by itself. A week, a month, or until ended keeps working long after the
+/// window is closed, so where this device can verify its owner it does.
+fn is_standing_grant(remember: &str) -> bool {
+    !matches!(remember.trim(), "" | "15m" | "1h")
+}
+
+/// What Touch ID says it is for. The system puts "PassBook is trying to" in front.
+fn approval_prompt(asking: Option<&str>) -> String {
+    let said: String = asking
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    if said.trim().is_empty() { "allow this use of a key".to_string() } else { said.trim().to_string() }
+}
+
 #[tauri::command(async)]
-fn resolve(id: String, approve: bool, remember: String) -> Result<Value, String> {
-    let mut args = vec!["approve", id.as_str()];
+async fn resolve(id: String, approve: bool, remember: String, asking: Option<String>) -> Result<Value, String> {
+    if approve && is_standing_grant(&remember) && passbook_biometric::status().available {
+        let prompt = approval_prompt(asking.as_deref());
+        tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
+            .await
+            .map_err(|error| format!("Could not wait for {error}"))??;
+    }
+    // `--by window` is recorded beside the answer, so the record says where it was given.
+    let mut args = vec!["approve", id.as_str(), "--by", "PassBook window"];
     if !approve {
         args.push("--deny");
     } else if !remember.is_empty() {
@@ -2783,6 +2903,109 @@ fn key_history(name: String) -> Result<Value, String> {
     run_json(&["history", name.trim(), "--json", "--limit", "60"])
 }
 
+/// The window's capability, for the one origin it is served from.
+///
+/// `capabilities/default.json` is the list of commands, generated by
+/// scripts/sync-permissions.py and checked by the tests. It names no origin and
+/// is marked `"local": false`, so on its own it grants nothing to anything.
+/// This is that list, granted to `http://localhost:<port>` for the port this
+/// launch is really served on.
+fn window_capability(port: u16) -> Result<String, String> {
+    let mut capability: Value = serde_json::from_str(include_str!("../capabilities/default.json"))
+        .map_err(|error| format!("the window's capability could not be read: {error}"))?;
+    let fields = capability.as_object_mut().ok_or("the window's capability is not an object")?;
+    fields.remove("$schema");
+    fields.insert("identifier".into(), "main-window".into());
+    fields.insert("local".into(), false.into());
+    fields.insert("remote".into(), serde_json::json!({ "urls": [format!("http://localhost:{port}")] }));
+    Ok(capability.to_string())
+}
+
+/// Is `to` the page this window is served from?
+fn is_own_page(to: &tauri::Url, port: u16) -> bool {
+    to.scheme() == "http" && to.host_str() == Some("localhost") && to.port() == Some(port)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_granted_to_the_windows_own_port_and_nowhere_else() {
+        let made: Value = serde_json::from_str(&window_capability(17817).expect("a capability")).expect("json");
+        assert_eq!(made["remote"]["urls"], serde_json::json!(["http://localhost:17817"]));
+        assert_eq!(made["local"], false);
+        assert_eq!(made["windows"], serde_json::json!(["main"]));
+        assert!(made["permissions"].as_array().is_some_and(|list| list.iter().any(|p| p == "allow-state")));
+        // The file itself grants nothing: no origin, and not the bundled pages.
+        let file: Value = serde_json::from_str(include_str!("../capabilities/default.json")).expect("json");
+        assert!(file.get("remote").is_none(), "the capability file names an origin again");
+        assert_eq!(file["local"], false);
+        // Tauri reads it the way it reads the file.
+        let parsed: Result<tauri::utils::acl::capability::CapabilityFile, _> =
+            window_capability(17817).expect("a capability").parse();
+        assert!(parsed.is_ok(), "Tauri cannot read the capability this makes");
+    }
+
+    /// What the bundled CLI's compiled files are trusted from: a folder this
+    /// account owns and nobody else can open. Not the shared temp folder, where
+    /// on Linux another account could have left a compiled `passbook_cli`.
+    #[cfg(unix)]
+    #[test]
+    fn compiled_python_is_kept_where_only_this_account_can_write() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(folder) = pycache() else {
+            eprintln!("no home folder here; skipping");
+            return;
+        };
+        assert!(!folder.starts_with(std::env::temp_dir()), "{folder:?} is in the shared temp folder");
+        let found = std::fs::symlink_metadata(&folder).expect("the folder");
+        assert!(found.is_dir());
+        assert_eq!(found.uid(), my_uid());
+        assert_eq!(found.mode() & 0o077, 0, "others can open {folder:?}");
+    }
+
+    /// A CLI in a folder everyone can write to is a CLI anyone can replace.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_another_account_could_replace_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("passbook-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("a folder");
+        let program = base.join("passbook");
+        std::fs::write(&program, "#!/bin/sh\n").expect("a file");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        assert!(!others_could_have_written(&program), "this account's own program was refused");
+
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o757)).expect("mode");
+        assert!(others_could_have_written(&program), "a file everyone can write was taken");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).expect("mode");
+        assert!(others_could_have_written(&program), "a folder everyone can write was taken");
+        // Sticky, like /tmp: others can add files there and cannot replace this one.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o1777)).expect("mode");
+        assert!(!others_could_have_written(&program));
+
+        assert!(others_could_have_written(&base.join("not-there")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_window_stays_on_its_own_page() {
+        let at = |text: &str| is_own_page(&text.parse().expect("a url"), 17817);
+        assert!(at("http://localhost:17817/?steady=1"));
+        assert!(!at("http://localhost:17818/"));
+        assert!(!at("http://localhost:3000/"));
+        assert!(!at("http://127.0.0.1:17817/"));
+        assert!(!at("https://localhost:17817/"));
+        assert!(!at("http://localhost.example.com:17817/"));
+        assert!(!at("https://example.com/"));
+    }
+}
+
 /// The window's own web server, and why a credential app runs one.
 ///
 /// Tauri serves a window from its own scheme, `tauri://localhost`. That is
@@ -2812,7 +3035,7 @@ mod weblink;
 mod ui {
     use std::io::{Read, Write};
     use std::sync::OnceLock;
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 
     const INDEX: &[u8] = include_bytes!("../../ui/index.html");
     const AUTHORIZE: &[u8] = include_bytes!("../../ui/authorize.js");
@@ -2835,31 +3058,97 @@ mod ui {
     pub const PREFERRED_PORT: u16 = 17817;
     pub const NEIGHBOURS: u16 = 8;
 
+    /// One port on BOTH loopback addresses, or `None` when it is not wholly ours.
+    ///
+    /// The window opens `http://localhost:<port>`, and `localhost` is two
+    /// addresses: `::1` and `127.0.0.1`. They are separate sockets, so holding
+    /// one does not hold the other, and what loads a page tries `::1` first.
+    /// Measured on macOS with a listener on each: curl, Python and URLSession
+    /// (the loader a WKWebView uses) reached the `::1` one every time. This
+    /// server used to bind `127.0.0.1` alone, so any process on the machine,
+    /// another account's or a container's included, could bind `[::1]:17817`
+    /// and have ITS page drawn in this window, with every command this window
+    /// may call and a sign-in form that looks exactly like ours.
+    ///
+    /// So a port is taken only if both addresses can be. `port` 0 asks the
+    /// system for one, and the same number is then asked for on `::1`.
+    ///
+    /// A machine with no IPv6 loopback at all cannot bind `::1`, and neither
+    /// can anything else on it, so there `127.0.0.1` alone is the whole port.
+    /// Only "somebody already has it" passes a port over.
+    pub(crate) fn both_loopbacks(port: u16) -> Option<Vec<TcpListener>> {
+        let four = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).ok()?;
+        let port = four.local_addr().ok()?.port();
+        match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {
+            Ok(six) => Some(vec![four, six]),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(_) => Some(vec![four]),
+        }
+    }
+
     /// Bind loopback and answer on it until the app quits.
     pub fn serve() -> std::io::Result<u16> {
-        let mut listener = None;
-        for candidate in PREFERRED_PORT..PREFERRED_PORT.saturating_add(NEIGHBOURS) {
-            if let Ok(bound) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, candidate))) {
-                listener = Some(bound);
-                break;
-            }
-        }
-        let listener = match listener {
-            Some(bound) => bound,
+        let mut listeners = (PREFERRED_PORT..PREFERRED_PORT.saturating_add(NEIGHBOURS))
+            .find_map(both_loopbacks);
+        if listeners.is_none() {
             // Every one of them taken is not a reason not to start. The window
             // works; it just will not remember a lock across a restart, and it
-            // is told so rather than left to find out.
-            None => TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?,
-        };
-        let port = listener.local_addr()?.port();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let _ = answer(stream);
-                });
-            }
-        });
+            // is told so rather than left to find out. A port the system picks
+            // for 127.0.0.1 can still be somebody's on ::1, so ask again.
+            listeners = (0..16).find_map(|_| both_loopbacks(0));
+        }
+        let listeners = listeners.ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::AddrInUse, "no loopback port is free on both addresses"))?;
+        let port = listeners[0].local_addr()?.port();
+        for listener in listeners {
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || {
+                        let _ = answer(stream);
+                    });
+                }
+            });
+        }
         Ok(port)
+    }
+
+    /// What the window's own page may load, run and talk to.
+    ///
+    /// The page is drawn from strings that other programs chose: an app's name,
+    /// the reason it gave, a machine's label. Each is escaped where it is drawn,
+    /// and this is for the day one is not. Without it, text that became markup
+    /// could run as script, with every command this window may call (reveal,
+    /// copy, export) and anywhere on the network to send the result.
+    ///
+    /// With it: a script runs only if it is one of this server's own files or
+    /// carries this response's nonce; nothing is fetched from, posted to or
+    /// navigated to another host; no frame, plugin or `<base>` is honoured.
+    /// `ipc:` and `http://ipc.localhost` are how Tauri carries a command.
+    /// Styles stay open (`'unsafe-inline'`) because the page sets `style`
+    /// attributes throughout; a style cannot call a command.
+    fn page_policy(nonce: &str) -> String {
+        format!(
+            "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    }
+
+    /// The page, with its one inline script marked as ours for this response.
+    ///
+    /// A nonce is random per response and appears in two places a page cannot
+    /// write to: the response header and the tag this server sent. Script that
+    /// arrives any other way has no nonce and is not run.
+    fn page() -> (Vec<u8>, String) {
+        let mut raw = [0u8; 16];
+        // No randomness means no nonce worth having. An empty one matches no
+        // script at all, so the page fails shut instead of open.
+        let nonce = match getrandom::fill(&mut raw) {
+            Ok(()) => raw.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            Err(_) => String::new(),
+        };
+        let html = String::from_utf8_lossy(INDEX)
+            .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
+        (html.into_bytes(), page_policy(&nonce))
     }
 
     /// What to do with a request a page posted. Set once, by `main`.
@@ -2999,8 +3288,12 @@ mod ui {
             };
         }
 
+        if path == "/" || path == "/index.html" {
+            let (html, policy) = page();
+            return send_with(&mut stream, "200 OK", "text/html; charset=utf-8", &html,
+                             method == "HEAD", &format!("Content-Security-Policy: {policy}\r\n"));
+        }
         let (status, kind, body): (&str, &str, &[u8]) = match path {
-            "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", INDEX),
             "/authorize.js" => ("200 OK", "text/javascript; charset=utf-8", AUTHORIZE),
             "/weblink.js" => ("200 OK", "text/javascript; charset=utf-8", WEBLINK),
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
@@ -3036,14 +3329,21 @@ mod ui {
 
     fn send(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8], head_only: bool)
         -> std::io::Result<()> {
+        send_with(stream, status, kind, body, head_only, "")
+    }
+
+    /// `send`, with more header lines. Each one given ends in `\r\n`.
+    fn send_with(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8], head_only: bool,
+                 more: &str) -> std::io::Result<()> {
         let headers = format!(
             "HTTP/1.1 {status}\r\n\
              Content-Type: {kind}\r\n\
              Content-Length: {len}\r\n\
              Cache-Control: no-store\r\n\
              X-Content-Type-Options: nosniff\r\n\
+             {more}\
              Connection: close\r\n\r\n",
-            status = status, kind = kind, len = body.len());
+            status = status, kind = kind, len = body.len(), more = more);
         stream.write_all(headers.as_bytes())?;
         if !head_only {
             stream.write_all(body)?;
@@ -3182,6 +3482,76 @@ mod ui {
         fn a_query_on_a_static_path_still_finds_it() {
             let port = serve().expect("a port");
             assert!(status(&get(port, "/?steady=1", "")).contains("200 OK"));
+        }
+
+        /// Whether this machine has an IPv6 loopback to hold at all.
+        fn has_six() -> bool {
+            TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok()
+        }
+
+        /// `localhost` is two addresses and a page loader tries `::1` first, so
+        /// a window served on `127.0.0.1` alone could be answered by whoever
+        /// bound the same port on `::1`. Both are ours now: nobody else can
+        /// take the second, and it answers with this server's page.
+        #[test]
+        fn the_windows_port_is_held_on_both_loopback_addresses() {
+            if !has_six() {
+                eprintln!("no IPv6 loopback here; skipping");
+                return;
+            }
+            let port = serve().expect("a port");
+            let stolen = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+            assert!(stolen.is_err(), "[::1]:{port} was left for somebody else to bind");
+
+            let mut stream = TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+                .expect("connect over ::1");
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .expect("write");
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out);
+            assert!(status(&out).contains("200 OK"), "{}", status(&out));
+        }
+
+        /// A port somebody already holds on `::1` is not one this window may
+        /// use, even though `127.0.0.1` on it is free.
+        #[test]
+        fn a_port_somebody_holds_on_the_other_address_is_passed_over() {
+            if !has_six() {
+                eprintln!("no IPv6 loopback here; skipping");
+                return;
+            }
+            let theirs = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).expect("a port");
+            let port = theirs.local_addr().expect("an address").port();
+            assert!(both_loopbacks(port).is_none(), "took a port whose ::1 belongs to someone else");
+        }
+
+        /// The page's inline script runs because its tag carries the nonce the
+        /// same response's header names. Anything that reaches the page some
+        /// other way has no nonce.
+        #[test]
+        fn the_page_names_what_may_run_in_it_and_marks_its_own_script() {
+            let port = serve().expect("a port");
+            let response = get(port, "/", "");
+            let text = String::from_utf8_lossy(&response).into_owned();
+            let policy = text.lines()
+                .find_map(|line| line.strip_prefix("Content-Security-Policy: "))
+                .expect("the page came without a policy").to_string();
+            assert!(policy.contains("default-src 'none'"), "{policy}");
+            assert!(policy.contains("connect-src 'self' ipc: http://ipc.localhost"), "{policy}");
+            assert!(!policy.contains("script-src 'self' 'unsafe-inline'"), "{policy}");
+            let nonce = policy.split("'nonce-").nth(1).and_then(|rest| rest.split('\'').next())
+                .expect("no nonce in the policy");
+            assert_eq!(nonce.len(), 32, "{nonce}");
+            assert!(text.contains(&format!("<script nonce=\"{nonce}\">")), "the script tag has another nonce");
+            assert!(!text.contains("<script>"), "an inline script was sent with no nonce");
+            // The length sent is the length of what was sent, nonce and all.
+            let said: usize = text.lines().find_map(|line| line.strip_prefix("Content-Length: "))
+                .and_then(|n| n.trim().parse().ok()).expect("a length");
+            assert_eq!(body(&response).len(), said);
+
+            // A second request gets a nonce of its own.
+            let again = String::from_utf8_lossy(&get(port, "/", "")).into_owned();
+            assert!(!again.contains(&format!("'nonce-{nonce}'")), "the nonce was reused");
         }
     }
 }
@@ -3501,6 +3871,11 @@ fn main() {
             // and an address is refused as "an invalid domain".
             let steady = (ui::PREFERRED_PORT..ui::PREFERRED_PORT + ui::NEIGHBOURS).contains(&port);
             let url = format!("http://localhost:{port}/?steady={}", u8::from(steady));
+            // Commands are granted to this origin and no other. The grant used
+            // to be `http://localhost:*` in the capability file: any page on any
+            // local port, were it ever loaded in this window, could reveal and
+            // export keys. The port is only known now, so the grant is made now.
+            app.add_capability(window_capability(port)?)?;
             let opening_theme = theme_for(&saved_appearance(app.handle()));
             let window = tauri::WebviewWindowBuilder::new(
                 app,
@@ -3536,7 +3911,11 @@ fn main() {
             // whole of the protection. `capture_protection` in `state` is what
             // tells the window which of those it is on, rather than letting it
             // claim a guarantee this platform did not give.
-            .content_protected(true);
+            .content_protected(true)
+            // This window shows one page. Anything that would take it somewhere
+            // else (a link in drawn text, a script that got in) is refused, so
+            // the window with the commands never holds another page.
+            .on_navigation(move |to| is_own_page(to, port));
             // The overlay title bar is what lets the sidebar run to the top of
             // the window, and it exists only on macOS.
             #[cfg(target_os = "macos")]

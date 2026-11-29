@@ -84,7 +84,8 @@ LOCAL_ONLY = frozenset({
 # until this list said the same, every plan offered to send them and reported them "sent" for ever.
 # A provider console's own sign-in (Balances reads credits through it) is a whole web login: it never leaves
 # the machine it was made on.
-LOCAL_ONLY_PREFIXES = ("HIVE_ENV_TAILNET_", "HIVE_LINK_", "USEPOD_HOST_", "ANTHROPIC_CONSOLE_SESSION")
+# PASSBOOK_GUARD_SYNC_: this machine's own guard-sync keys and its paired machines (passbook_guardsync), never sent.
+LOCAL_ONLY_PREFIXES = ("HIVE_ENV_TAILNET_", "HIVE_LINK_", "USEPOD_HOST_", "ANTHROPIC_CONSOLE_SESSION", "PASSBOOK_GUARD_SYNC_")
 
 
 def _looks_sealed(value: str) -> bool:
@@ -357,6 +358,11 @@ def may_leave_machine(key: str, policy: Mapping[str, Any] | None = None) -> dict
         return {"allowed": True, "why": "no policy installed; historic behaviour"}
     if policy is None:
         policy = passbook_access.read_policy()
+    # A guarded key says which commands may receive it and which hosts it may reach; another machine is neither. Sent,
+    # it landed there unguarded, in plaintext (found 2026-11-28 for `--to` guards and for every guard on `passbook add`;
+    # Liam: "Yes, close it now"). It stays here until it can travel sealed, with its guard, to a paired machine.
+    if key in passbook_access.read_guards(policy):
+        return {"allowed": False, "why": "guarded here; a guard keeps it on this machine"}
     rule = passbook_access.scope_for(key, policy)
     scope = rule.get("scope", passbook_access.DEFAULT_SCOPE)
     if scope == "tailnet":
@@ -493,14 +499,18 @@ def summarize(local_names: Iterable[str], payloads: Iterable[tuple[str, Mapping[
     for host, payload in payloads:
         serves = set((payload.get("values") or {}).keys())
         kept = set(payload.get("withheldByPolicy") or [])
-        held = (set(payload.get("withheldSealed") or []) | set(payload.get("withheldStale") or [])) - kept
-        there = serves | held | kept
+        # Guarded there (`passbook guard`): kept by its owner's guard, not waiting on a sign-in or a restart. Said apart
+        # so a held key is never reported as "until that machine is signed in" when signing in changes nothing
+        # (2026-11-28: CLOUDFLARE_GATEWAY_RELEASE_TOKEN). An older collector does not say, and its keys stay "held".
+        guarded = set(payload.get("withheldGuarded") or []) - kept
+        held = (set(payload.get("withheldSealed") or []) | set(payload.get("withheldStale") or [])) - kept - guarded
+        there = serves | held | kept | guarded
         lacks = sorted(travels - there)
         for key in lacks:
             missing.setdefault(key, []).append(host)
         times = (exchanges or {}).get(host) or {}
         devices.append({
-            "host": host, "reachable": True, "serves": len(serves), "heldBack": sorted(held),
+            "host": host, "reachable": True, "serves": len(serves), "heldBack": sorted(held), "guardedThere": sorted(guarded),
             "restartWouldServe": sorted(set(payload.get("withheldUntilRestart") or [])),
             "keptByPolicy": len(kept), "missingThere": lacks,
             "missingHere": sorted(key for key in serves - here if not is_local_only(key)),
@@ -508,7 +518,7 @@ def summarize(local_names: Iterable[str], payloads: Iterable[tuple[str, Mapping[
         })
     for host in unreachable:
         times = (exchanges or {}).get(host) or {}
-        devices.append({"host": host, "reachable": False, "serves": 0, "heldBack": [], "restartWouldServe": [],
+        devices.append({"host": host, "reachable": False, "serves": 0, "heldBack": [], "guardedThere": [], "restartWouldServe": [],
                         "keptByPolicy": 0, "missingThere": [], "missingHere": [],
                         "pulledAt": times.get("pulled"), "sentAt": times.get("sent")})
     return {"devices": sorted(devices, key=lambda row: row["host"]), "notEverywhere": missing,

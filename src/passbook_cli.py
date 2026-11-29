@@ -5388,6 +5388,11 @@ def installed_version() -> str:
     version is worse than reporting none, because it is the number somebody
     will put in a bug report.
     """
+    # The copy inside the app: its build leaves the release beside the modules (scripts/stage-runtime.py).
+    try:
+        return Path(passbook.__file__).resolve().with_name("VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
     try:
         from importlib.metadata import version
 

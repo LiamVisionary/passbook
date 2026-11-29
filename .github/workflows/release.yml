@@ -92,9 +92,10 @@ jobs:
           **Windows** takes the `.exe`.
           **Linux** takes the `.AppImage` or the `.deb`.
 
-          The command line installs separately, and the app needs it. The name
-          `passbook` on PyPI belongs to an unrelated project, so install from
-          here:
+          The app is complete on its own: it carries its own copy of the
+          command line. For `passbook` in a terminal, which is what coding
+          agents use, install it too. The name `passbook` on PyPI belongs to an
+          unrelated project, so install from here:
 
           ```bash
           uv tool install git+https://github.com/LiamVisionary/passbook
@@ -195,11 +196,17 @@ jobs:
       # release went out without it. On Windows, which has no system Python at
       # all, a fresh install opened straight onto "Could not run PassBook:
       # program not found" and the README's only setup route was a shell
-      # script. So the CLI travels inside the app now, and on Windows an
-      # interpreter travels with it.
-      - name: Stage the CLI into the app
+      # script. So the CLI travels inside the app now, and an interpreter
+      # travels with it.
+      #
+      # On every platform, since 2026-11-29: the window types the vault's
+      # password into the program it starts, and on macOS and Linux that was
+      # whichever `passbook` or `python3` it found in the owner's home folder
+      # or on PATH, which anything running as the owner can replace. Named by
+      # target, because the Intel Mac build runs on an Apple Silicon runner.
+      - name: Stage the CLI and its interpreter into the app
         shell: bash
-        run: python3 scripts/stage-runtime.py ${{ runner.os == 'Windows' && '--runtime' || '' }}
+        run: python3 scripts/stage-runtime.py --runtime --target ${{ matrix.target }}
 
       # The certificate is imported here rather than handed to the action,
       # because an unset secret is not absent. It is an empty string, and
@@ -238,6 +245,32 @@ jobs:
             echo "APPLE_TEAM_ID=${{ secrets.APPLE_TEAM_ID }}"
           } >> "$GITHUB_ENV"
 
+      # The interpreter is programs inside the app, and Apple notarises an app
+      # only if every program in it is signed by its developer, with the
+      # hardened runtime and a timestamp. The bundler signs the app and what it
+      # built; what is copied in as a resource arrives as it was staged. So
+      # each one is signed here, before it is copied: the interpreter and the
+      # compiled modules beside it. No entitlements: nothing here loads a
+      # library signed by anyone else or writes code at run time.
+      #
+      # Without a certificate there is nothing to sign with, and the build is
+      # unsigned throughout, as it already was.
+      - name: Sign the interpreter (macOS)
+        if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          signed=0
+          while IFS= read -r -d '' candidate; do
+            if file -b "$candidate" | grep -q 'Mach-O'; then
+              codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$candidate"
+              signed=$((signed + 1))
+            fi
+          done < <(find app/src-tauri/runtime -type f -print0)
+          [ "$signed" -gt 0 ] || { echo "no program was found in the staged interpreter" >&2; exit 1; }
+          echo "signed $signed programs in the interpreter"
+          codesign --verify --strict --verbose=2 app/src-tauri/runtime/bin/python3
+
       # Build only. With no tagName the action never touches the release, so it
       # cannot decide to create a second one.
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5  # v0
@@ -249,7 +282,37 @@ jobs:
         with:
           projectPath: app
           tauriScript: cargo tauri
-          args: --target ${{ matrix.target }} ${{ env.UPDATER_CONFIG }}
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.runtime.conf.json ${{ env.UPDATER_CONFIG }}
+
+      # The build must contain the interpreter it will run, in working order, or
+      # the release opens on a window that can do nothing. Asked of what was
+      # bundled, not of what was staged: a resource that did not make it into
+      # the bundle looks fine until somebody installs it.
+      - name: The app carries a working interpreter
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="app/src-tauri/target/${{ matrix.target }}/release/bundle"
+          found="$(find "$bundle" -type f -path '*runtime/bin/python3' | head -1)"
+          [ -n "$found" ] || { echo "no interpreter in the bundle" >&2; exit 1; }
+          echo "interpreter: $found"
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) [ "$(uname -m)" = arm64 ] && run=1 || run=0 ;;
+            x86_64-unknown-linux-gnu) [ "$(uname -m)" = x86_64 ] && run=1 || run=0 ;;
+            *) run=0 ;;
+          esac
+          if [ "$run" = 1 ]; then
+            modules="$(dirname "$(dirname "$(dirname "$found")")")/cli"
+            env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$modules" PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 \
+              PYTHONDONTWRITEBYTECODE=1 PASSBOOK_NO_BRIEF=1 HIVE_HOME="$RUNNER_TEMP/hive-smoke" \
+              "$found" -c "import ssl, cryptography.hazmat.bindings._rust, passbook_cli, passbook_vault; assert passbook_vault.available()[0]; print('runs, with cryptography', cryptography.__version__, 'and', ssl.OPENSSL_VERSION)"
+          fi
+          if [ "${{ runner.os }}" = macOS ] && [ "${HAS_SIGNING}" = true ]; then
+            app="$(find "$bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            echo "the bundle's signature covers the interpreter"
+          fi
 
       # Windows is built in two halves, because the thing that has to be signed
       # is not the thing the bundler hands back. v1.0.0 shipped an installer

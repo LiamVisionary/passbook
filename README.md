@@ -69,11 +69,15 @@ must integrate this protocol to provide their setup and approval experience.
 
 Grab the app from [releases](https://github.com/LiamVisionary/passbook/releases/latest).
 
-On Windows that is the whole thing. The installer brings its own Python and its
-own copy of every `passbook` command, puts them on your PATH, and takes them
-back off when you uninstall. Nothing needs to be on the machine first.
+The app is complete on its own, on every platform: it carries its own Python and
+its own copy of the command line, and the window runs those and nothing else. It
+types your vault's password into that program, so it does not use a `passbook`
+or a `python3` it finds in your home folder or on PATH, which any program
+running as you could have replaced. Nothing needs to be on the machine first.
 
-For the command line on its own:
+On Windows the installer also puts every `passbook` command on your PATH, and
+takes them back off when you uninstall. On macOS and Linux, the commands in a
+terminal (which is what coding agents use) are a separate install:
 
 ```bash
 ./install.sh

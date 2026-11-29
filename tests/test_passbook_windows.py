@@ -280,8 +280,9 @@ def test_the_app_looks_for_a_home_windows_actually_sets():
     assert '"USERPROFILE"' in source
 
 
-def test_the_app_falls_back_to_the_copy_it_carries():
-    """The whole point: a fresh install with nothing else present still works."""
+def test_the_app_runs_the_copy_it_carries():
+    """A fresh install with nothing else present works, and since 2026-11-29 the copy the app carries is the
+    one it runs whatever else is installed (tests/test_passbook_app_runtime.py)."""
     source = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
     assert "fn bundled_command" in source
     assert "resource_dir" in source

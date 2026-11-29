@@ -11,19 +11,26 @@ was `install.sh`, which is a shell script Windows cannot run.
 So the app carries the CLI now:
 
     cli/        the PassBook Python modules
-    runtime/    a private Python that can run them          (Windows only)
+    runtime/    a private Python that can run them
     bin/        `passbook` and its 43 aliases, as .cmd shims (Windows only)
 
-macOS and Linux always have a Python 3 to hand, so they get `cli/` and find an
-interpreter at runtime. Windows gets the interpreter too, because assuming one
-there is how this bug happened in the first place.
+Every platform's release carries the interpreter, and each for its own reason.
+Windows has no system Python at all, which is how this bug happened in the
+first place. macOS and Linux have one, and until 2026-11-29 the app used it, or
+before that whichever `passbook` it found in the owner's home folder or on
+PATH. The window types the vault's password into that program. Anything
+running as the owner could replace it, so the app now runs only what is inside
+its own signed bundle (app/src-tauri/src/main.rs, `passbook_command`).
 
-    python3 scripts/stage-runtime.py            # cli/ and bin/
-    python3 scripts/stage-runtime.py --runtime  # ... and the Windows Python
+    python3 scripts/stage-runtime.py                       # cli/ and bin/
+    python3 scripts/stage-runtime.py --runtime             # ... and a Python for this machine
+    python3 scripts/stage-runtime.py --runtime --target x86_64-apple-darwin
 
-`--runtime` downloads the official embeddable distribution from python.org and
-refuses to use it unless it hashes to the value pinned below. Nothing here is
-committed; the release build stages it and the bundler picks it up.
+`--runtime` downloads an interpreter and refuses to use it unless it hashes to
+the value pinned below: python.org's embeddable distribution for Windows, and
+a python-build-standalone build (the ones `uv` installs) for macOS and Linux.
+`cryptography` comes from scripts/runtime-requirements.txt, by hash. Nothing
+here is committed; the release build stages it and the bundler picks it up.
 """
 from __future__ import annotations
 
@@ -55,6 +62,48 @@ PYTHON_URL = (
 )
 PYTHON_SHA256 = "0d57bb6cb078b74d23dbfe91f77d6780d45bed328911609f1f7ee2ba1606bf44"
 
+# macOS and Linux: python-build-standalone, by Rust target. Each entry is the release asset, its SHA-256 as the
+# release publishes it, and the wheel platform(s) pip is told to resolve for (named, never inherited from the
+# machine doing the build: a Mac staging a Linux runtime must not put a macOS wheel in it).
+UNIX_RELEASE = "20261124"
+UNIX_PYTHON_VERSION = "3.12.16"
+UNIX_RUNTIMES = {
+    "aarch64-apple-darwin": (
+        "9d6d9d0d85feda3f9cb4eb3e048f0fed21ed280feda087927eaa4fbc7124826f", ["macosx_11_0_arm64"]),
+    "x86_64-apple-darwin": (
+        "6d7ef4efa1adf65f312e6e865040ce03ef8a4bd7e1b45415193295c9ffc0dbdd", ["macosx_11_0_x86_64"]),
+    "x86_64-unknown-linux-gnu": (
+        "7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff",
+        ["manylinux_2_28_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64"]),
+}
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+REQUIREMENTS = ROOT / "scripts/runtime-requirements.txt"
+
+# What a credential manager's private interpreter has no use for: the test suite, GUI toolkits, the bundled pip,
+# headers, and the second copies of the interpreter under other names. Relative to the unpacked `python/`.
+UNIX_PRUNE = (
+    "include", "share", "lib/pkgconfig", "lib/itcl*", "lib/tcl*", "lib/tk*", "lib/thread*", "lib/libtcl*",
+    "lib/python3.12/test", "lib/python3.12/idlelib", "lib/python3.12/tkinter", "lib/python3.12/turtledemo",
+    "lib/python3.12/ensurepip", "lib/python3.12/lib2to3", "lib/python3.12/pydoc_data", "lib/python3.12/turtle.py",
+    "lib/python3.12/config-3.12-*", "lib/python3.12/site-packages/pip", "lib/python3.12/site-packages/pip-*",
+    "lib/python3.12/site-packages/README.txt", "lib/python3.12/lib-dynload/_tkinter*",
+    "lib/python3.12/lib-dynload/_test*", "lib/python3.12/lib-dynload/_ctypes_test*",
+    "lib/python3.12/lib-dynload/xxlimited*",
+)
+
+
+def host_target() -> str:
+    """The Rust target this machine builds for, for a `--runtime` that names none."""
+    import platform
+
+    machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
+    if sys.platform == "darwin":
+        return f"{machine}-apple-darwin"
+    if sys.platform.startswith("win"):
+        return WINDOWS_TARGET
+    return f"{machine}-unknown-linux-gnu"
+
+
 # The embeddable distribution ships a `._pth` file that replaces sys.path
 # outright — including the usual "directory of the script" entry. Without a
 # line for the modules, `python.exe cli/passbook_cli.py` starts and then cannot
@@ -85,6 +134,22 @@ def say(message: str) -> None:
     print(message, flush=True)
 
 
+def project_version() -> str:
+    """The release being built, from the project file beside this script's folder.
+
+    Read from where this script is, not from ROOT: it is the one thing staged that is
+    not copied out of the tree being staged. A build that cannot name its release stops,
+    because the copy inside the app has nothing else to answer `passbook --version` with.
+    """
+    import re
+
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    found = re.search(r'^version = "([^"]+)"', project.read_text(encoding="utf-8"), re.M)
+    if not found:
+        raise SystemExit(f"{project} names no version, so the app's copy could not say which release it is")
+    return found.group(1)
+
+
 def stage_cli() -> list[str]:
     """Copy the Python modules the CLI is made of."""
     if CLI_DIR.exists():
@@ -94,6 +159,9 @@ def stage_cli() -> list[str]:
     for source in sorted(SRC.glob("passbook*.py")):
         shutil.copy2(source, CLI_DIR / source.name)
         copied.append(source.name)
+    # A copy inside the app has no installer's metadata to say which release it is. Without this the service
+    # it starts cannot say either, and the Updates page cannot tell a service left over from the last release.
+    (CLI_DIR / "VERSION").write_text(project_version() + "\n", encoding="utf-8")
     # Shipped alongside the code they cover, because this directory is
     # redistributed inside every installer.
     for extra in ("LICENSE", "NOTICE"):
@@ -151,6 +219,103 @@ def fetch_python(cache: Path) -> Path:
     return archive
 
 
+def add_cryptography(target: Path, platforms: list[str]) -> None:
+    """Put `cryptography` and what it needs into `target`, each wheel checked against its pinned hash.
+
+    Under whichever Python is doing the build, for the platform(s) named: left to itself pip resolves a wheel
+    for the machine doing the building, so staging a Windows runtime on a Mac once put a macOS `cryptography`
+    in it and said nothing.
+    """
+    command = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+               "--only-binary=:all:", "--require-hashes", "--no-deps", "--no-compile", "-r", str(REQUIREMENTS),
+               "--python-version", "3.12", "--implementation", "cp", "--target", str(target)]
+    for platform in platforms:
+        command += ["--platform", platform]
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit(f"could not add cryptography:\n{done.stderr.strip()}")
+    # No compiled copies: pip writes them with the build machine's Python, for another version of the
+    # interpreter than the one that will read them, and inside a bundle whose signature covers every file.
+    for path in list(target.rglob("__pycache__")):
+        shutil.rmtree(path, ignore_errors=True)
+    # Nor the launcher scripts a wheel may bring: they name the build machine's interpreter.
+    shutil.rmtree(target / "bin", ignore_errors=True)
+
+
+def stage_unix_runtime(cache: Path, target: str) -> None:
+    """Unpack a private Python for macOS or Linux, cut it down, and put `cryptography` in it.
+
+    What is left is `runtime/bin/python3`, the standard library and `site-packages`: no second names for the
+    interpreter, no symlinks (a bundler may copy one as the file it points at, or not at all), no pip.
+    """
+    import fnmatch
+    import tarfile
+
+    digest, platforms = UNIX_RUNTIMES[target]
+    name = f"cpython-{UNIX_PYTHON_VERSION}+{UNIX_RELEASE}-{target}-install_only_stripped.tar.gz"
+    url = ("https://github.com/astral-sh/python-build-standalone/releases/download/"
+           f"{UNIX_RELEASE}/{name.replace('+', '%2B')}")
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / name
+    if not archive.exists():
+        say(f"runtime:  downloading {url}")
+        with urllib.request.urlopen(url, timeout=300) as response:
+            archive.write_bytes(response.read())
+    got = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if got != digest:
+        archive.unlink(missing_ok=True)
+        raise SystemExit(f"the Python download does not match its pin\n  expected {digest}\n  got      {got}")
+    say(f"runtime:  python {UNIX_PYTHON_VERSION} for {target}, hash verified")
+
+    if RUNTIME_DIR.exists():
+        shutil.rmtree(RUNTIME_DIR)
+    unpacked = cache / f"unpacked-{target}"
+    if unpacked.exists():
+        shutil.rmtree(unpacked)
+    with tarfile.open(archive) as bundle:
+        # The archive is the one whose hash was just checked; `data` still refuses a member that would land
+        # outside the folder or carry a device or a set-id bit.
+        bundle.extractall(unpacked, filter="data") if hasattr(tarfile, "data_filter") else bundle.extractall(unpacked)
+    root = unpacked / "python"
+    for pattern in UNIX_PRUNE:
+        for path in root.glob(pattern):
+            shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+    for path in list(root.rglob("__pycache__")):
+        shutil.rmtree(path, ignore_errors=True)
+    # One interpreter, under one name. The rest of `bin/` is other names for it and scripts for a developer.
+    real = (root / "bin/python3.12").resolve()
+    for path in list((root / "bin").iterdir()):
+        if path.resolve() != real or path.is_symlink():
+            path.unlink()
+    real.rename(root / "bin/python3")
+    # The macOS interpreter is one file with the library linked in; the shared copy beside it is 18 MB nothing
+    # here loads. Only removed where that can be asked of the file itself.
+    if "apple-darwin" in target and sys.platform == "darwin":
+        linked = subprocess.run(["otool", "-L", str(root / "bin/python3")], capture_output=True, text=True).stdout
+        if "libpython" not in linked:
+            for path in (root / "lib").glob("libpython3.12*"):
+                path.unlink()
+    # No symlinks: each becomes the file it pointed at, or goes if it pointed at something pruned.
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            aim = path.resolve()
+            path.unlink()
+            if aim.is_file():
+                shutil.copy2(aim, path)
+    shutil.move(str(root), str(RUNTIME_DIR))
+    shutil.rmtree(unpacked, ignore_errors=True)
+
+    site = RUNTIME_DIR / "lib/python3.12/site-packages"
+    add_cryptography(site, platforms)
+    binaries = sorted(p.name for p in site.rglob("_rust.*"))
+    wanted = ".so"
+    if not any(name.endswith(wanted) for name in binaries):
+        raise SystemExit(f"cryptography did not bring a compiled module for {target}; found {binaries or 'nothing'}")
+    files = [path for path in RUNTIME_DIR.rglob("*") if path.is_file()]
+    say(f"runtime:  {len(files)} files, {sum(path.stat().st_size for path in files) / 1e6:.0f} MB "
+        f"-> {RUNTIME_DIR.relative_to(ROOT)}")
+
+
 def stage_runtime(cache: Path) -> None:
     """Unpack a private Python and put `cryptography` in it.
 
@@ -182,15 +347,7 @@ def stage_runtime(cache: Path) -> None:
     # wheel for the machine doing the building, so staging this on a Mac put a
     # macOS `cryptography` inside a Windows runtime and said nothing — the kind
     # of thing that only surfaces on a user's desktop.
-    done = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-         "--only-binary=:all:", "--platform", "win_amd64",
-         "--python-version", "3.12", "--implementation", "cp",
-         "--target", str(RUNTIME_DIR), "cryptography>=41"],
-        capture_output=True, text=True,
-    )
-    if done.returncode != 0:
-        raise SystemExit(f"could not add cryptography:\n{done.stderr.strip()}")
+    add_cryptography(RUNTIME_DIR, ["win_amd64"])
     # Asked of the files rather than of pip's exit code: the compiled extension
     # is the part that has to be the Windows one, and it is the part a
     # host-resolved wheel gets wrong.
@@ -207,7 +364,9 @@ def stage_runtime(cache: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", action="store_true",
-                        help="also stage the private Windows Python (needs network)")
+                        help="also stage the app's private Python (needs network)")
+    parser.add_argument("--target", default="",
+                        help="the Rust target the runtime is for; this machine's when not given")
     parser.add_argument("--cache", default=str(TAURI / ".runtime-cache"),
                         help="where to keep the downloaded archive")
     parser.add_argument("--clean", action="store_true", help="remove everything staged")
@@ -223,7 +382,13 @@ def main() -> int:
     stage_cli()
     stage_shims()
     if args.runtime:
-        stage_runtime(Path(args.cache))
+        target = args.target or host_target()
+        if target == WINDOWS_TARGET:
+            stage_runtime(Path(args.cache))
+        elif target in UNIX_RUNTIMES:
+            stage_unix_runtime(Path(args.cache), target)
+        else:
+            raise SystemExit(f"no pinned Python for {target}; known: {', '.join([WINDOWS_TARGET, *UNIX_RUNTIMES])}")
     return 0
 
 

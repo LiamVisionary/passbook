@@ -2423,6 +2423,12 @@ def _package_version() -> str:
 
         return version("passbook")
     except Exception:  # noqa: BLE001 — a checkout has no metadata
+        pass
+    # The copy inside the app has no installer's metadata either; its build leaves the release beside the
+    # modules (scripts/stage-runtime.py), so a service started from the app can still say which one it is.
+    try:
+        return Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
         return ""
 
 

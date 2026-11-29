@@ -134,18 +134,19 @@ fn on_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-/// The Python that runs the bundled modules.
+/// The app's own interpreter, when this build carries one. Every release does (scripts/stage-runtime.py).
+fn private_python(resources: &Path) -> Option<PathBuf> {
+    let private = resources.join(if cfg!(windows) { "runtime/python.exe" } else { "runtime/bin/python3" });
+    private.is_file().then_some(private)
+}
+
+/// The Python that runs the bundled modules: the app's own, or failing that one found on this machine.
 ///
-/// Windows ships one inside the app, because it is the one platform where
-/// assuming a system Python is wrong — and assuming it is exactly how a
-/// released build came to open on "program not found".
+/// A build with no interpreter of its own is a developer's (`cargo run`), or somebody's own packaging. On
+/// Windows there is nothing else to find, which is how a release once opened on "program not found".
 fn bundled_python(resources: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let private = resources.join("runtime/python.exe");
-        if private.is_file() {
-            return Some(private);
-        }
+    if let Some(private) = private_python(resources) {
+        return Some(private);
     }
     #[cfg(not(windows))]
     {
@@ -196,16 +197,64 @@ fn pycache() -> Option<PathBuf> {
     Some(folder)
 }
 
+/// Must this variable be kept from the app's own interpreter?
+///
+/// The window types the vault's password into the program it starts. That program is inside the signed app,
+/// but what it loads is decided partly by its environment, and the environment of an app is something any
+/// program running as the owner can set before the app starts (`launchctl setenv`, a login item, a wrapper).
+/// So what could make the interpreter load code from somewhere else never reaches it: Python's own switches
+/// (`PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, …), the loader's (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`,
+/// `LD_LIBRARY_PATH`), and the launcher override macOS's framework Python reads.
+///
+/// In a release, PassBook's own switches are kept out too. Some of them turn a check off
+/// (`PASSBOOK_RULES_CHECK`, `PASSBOOK_OWNER_CHECK`), name a program to run (`PASSBOOK_TAILSCALE_CLI`) or a
+/// place to install from (`PASSBOOK_SOURCE`), and none is something the window needs from its surroundings.
+/// `HIVE_HOME` and the workspace are not switches and still pass: they say which store, and a different
+/// store is opened by this same code with its own vault.
+fn unsafe_for_own_runtime(name: &str, release: bool) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("PYTHON") || name.starts_with("DYLD_") || name.starts_with("LD_")
+        || name == "__PYVENV_LAUNCHER__"
+        || (release && (name.starts_with("PASSBOOK_") || name.starts_with("HIVE_ENV_")))
+}
+
+/// Start the app's own interpreter with nothing from outside the app able to add code to it.
+///
+/// Beyond the variables that are removed, three are set, and every Python process the CLI starts in turn (the
+/// broker above all, which holds the vault's key) inherits them:
+///
+///   * `PYTHONPATH` is the app's own `cli/` folder, so the modules are found without anything else being;
+///   * `PYTHONSAFEPATH` keeps the current folder and the script's folder off the import path, so a file
+///     named `json.py` wherever the app happened to be started is not what `import json` finds;
+///   * `PYTHONNOUSERSITE` keeps the owner's own site-packages out, where a `usercustomize.py` or a `.pth`
+///     file runs at every start of every Python that looks there.
+fn seal_environment(command: &mut Command, modules: &Path) {
+    for (name, _) in std::env::vars_os() {
+        if unsafe_for_own_runtime(&name.to_string_lossy(), !cfg!(debug_assertions)) {
+            command.env_remove(&name);
+        }
+    }
+    command.env("PYTHONPATH", modules).env("PYTHONSAFEPATH", "1").env("PYTHONNOUSERSITE", "1");
+}
+
 /// The copy of the CLI carried inside this app, if it is there and runnable.
 fn bundled_command() -> Option<Command> {
-    let resources = RESOURCES.get()?;
+    command_from(RESOURCES.get()?)
+}
+
+/// `bundled_command`, for the app whose resources are at `resources`.
+fn command_from(resources: &Path) -> Option<Command> {
     let entry = resources.join("cli/passbook_cli.py");
     if !entry.is_file() {
         return None;
     }
     let python = bundled_python(resources)?;
+    let own = private_python(resources).is_some();
     let mut command = Command::new(python);
     command.arg(entry);
+    if own {
+        seal_environment(&mut command, &resources.join("cli"));
+    }
     // Python writes `__pycache__` next to whatever it imports. Next to these
     // modules is inside the installed app — a directory that is read-only under
     // Program Files, and on macOS is sealed by the notarised signature, which
@@ -220,15 +269,32 @@ fn bundled_command() -> Option<Command> {
     Some(command)
 }
 
-/// Where the CLI lives, best first.
+/// The command line this window runs: its own, on its own interpreter.
 ///
-/// An explicit `PASSBOOK_CLI` beats everything; then a real install, because
-/// somebody who ran setup has a runtime and a store already wired up and the
-/// app should use theirs rather than a second one; then the copy inside the
-/// app, which is what makes a fresh install work with nothing else present.
+/// The window types the vault's password into this program, and reads revealed values back from it. It used
+/// to prefer the copy in the owner's home folder (`~/.local/bin/passbook`), then one on PATH, and only then
+/// its own, run by whichever `python3` was found. Any program running as the owner can replace all three,
+/// and the next sign-in in the window would have handed it the password (a review, 2026-11-29; Liam, asked
+/// whether to bundle a runtime: "whatever is best for longterm"). The app's own copy and interpreter are
+/// inside the signed bundle, which macOS will not let another program change without asking.
+///
+/// So a release runs those and nothing else. Two things follow, both deliberate:
+///
+///   * the window's command line is always the app's own version, whatever is installed for the terminal.
+///     The page and the commands it calls can no longer drift apart;
+///   * `PASSBOOK_CLI` names a stand-in only in a debug build, where the tests use it.
+///
+/// A build that carries no interpreter (a developer's `cargo run`) finds one the old way, in the old order.
 fn passbook_command() -> Command {
-    if let Ok(explicit) = std::env::var("PASSBOOK_CLI") {
-        return Command::new(explicit);
+    if cfg!(debug_assertions) {
+        if let Ok(explicit) = std::env::var("PASSBOOK_CLI") {
+            return Command::new(explicit);
+        }
+    }
+    if let Some(own) = RESOURCES.get().filter(|resources| private_python(resources).is_some())
+        .and_then(|resources| command_from(resources))
+    {
+        return own;
     }
     if let Some(installed) = home().map(|home| home.join(".local/bin/passbook")) {
         if installed.is_file() && !others_could_have_written(&installed) {
@@ -3127,6 +3193,54 @@ mod window_tests {
 
         assert!(others_could_have_written(&base.join("not-there")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A release runs the command line inside the app on the interpreter inside the app, and nothing set in
+    /// the app's surroundings can add code to it: not Python's switches, not the loader's, not PassBook's own.
+    #[cfg(unix)]
+    #[test]
+    fn the_apps_own_command_line_runs_on_its_own_interpreter_with_a_sealed_environment() {
+        let resources = std::env::temp_dir().join(format!("passbook-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&resources);
+        std::fs::create_dir_all(resources.join("cli")).expect("a folder");
+        std::fs::write(resources.join("cli/passbook_cli.py"), "").expect("a file");
+        assert!(private_python(&resources).is_none(), "an interpreter was found where none was staged");
+
+        std::fs::create_dir_all(resources.join("runtime/bin")).expect("a folder");
+        std::fs::write(resources.join("runtime/bin/python3"), "").expect("a file");
+        std::env::set_var("PYTHONSTARTUP", "/tmp/planted.py");
+        std::env::set_var("DYLD_INSERT_LIBRARIES", "/tmp/planted.dylib");
+        let command = command_from(&resources).expect("the app's own command line");
+        std::env::remove_var("PYTHONSTARTUP");
+        std::env::remove_var("DYLD_INSERT_LIBRARIES");
+
+        assert_eq!(command.get_program(), resources.join("runtime/bin/python3").as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [resources.join("cli/passbook_cli.py").as_os_str()]);
+        let set: std::collections::HashMap<String, Option<String>> = command.get_envs()
+            .map(|(name, value)| (name.to_string_lossy().into_owned(), value.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(set.get("PYTHONSTARTUP"), Some(&None), "Python's start-up file was passed on");
+        assert_eq!(set.get("DYLD_INSERT_LIBRARIES"), Some(&None), "a library to insert was passed on");
+        assert_eq!(set.get("PYTHONPATH"), Some(&Some(resources.join("cli").to_string_lossy().into_owned())));
+        assert_eq!(set.get("PYTHONSAFEPATH"), Some(&Some("1".to_string())));
+        assert_eq!(set.get("PYTHONNOUSERSITE"), Some(&Some("1".to_string())));
+        let _ = std::fs::remove_dir_all(&resources);
+    }
+
+    #[test]
+    fn what_could_add_code_to_the_interpreter_is_kept_from_it() {
+        for name in ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "pythonpath", "DYLD_INSERT_LIBRARIES",
+                     "DYLD_LIBRARY_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "__PYVENV_LAUNCHER__"] {
+            assert!(unsafe_for_own_runtime(name, false), "{name} would reach the interpreter");
+        }
+        for name in ["PASSBOOK_RULES_CHECK", "PASSBOOK_OWNER_CHECK", "PASSBOOK_SOURCE", "PASSBOOK_TAILSCALE_CLI",
+                     "HIVE_ENV_KEY"] {
+            assert!(unsafe_for_own_runtime(name, true), "{name} would reach a release's interpreter");
+            assert!(!unsafe_for_own_runtime(name, false), "a debug build needs {name} for its tests");
+        }
+        for name in ["HOME", "PATH", "TMPDIR", "LANG", "HIVE_HOME", "HIVE_WORKSPACE", "USER", "SystemRoot"] {
+            assert!(!unsafe_for_own_runtime(name, true), "{name} was taken away");
+        }
     }
 
     /// The CLI says a change is waiting with one line on stderr, and names it by its digest. Anything else on

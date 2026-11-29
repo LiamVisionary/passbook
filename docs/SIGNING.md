@@ -165,3 +165,21 @@ gh api repos/tauri-apps/tauri-action/commits/v0 --jq .sha
 
 `dtolnay/rust-toolchain` is pinned to a commit of its `stable` branch, whose default toolchain is `stable`. Pin to a
 commit of that branch, not of `master`, or name the toolchain in `with:`.
+
+## The interpreter inside the app
+
+Every release carries a Python (`scripts/stage-runtime.py --runtime`), and the window runs the command line on it
+and on nothing else. On macOS that means programs inside the app that the bundler did not build: the interpreter
+and a few compiled modules. Apple notarises an app only if each of them is signed by its developer with the
+hardened runtime and a timestamp, and the bundler signs what it built, not what it copies in as a resource.
+
+So the release workflow signs each one where it was staged, before the build copies it ("Sign the interpreter
+(macOS)"), and afterwards checks that the bundle's signature covers them and that the interpreter runs ("The app
+carries a working interpreter"). They are signed with no entitlements: nothing in them loads a library signed by
+anyone else or writes code at run time. If a later Python or `cryptography` needs one, notarisation or that check
+is where it will show.
+
+To take a newer Python: change `UNIX_RELEASE`, `UNIX_PYTHON_VERSION` and the three hashes in
+`scripts/stage-runtime.py` (each release of python-build-standalone publishes them), and for Windows
+`PYTHON_VERSION` and `PYTHON_SHA256`. To take a newer `cryptography`, regenerate
+`scripts/runtime-requirements.txt` as its first lines say.

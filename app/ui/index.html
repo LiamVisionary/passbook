@@ -4000,7 +4000,14 @@ Use the copy button to put it on the clipboard."
       ? `Version ${esc(a.latest)} is out.${a.can_install ? "" : ` This copy was installed as a package, so it cannot replace itself: get the new package from <span class="mono">${esc((d.releases || "").replace("https://", ""))}</span>.`}`
       : a.error ? "Could not ask for the newest version. Check the connection and try again."
       : "This is the newest release.";
+    // The window runs the command line inside the app, on the app's own interpreter (main.rs, passbook_command),
+    // so this row is that copy: it is the app's version and is replaced when the app is. A `passbook` installed
+    // for the terminal is a separate copy, and `passbook update` in a terminal updates that one.
+    const own = c.method === "bundled with the app";
     const cliNote = c.error ? "The command line here is too old to say its version. Run <span class=\"mono\">passbook update</span> in a terminal."
+      : own ? (c.behind ? `Version ${esc(c.latest)} is out. This copy is part of the app, so updating the app updates it.`
+          : !c.latest ? "Part of this app. Could not ask for the newest version."
+          : "Part of this app, and the newest release.")
       : c.behind ? `Version ${esc(c.latest)} is out.${c.can_update ? "" : ` This copy is ${esc(c.method || "not installed by PassBook")}, so it is updated there.`}`
       : !c.latest ? "Could not ask for the newest version."
       : `The newest release, installed by ${esc(c.method || "this computer")}.`;

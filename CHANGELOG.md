@@ -37,6 +37,32 @@ Still true: both rest on what a command says about where it is running, so an ag
 (`env -u CLAUDECODE …`) and also leaves its ancestry is not caught, and the policy is a file its owner's programs can
 write. This closes what an agent does when it is trying to be helpful, which is what happened.
 
+### The app runs its own command line, on its own Python
+
+Liam, 2026-11-29, asked whether the app should carry its own runtime: "whatever is best for longterm", then "now do
+the app's own runtime". The window types the vault's password into the command line it starts, and reads revealed
+values back from it. On macOS and Linux that was the `passbook` in your home folder, then one on PATH, then the
+app's copy run by whichever `python3` was found. Any program running as you can replace all three.
+
+- **Every release carries an interpreter, and the window runs nothing else.** The app's own copy of the command
+  line, on a Python inside the app: pinned by hash, cut down to what PassBook uses, about 40 MB on disk. It is
+  inside the signed app, which macOS does not let another program change without asking you.
+- **Nothing around the app can add code to it.** Python's own switches (`PYTHONPATH`, `PYTHONSTARTUP`), the
+  loader's (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`), a file named like a standard module in the folder the app was
+  started from, your own site-packages: none of them reaches the interpreter, or the service it starts. In a
+  release, PassBook's own environment switches do not either.
+- **The window's command line is always the app's version.** The Updates page says so. A `passbook` you installed
+  for the terminal is a separate copy, updated with `passbook update` as before, and agents use that one.
+- **`cryptography` is pinned by version and hash** for every platform's build (`scripts/runtime-requirements.txt`).
+  It was resolved afresh at each release, as `>=41`, into the program that holds the vault's key.
+- **On Windows** the app already carried an interpreter and used it only when nothing else was installed. It uses
+  its own first now, like the others.
+
+Checked on this Mac's architecture: the staged interpreter set up a vault, signed in, ran the service and a
+command holding a key, wrote nothing into the app's folders, and did not import a planted `json.py` from the
+current folder. Not checked until a release is built: Apple's notarisation of the interpreter inside the app, the
+Intel Mac and Linux builds, and the window itself running on it.
+
 ### The rules can be changed only by you
 
 Liam, 2026-11-29, choosing what to build next from the two things the review left open: "Owner-proof policy". Which

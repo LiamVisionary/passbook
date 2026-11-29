@@ -171,6 +171,79 @@ def test_checking_presence_never_returns_a_value(machine):
     assert payload == {"present": ["OPENAI_API_KEY"], "missing": ["NOT_HERE"]}
 
 
+# ── the owner's note on a key ──────────────────────────────────────────────
+#
+# Liam, 2026-11-29: an agent saved "never use where the ChatGPT subscription can
+# do it" on OPENAI_API_KEY, and it was readable only through `list_accounts`,
+# which an agent about to USE the key has no reason to call. The note has to be
+# where the agent looks just before it uses a key.
+
+NOTE = "Bills per call. Use the ChatGPT subscription where it can do the job."
+
+
+def _note_openai(email: str = "owner@example.com"):
+    import passbook_accounts as accounts
+
+    accounts.set_fields("OPENAI_API_KEY", {"email": email, "via": "google", "note": NOTE})
+
+
+def test_the_listing_carries_a_keys_note_and_never_its_email(machine):
+    _note_openai()
+    payload = _call(_session(), "list_credentials")
+    by_name = {e["name"]: e for e in payload["credentials"]}
+    assert by_name["OPENAI_API_KEY"]["note"] == NOTE
+    assert "note" not in by_name["ADMIN_TOKEN"]
+    assert "owner@example.com" not in json.dumps(payload)
+
+
+def test_checking_a_key_carries_its_note(machine):
+    _note_openai()
+    payload = _call(_session(), "check_credentials", {"names": ["OPENAI_API_KEY", "ADMIN_TOKEN", "NOT_HERE"]})
+    assert payload["notes"] == {"OPENAI_API_KEY": NOTE}
+    assert payload["present"] == ["ADMIN_TOKEN", "OPENAI_API_KEY"]
+    assert "owner@example.com" not in json.dumps(payload)
+
+
+def test_a_damaged_account_record_hides_the_note_not_the_keys(machine):
+    import passbook_accounts as accounts
+
+    accounts.path().write_text("{not json", encoding="utf-8")
+    payload = _call(_session(), "list_credentials")
+    assert {e["name"] for e in payload["credentials"]} >= {"OPENAI_API_KEY", "ADMIN_TOKEN"}
+    assert not any("note" in e for e in payload["credentials"])
+
+
+def test_a_closed_umbrellas_key_keeps_its_note_from_an_outsider(machine, monkeypatch):
+    """A note under a closed umbrella may name the projects that share it, which is
+    exactly what the listing hides from a caller outside that umbrella."""
+    _note_openai()
+    policy = access.read_policy()
+    access.create_umbrella("client work", policy)
+    access.put_under_umbrella("client-work", ["OPENAI_API_KEY"], policy)
+    access.add_umbrella_projects("client-work", ["acme"], policy)
+    access.write_policy(policy)
+
+    monkeypatch.setattr(passbook, "project", lambda: "somewhere-else")
+    listed = {e["name"]: e for e in _call(_session(), "list_credentials")["credentials"]}
+    assert "note" not in listed["OPENAI_API_KEY"]
+    assert "notes" not in _call(_session(), "check_credentials", {"names": ["OPENAI_API_KEY"]})
+
+    monkeypatch.setattr(passbook, "project", lambda: "acme")
+    listed = {e["name"]: e for e in _call(_session(), "list_credentials")["credentials"]}
+    assert listed["OPENAI_API_KEY"]["note"] == NOTE
+    assert _call(_session(), "check_credentials", {"names": ["OPENAI_API_KEY"]})["notes"] == {"OPENAI_API_KEY": NOTE}
+
+
+def test_agents_are_told_to_read_a_keys_note(machine):
+    state: dict = {"root": None}
+    reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}}}, state)
+    assert "note" in reply["result"]["instructions"]
+    tools = {t["name"]: t for t in mcp.TOOLS}
+    assert "note" in tools["list_credentials"]["description"]
+    assert "notes" in tools["check_credentials"]["description"]
+
+
 def test_vault_status_tells_an_agent_to_stop_retrying(machine):
     payload = _call(_session(), "vault_status")
     assert payload["unlocked"] is True

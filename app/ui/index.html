@@ -2679,7 +2679,7 @@ Use the copy button to put it on the clipboard."
       </div>
       <div class="dfull addrow two" style="grid-template-columns: minmax(0,1fr) minmax(0,1fr)">
         <input id="acct-name" data-account-field="account" placeholder="Account or team name (optional)" spellcheck="false" autocomplete="off" value="${esc(d.account)}" />
-        <input id="acct-note" data-account-field="note" placeholder="Note: region, which console (optional)" spellcheck="false" autocomplete="off" value="${esc(d.note)}" />
+        <input id="acct-note" data-account-field="note" placeholder="Note for agents: what it is for, when not to use it (optional)" spellcheck="false" autocomplete="off" value="${esc(d.note)}" />
       </div>
       <div class="dfull chips inline">
         <button class="act" data-account-save="${esc(k)}" ${busy ? "disabled" : ""}>${v.busy === "save" ? "Saving…" : "Save"}</button>

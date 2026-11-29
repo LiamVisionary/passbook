@@ -9998,7 +9998,7 @@ def build_parser() -> argparse.ArgumentParser:
                              help="set: how it signs in (google, github, microsoft, apple, gitlab, password, "
                                   "email-link, sso, other)")
     account_cmd.add_argument("--account", default=None, help="set: the account, organization or team name")
-    account_cmd.add_argument("--note", default=None, help="set: anything else, one line (region, which console)")
+    account_cmd.add_argument("--note", default=None, help="set: one line agents are shown beside the key: what it is for, its limits, when not to use it")
     account_cmd.add_argument("--fresh", action="store_true", help="lookup: ask again even for a key already asked")
     account_cmd.add_argument("--json", action="store_true")
     account_cmd.add_argument("--app", default="", help="who is asking; recorded")

@@ -133,6 +133,7 @@
     <a href="#broker">The broker</a>
     <a href="#activity">Activity</a>
     <a href="#agents">Agents</a>
+    <a href="#agent-notes">Notes agents read</a>
     <p class="grp">Operating</p>
     <a href="#machines">Your other machines</a>
     <a href="#plans">The relay, and plans</a>
@@ -398,6 +399,30 @@ and they should not be handed the whole environment.</p>
 refusal. It never implements token refresh, and it never sees the rest of the
 store.</p>
 
+<h3 id="agent-notes">Tell agents what a key is for</h3>
+<p>A key's name says which service it opens. It doesn't say how you want it
+used. So every key can carry one line from you: what it's for, what it's
+limited to, when not to touch it. Agents are shown it beside the key, at the
+point where they decide whether to use it.</p>
+<pre><code>passbook account set OPENAI_API_KEY \
+  --note "Bills per call. Use the ChatGPT subscription where it can do the job."</code></pre>
+<p>Other notes worth writing: "the client's key, only for the acme repo", "test
+mode, never in production", "shared with the team, don't rotate without
+asking". Write one on the key's page in the window, from the command line, or
+let an agent save one when you tell it something the next agent should know.</p>
+<p>Over MCP the note comes back on <code>list_credentials</code> and
+<code>check_credentials</code>, the calls an agent makes just before it uses a
+key, and the server tells every agent on connect to follow it. On the command
+line it is part of the <code>passbook check KEY</code> answer. It is the note
+only, never the email of the account behind the key, and it stays on this
+machine.</p>
+<div class="note">
+  <p><b>A note is advice, not a lock.</b> It tells a well-behaved agent what you
+  want in one line, instead of a paragraph in every prompt. To actually keep a
+  key away from an agent or a project, use <a href="#access">the rules the broker
+  enforces</a>.</p>
+</div>
+
 <h2 id="machines">Your other machines</h2>
 <p>A bot, a server, or another laptop of yours can get keys from this machine
 with one line. Not the store. The keys you choose.</p>
@@ -512,7 +537,7 @@ and for agents that prefer one binary per action.</p>
   <tr><td><code>history</code> / <code>state</code> / <code>matrix</code></td><td>What happened, and what is true now</td></tr>
   <tr><td><code>push</code> / <code>rotate</code> / <code>services</code> / <code>used-in</code></td><td>Where each key lives, and replacing it everywhere at once</td></tr>
   <tr><td><code>stale</code></td><td>Copies of a replaced key's old value left in env files, found by value (never by name) and, with --fix, replaced in place; runs by itself after a rotation and once a day</td></tr>
-  <tr><td><code>account</code></td><td>Which provider account each key belongs to: the sign-in email, how it signs in, and its name. Asked of the providers that say (<code>account lookup</code>), typed for the rest (<code>account set</code>); kept on this machine only</td></tr>
+  <tr><td><code>account</code></td><td>Which provider account each key belongs to: the sign-in email, how it signs in, and its name, plus a note agents are shown beside the key. Asked of the providers that say (<code>account lookup</code>), typed for the rest (<code>account set</code>); kept on this machine only</td></tr>
   <tr><td><code>github</code></td><td>Connect GitHub and send keys as Actions secrets</td></tr>
   <tr><td><code>oauth</code></td><td>Grants that know how to refresh themselves</td></tr>
   <tr><td><code>mcp</code></td><td>Serve the store to an agent</td></tr>

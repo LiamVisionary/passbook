@@ -114,7 +114,9 @@ TOOLS = [
         "description": (
             "Every credential this machine holds, by NAME, grouped, with whether "
             "you are allowed to read each one. Never returns values. Call this "
-            "first: it tells you what exists without spending an approval."
+            "first: it tells you what exists without spending an approval. A key "
+            "with a `note` carries its owner's word on what it is for, what it is "
+            "limited to, or when not to use it; follow it."
         ),
         "inputSchema": {
             "type": "object",
@@ -197,7 +199,8 @@ TOOLS = [
         "title": "Check credentials exist",
         "description": (
             "Whether named credentials are set, without reading them. Use this to "
-            "decide whether a task is possible before asking for anything."
+            "decide whether a task is possible before asking for anything. `notes` "
+            "holds the owner's note on any key that has one; follow it."
         ),
         "inputSchema": {
             "type": "object",
@@ -294,7 +297,7 @@ TOOLS = [
             "Record which provider account a credential belongs to, for a provider whose "
             "API does not say (`passbook account lookup` asks the ones that do). Give what "
             "you know; a field left out is kept as it was, and an empty string clears it. "
-            "Kept on this machine only."
+            "The note is shown to every agent beside the key. Kept on this machine only."
         ),
         "inputSchema": {
             "type": "object",
@@ -306,7 +309,11 @@ TOOLS = [
                                  "email-link", "sso", "other", ""],
                         "description": "How the account signs in."},
                 "account": {"type": "string", "description": "The account, organization or team name."},
-                "note": {"type": "string", "description": "Anything else, one line (region, which console)."},
+                "note": {"type": "string",
+                         "description": "One line every agent is shown beside this key: what it is for, "
+                                        "what it is limited to, when not to use it, or which region or "
+                                        "console. Write one when the owner tells you something about a "
+                                        "key the next agent should know."},
             },
             "required": ["name"],
         },
@@ -377,9 +384,11 @@ def _visible(agent: str, names: list[str], policy: Mapping[str, Any], root: Path
     # it — a contradiction that sends an agent round in circles instead of
     # telling the owner to sign in.
     locked = _store_is_locked(root)
+    notes = _key_notes(names)
     out = []
     for name in names:
         entry: dict[str, Any] = {"name": name}
+        outsider = False
         if catalog is not None:
             entry["group"] = catalog.group_of(name, policy)
             # A closed group is not advertised to a caller outside it. The key's
@@ -393,6 +402,7 @@ def _visible(agent: str, names: list[str], policy: Mapping[str, Any], root: Path
                 if held and held["reach"] != "everyone" \
                         and passbook.project() not in held["projects"]:
                     entry["group"] = catalog.infer_group(name)
+                    outsider = True
                 elif held:
                     entry["umbrella"] = held["label"]
         if access is not None:
@@ -405,8 +415,29 @@ def _visible(agent: str, names: list[str], policy: Mapping[str, Any], root: Path
         if locked and entry["access"] == "grant":
             entry["access"] = "locked"
             entry["why"] = "the store is locked; the owner needs to sign in"
+        # The owner's line about this key: what it is for, what it is limited to,
+        # when not to use it. Shown here because this is what an agent reads just
+        # before it uses a key; kept behind `list_accounts` alone, it went unread.
+        # Not shown to a caller outside a closed umbrella, whose note may name the
+        # projects that share it, which is the thing hidden from that caller above.
+        if notes.get(name) and not outsider:
+            entry["note"] = notes[name]
         out.append(entry)
     return out
+
+
+def _key_notes(names: list[str]) -> dict[str, str]:
+    """Each key's note from its account record (passbook_accounts.py). The note only: the record's email is
+    personal data, and `list_accounts` is where an agent asks for that on purpose. Never fails a listing."""
+    try:
+        import passbook_accounts as accounts
+
+        records = accounts.read()
+    except Exception:  # noqa: BLE001 — a damaged record must not hide the keys
+        return {}
+    wanted = set(names)
+    return {name: str(entry["note"]) for name, entry in records.items()
+            if name in wanted and isinstance(entry, Mapping) and entry.get("note")}
 
 
 def _record(agent: str, name: str, *, granted: bool, reason: str, root: Path | None) -> None:
@@ -734,8 +765,21 @@ def _use_through_owner(payload: dict[str, Any], state: Mapping[str, Any], *,
 def _tool_check_credentials(arguments: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
     wanted = [str(n).strip() for n in (arguments.get("names") or []) if str(n).strip()]
     held = set(passbook.key_names())
-    return {"present": sorted(n for n in wanted if n in held),
-            "missing": sorted(n for n in wanted if n not in held)}
+    present = sorted(n for n in wanted if n in held)
+    payload: dict[str, Any] = {"present": present, "missing": sorted(n for n in wanted if n not in held)}
+    notes = _key_notes(present)
+    if notes:
+        access = _access()
+        if access is not None:
+            # Same rule as the listing: a closed umbrella's note is not told to a caller outside it.
+            policy = access.read_policy(state.get("root"))
+            for name in list(notes):
+                held_by = access.umbrella_for_key(name, policy)
+                if held_by and held_by["reach"] != "everyone" and passbook.project() not in held_by["projects"]:
+                    notes.pop(name)
+        if notes:
+            payload["notes"] = notes
+    return payload
 
 
 def _tool_vault_status(arguments: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
@@ -1012,6 +1056,8 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
             "instructions": (
                 "This machine shares one credential store between its apps, and you "
                 "can use named keys. Call `list_credentials` for names only. "
+                "A key may carry a `note` from its owner saying what it is for or "
+                "when not to use it: read it before you use the key, and follow it. "
                 "Never print a value. Prefer `credential_use` when the host provides "
                 "a managed connection; approvals and secure key entry happen in the "
                 "host app. Resume with the same idempotencyKey. Never ask for values "

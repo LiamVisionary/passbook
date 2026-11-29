@@ -1256,12 +1256,13 @@ server reaches ACP editors too without a second thing to configure.
 
 | Tool | Returns |
 | --- | --- |
-| `list_credentials` | Names, groups, and whether *this* agent may read each. Never values. |
+| `list_credentials` | Names, groups, whether *this* agent may read each, and your note on a key that has one. Never values. |
 | `get_credential` | One value, by name, checked against policy and recorded. |
-| `check_credentials` | Whether named keys exist, without reading them. |
+| `check_credentials` | Whether named keys exist, without reading them, and the owner's note on any that has one. |
 | `list_sign_ins` | OAuth accounts and whether each is still live. Never a token. |
 | `get_oauth_token` | A live access token, renewed first, so refresh is never the agent's problem. |
 | `vault_status` | Whether the store is encrypted and currently unlocked. |
+| `record_account` | Saves a key's account and note, when you tell an agent something the next one should know. |
 
 **The agent's name is a claim.** It arrives in the MCP handshake and nothing
 proves it. It is used for policy and for the record, never as authentication.
@@ -1269,6 +1270,44 @@ What it buys is the common case rather than the adversarial one. An agent asks
 for three keys instead of helping itself to your environment, you can see which
 agent asked for what, and a key that is none of an agent's business can be
 marked so.
+
+### Tell agents what a key is for
+
+A key's name says which service it opens. It doesn't say how you want it used.
+`OPENAI_API_KEY` doesn't say "this bills per call, so use my ChatGPT
+subscription where that can do the job", or "this one is the client's, keep it to
+their repo", or "test mode only". So each key can carry one line from you, and
+agents are shown it at the point where they decide whether to use the key, not
+only if they go looking.
+
+```bash
+passbook account set OPENAI_API_KEY \
+  --note "Bills per call. Use the ChatGPT subscription where it can do the job."
+```
+
+In the window, it's the note field under **Account** on the key's page. An agent
+can write one too, through `record_account`, when you tell it something about a
+key that the next agent should know.
+
+The note comes back on:
+
+- `list_credentials` and `check_credentials` over MCP, beside the key's name.
+  That's the note only, never the account's email, and the server tells every
+  agent on connect to read and follow it.
+- `passbook check KEY`, on the `account:` line under a key that is set.
+- `list_accounts`, `passbook account show` and `passbook list --accounts`.
+
+**A note is advice, not a rule.** It tells a well-behaved agent what you want,
+and it costs one line instead of a paragraph in every prompt. It doesn't stop
+anything. To actually keep a key from an agent or a project, use the rules under
+[Who can read what](#who-can-read-what), which the broker enforces. A key under a
+closed umbrella doesn't show its note to a caller outside that umbrella, because
+the note might name the projects that share it.
+
+The note lives in the key's account record: on this machine only, kept by key
+name so it outlives a rotation, and not carried by sync. If `passbook account
+lookup` finds the key now belongs to a different account, the note is dropped
+with everything else said about the old one, and the command says so.
 
 ### Agents ask first
 
@@ -1341,6 +1380,18 @@ one that hides it and also leaves its ancestry (a job handed to `launchd` or
 `cron`) can still answer. And a key that is not encrypted can be read from the
 file without asking anyone: `passbook secure` closes that.
 
+**Make sure the question reaches you.** A request arrives as a notification, and
+a Focus mode that does not let PassBook through hides it in Notification Center.
+PassBook reads your Focus settings and says which modes would: right after you
+sign in, when one would, and always under Settings, Permissions. Its buttons open
+the right page of System Settings; macOS does not let an app add itself to a Focus,
+so the last press is yours.
+
+```bash
+passbook focus                    # which Focus modes let PassBook through
+passbook focus --open focus       # open Focus in System Settings
+```
+
 ### The rules are yours to change, and only yours
 
 Which keys are guarded, whether agents ask, whether values are handed out at
@@ -1379,18 +1430,6 @@ environment turns all of it off.
 ---
 
 ## The broker
-
-**Make sure the question reaches you.** A request arrives as a notification, and
-a Focus mode that does not let PassBook through hides it in Notification Center.
-PassBook reads your Focus settings and says which modes would: right after you
-sign in, when one would, and always under Settings, Permissions. Its buttons open
-the right page of System Settings; macOS does not let an app add itself to a Focus,
-so the last press is yours.
-
-```bash
-passbook focus                    # which Focus modes let PassBook through
-passbook focus --open focus       # open Focus in System Settings
-```
 
 Without a broker, every app records its own reads, so the record is missing
 exactly the apps least likely to bother. The broker closes that and holds each

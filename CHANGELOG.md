@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Agents are shown your note on a key when they are about to use it
+
+Liam, 2026-11-29: an agent saved "never use where Liam's ChatGPT subscription can do it; API bills per call" on
+`OPENAI_API_KEY`. The note was kept, but an agent could read it only through `list_accounts`, which says it is for
+finding which account to sign in to, so an agent about to spend money with the key had no reason to look.
+
+- **`list_credentials` and `check_credentials` carry the note** beside the key's name: the note only, never the
+  account's email. The MCP server's instructions and both tools' descriptions tell an agent to read and follow it.
+- A key under a closed umbrella does not show its note to a caller outside that umbrella, the same as its group.
+- `record_account`, `passbook account set --note` and the key's page in the window describe the note as what it
+  is: one line every agent is shown beside the key.
+- A note is advice for an agent, not a rule the broker enforces. The rules that keep a key from an agent are
+  unchanged.
+
 ### A chat that declines PassBook's question by itself is no longer taken as your answer
 
 Liam, 2026-11-29: "All my agents are asking me if I got the prompt and if I approved it ... but I'm not getting

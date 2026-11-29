@@ -2061,3 +2061,15 @@ def test_a_backups_passphrase_is_made_by_passbook_unless_somebody_asks_to_type_o
     # The shell holds the same floor, and the made one comes from the command line, the one place it is made.
     assert 'run_json(&["backup", "passphrase", "--json"])' in rust
     assert "passphrase.chars().count() < 16" in rust
+
+
+def test_the_window_keeps_noticing_requests_while_nobody_is_looking_at_it():
+    """The window's page is what notices a waiting request and posts the notification.
+    WebKit throttles a page whose window is covered, minimised or started hidden, and
+    suspends it after about five minutes, which is how a whole night of requests went
+    unannounced on 2026-11-29: the window ran no check in a measured minute while
+    fifteen requests waited. The main window has to opt out of that."""
+    rust = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    builder = rust[rust.index('tauri::WebviewWindowBuilder::new(\n                app,\n                "main"'):]
+    builder = builder[:builder.index(".build()")]
+    assert ".background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)" in builder

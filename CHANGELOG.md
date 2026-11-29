@@ -4,6 +4,18 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Requests are announced while PassBook's window is out of sight
+
+Liam, 2026-11-30: "im still not fucking getting the passbook permission requests". Fifteen requests were waiting and
+PassBook had posted no notification for twelve hours. The window's page is what notices a request and posts the
+notification, every five seconds, and WebKit throttles a page whose window is covered, minimised or started hidden
+(as the background service starts it), then suspends it after about five minutes. Measured: in one minute the window
+ran no check at all. Earlier the same day it worked only while the window happened to be in view.
+
+- The window's page is no longer throttled or suspended when it is out of sight (`background_throttling` disabled on
+  the main window; macOS 14 and later). A request is announced within five seconds whether or not the window is
+  showing.
+
 ### Agents are shown your note on a key when they are about to use it
 
 Liam, 2026-11-29: an agent saved "never use where Liam's ChatGPT subscription can do it; API bills per call" on

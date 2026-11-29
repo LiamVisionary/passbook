@@ -4268,6 +4268,16 @@ fn main() {
             // The appearance chosen in Settings, so the window opens in it (see `set_appearance`).
             .theme(opening_theme)
             .title("PassBook")
+            // This page is what notices a request for a key and posts the
+            // notification about it, every five seconds. A WebKit page whose
+            // window is covered, minimised or started hidden (the broker starts
+            // the app with `open -g -j`) is throttled, then suspended after
+            // about five minutes, so requests went unannounced for as long as
+            // the window was out of sight: on 2026-11-29 the window ran no check
+            // at all in a measured minute while fifteen requests waited, and its
+            // owner got nothing. Disabled, the page keeps running while unseen.
+            // macOS 14 and later; elsewhere Tauri ignores it.
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
             .inner_size(1040.0, 760.0)
             .min_inner_size(860.0, 600.0)
             .resizable(true)

@@ -90,6 +90,121 @@ here changes what a person sees or does.
 Not fixed by this, and still true: a program running as you can replace your own `~/.local/bin/passbook`, which the
 window pipes the vault password to. Closing that means the app carrying its own runtime on every platform.
 
+## [1.10.35] — 2026-11-28
+
+### Pair your devices from the Devices page, with one press and four matching words
+
+Liam, 2026-11-28: "i really hope the UI has a very simple, easy, intutitive way to do this since most users wont want
+to use command line". Pairing two devices took a code and a fingerprint typed across, in a terminal, both ways. Now:
+
+- **Pair on the device's row.** Each device's PassBook keeps a public card: its pairing code and fingerprint, which
+  devices it is paired with, and whom it asks to pair back. The collector serves it as `guardSync`, and the Devices
+  page reads it with the sync check. A device you are not paired with has a **Pair** button.
+- **Four matching words, checked before anything is paired.** Each device shows four words on the other's row,
+  made from both fingerprints (`pair_words`), before either side pairs. Pair asks you to open PassBook on the other
+  device and go ahead only if this device's row there shows the same words. A card swapped on the other device's
+  collector cannot show the same words on both screens, so it is caught before the password is typed and before any
+  guarded key is sealed to it.
+- **The other device is asked.** After you pair, the other device's Devices page (and Attention) shows "*this device*
+  asks to pair with this device" with those words, and one **Confirm**. Its guarded keys are sealed for the new pair
+  at once (Sync now), not at the next ten-minute pass.
+- **Confirmed with this vault's password.** A program running as you can press a button but does not know the
+  password, so it cannot pair a device of its own. The desktop window's Touch ID opens the device factor, which any
+  such program can open too, so it is not offered for this. A passkey is accepted (`pair add --passkey`), where its
+  ceremony can run.
+- **Paired** rows say so, with **Unpair**. A device whose PassBook is older than this says it needs updating there.
+- `passbook sync --status --json` carries `pairing` (this device's fingerprint) and a `pairing` object on each device
+  row. `passbook pair add`/`remove` take `--json`; a failure's reason goes to stderr, where the window reads it.
+
+### Fixed: a guard set before guards were dated now reaches a paired device
+
+Every guard on the NYC Mac predated guard dates, so each envelope said the guard was set at time 0. The M2 then kept
+all 19 keys as "unguarded here since" and went on serving them in plaintext. Where a device never decided anything
+about a key (no guard, no dated change), an undated guard is now taken, toward guarded. A cleared guard there stays
+cleared, and two different undated rules keep each device's own. `RULES` now goes into each envelope's digest, so
+this release issues every envelope afresh. A device that took an envelope under older rules reads it once more
+under these, whichever of the two devices updates first.
+
+## [1.10.34] — 2026-11-28
+
+### Guarded keys travel between your paired machines, sealed to each and still guarded
+
+Liam, 2026-11-28: "i designed passbook to keep keys in sync", then "Yes, build it". A guarded key may not leave its
+machine as plaintext (1.10.33), which left his two Macs out of step on exactly the keys that matter most. Now:
+
+- **`passbook pair`** (`code`, `add`, `list`, `remove`). Run `passbook pair code` on each machine and
+  `passbook pair add CODE --fingerprint …` on the other, both ways. Adding asks for this vault's password (or
+  `--recovery`). A process running as the owner can approve a broker request, but it does not know the password, so
+  it cannot pair a device of its own and have every guarded key sealed to it. `add` lists the guarded keys that will
+  go to that machine.
+- **Sealed to the machine, signed by this one.** On each `passbook sync --apply` (the collector runs it every ten
+  minutes) the broker seals every guarded key whose reach is `tailnet` to each paired machine. That is an ephemeral
+  X25519 exchange with HKDF and AES-GCM, signed with Ed25519, as `passbook link` seals a grant. The collector serves
+  only the ciphertext, as `guardedFor` beside the values.
+- **Opened only in the broker.** This machine's guard-sync keys and its paired machines are store keys sealed under
+  the vault's data key (`PASSBOOK_GUARD_SYNC_DEVICE`, `PASSBOOK_GUARD_SYNC_PEERS`), and only the guard-sync steps can
+  read or write them:
+  - every other door (a request, `passbook run`, a proxy, a standing read) leaves them out;
+  - `seal_values` refuses to write them;
+  - a line written into the store file by hand is ignored;
+  - they never sync.
+- **The guard first, then the value, sealed at rest.** Each key arrives guarded as it was on the sender. A guard
+  cleared on one machine travels as a dated note and clears the other.
+- **The rules plain sync keeps.**
+  - The newer value wins, by the sender's own stamp.
+  - An identical value is not rewritten and moves no stamp.
+  - A key removed here is not brought back.
+  - Stamps from the future are refused.
+  - An envelope is bound to its issuer, its audience and its issue time, so a replay is refused.
+- Verification: `tests/test_passbook_guardsync.py` (8 tests) passes.
+  - The format and the rules are tested directly.
+  - Two real brokers over two sealed stores, end to end:
+    - pairing refuses a wrong password and a swapped fingerprint;
+    - the key arrives sealed and guarded, and a second pass leaves the same envelope, changes nothing and moves no
+      stamp;
+    - a rotation arrives as a new envelope, and the old one offered after it is refused as a replay.
+  - The two attacks found in review are both checked; each test fails with its fix removed:
+    - a request that opens an ordinary key does not open the device keys;
+    - a paired machine written through `seal_values`, or by hand into the store file, is not trusted.
+  - The sync pass takes only the envelope addressed to this machine, and seals nothing on a dry run.
+
+## [1.10.33] — 2026-11-28
+
+1.10.32 was tagged and never published: its build failed two GitHub-push tests because the release commit's
+parents had written `src/passbook_cli.py` without its executable bit, so the CLI could not run itself again from a
+checkout. The bit is back; everything below ships here.
+
+### A guarded key never leaves its machine by sync
+
+Liam, 2026-11-28: "Yes, close it now". A key guarded only `--to` a host was let into the collector's grant, and
+`sendable` (what `passbook add` and `passbook sync` send) checked no guard at all. So a guarded key went to every
+paired machine in plaintext and landed there unguarded.
+
+- **`may_leave_machine` refuses a guarded key** ("guarded here; a guard keeps it on this machine"). That covers
+  `passbook sync` pushes, `passbook add`'s replication, and what the Devices summary expects on other machines.
+  Clearing the guard lets it travel again.
+- Keys already copied to other machines stay there. A rotation of a guarded key no longer reaches them, until a guarded
+  key can travel sealed to a paired machine with its guard (the design is with Liam).
+- Verification: the whole suite passes (1,762, 3 skipped). The new test covers a `--to` guard and an `--into` guard
+  kept, a plain key sent, and a cleared guard travelling again.
+
+### A guard change reaches the other machines, and a guarded key is said as guarded
+
+Liam, 2026-11-28: "why are my macs passbooks not sync … i designed passbook to keep keys in sync". The M2 Max held
+`CLOUDFLARE_GATEWAY_RELEASE_TOKEN` back from the NYC Mac. The Devices summary said it would come once that machine was
+signed in, and it was signed in. Clearing its guard (`passbook guard KEY --clear`) still sent nothing until the
+collector there was restarted by hand.
+
+- **Every guard set or cleared keeps when** (`guardChanges` in the policy file; `set_guard`, `clear_guard`). A
+  collector holding a grant from before the change takes a fresh one (hivemindos `hive-env-add`), so a cleared key
+  goes out on the next pass. Setting the same guard again is not a change.
+- **A key a guard keeps on its machine is said as guarded there** (`guardedThere` in `passbook sync --status` and on
+  the Devices page), not "held … until that machine is signed in". It is not counted as missing there either.
+- **`passbook check` for a key not on this machine** says that another machine may hold it, and where to see which.
+- Verification: the whole suite passes (1,761, 3 skipped), with two new tests: a guard change keeps its time and on
+  disk, and a guarded key is reported apart and is not missing.
+- The plaintext leak found here the same day is closed in the entry above.
+
 ## [1.10.31] — 2026-11-27
 
 ### Who's working? lines up, whatever the workspaces are called

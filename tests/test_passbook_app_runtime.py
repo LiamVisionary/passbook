@@ -146,14 +146,16 @@ def test_a_copy_inside_the_app_knows_which_release_it_is(tmp_path, monkeypatch):
     """It has no installer's metadata, so the build leaves the number beside the modules. Without it the
     service the app starts could not say which release it is, and a stale one could not be told from a current."""
     stage = _staging()
-    (tmp_path / "pyproject.toml").write_text((REPO / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setattr(stage, "ROOT", tmp_path)
     monkeypatch.setattr(stage, "CLI_DIR", tmp_path / "cli")
     stage.stage_cli()
     project = re.search(r'^version = "([^"]+)"', (REPO / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
     assert (tmp_path / "cli/VERSION").read_text(encoding="utf-8").strip() == project
+    # The machine's own environment, which is what the app starts it in: it removes what could add code to the
+    # interpreter and keeps the rest. A bare one has no home folder on Windows, and the command needs one.
+    kept = {name: value for name, value in __import__("os").environ.items()
+            if not name.upper().startswith(("PYTHON", "PASSBOOK_", "HIVE_"))}
     done = __import__("subprocess").run(
         [sys.executable, str(tmp_path / "cli/passbook_cli.py"), "--version"], capture_output=True, text=True,
-        env={"PATH": "/usr/bin:/bin", "HIVE_HOME": str(tmp_path / "hive"), "PASSBOOK_NO_BRIEF": "1",
-             "SystemRoot": __import__("os").environ.get("SystemRoot", "")})
+        env={**kept, "HIVE_HOME": str(tmp_path / "hive"), "PASSBOOK_NO_BRIEF": "1"})
     assert done.stdout.strip() == project, done.stderr

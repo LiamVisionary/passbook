@@ -3337,8 +3337,34 @@ def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, st
     if granted is None:
         why = "it needs its owner's approval, and nothing is running to ask them (passbook broker start)"
         return {key: why for key in need}, set()
-    return ({key: "its owner did not allow it" for key in need if key not in granted},
+    said = _owner_said(need)
+    return ({key: said.get(key, _OWNER_WORDS["declined"]) for key in need if key not in granted},
             {key for key in need if key in granted})
+
+
+_OWNER_WORDS = {"declined": "its owner did not allow it",
+                "no answer in time": "its owner did not answer in time"}
+
+
+def _owner_said(keys: Iterable[str]) -> dict[str, str]:
+    """Which of these keys their owner was asked about and did not allow, in words."""
+    try:
+        import passbook_broker
+
+        return {key: _OWNER_WORDS.get(said, _OWNER_WORDS["declined"])
+                for key, said in passbook_broker.owner_said(keys).items()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _say_not_allowed(withheld: Mapping[str, str]) -> None:
+    """One line a key, or one line for all of them when a whole store was asked for."""
+    if len(withheld) > 4 and len(set(withheld.values())) == 1:
+        why = next(iter(withheld.values())).replace("its owner", "their owner").replace(" it", " them")
+        print(f"Not allowed: {len(withheld)} keys: {why}. Running without them.", file=sys.stderr)
+        return
+    for name, why in withheld.items():
+        print(f"Not allowed: {name}: {why}. Running without it.", file=sys.stderr)
 
 
 def _record_run_reads(app: str, reason: str, names: Iterable[str],
@@ -3404,6 +3430,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         if plan and sealed == 0:
             _record_sinks(*plan)
         return sealed
+    try:
+        # What an owner answered belongs to one run. Kept from an earlier one, it would
+        # report this run's locked key as "declined".
+        import passbook_broker
+
+        passbook_broker.forget_owner_said()
+    except Exception:  # noqa: BLE001
+        pass
     brokered = _use_broker_for_sealed_values(who, reason, args.only or ())
     resolved = dict(_store_values())
     child = dict(resolved)
@@ -3430,10 +3464,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     withheld, asked = _owner_decides(
         [name for name in passbook.key_names()
          if child.get(name) and name not in brokered and not os.environ.get(name)], who, reason)
-    for name, why in withheld.items():
+    # And a sealed one its owner was asked about and did not allow. It comes back
+    # unopened, exactly like a key in a locked vault, and used to be reported as
+    # one: "encrypted; sign in", to somebody who had just declined.
+    withheld.update({name: why for name, why in _owner_said(args.only or passbook.key_names()).items()
+                     if name not in withheld and not os.environ.get(name)
+                     and (not resolved.get(name) or str(resolved[name]).startswith("hive-sealed:"))})
+    for name in withheld:
         child.pop(name, None)
         resolved.pop(name, None)
-        print(f"Not allowed: {name}: {why}. Running without it.", file=sys.stderr)
+    _say_not_allowed(withheld)
     brokered |= asked
     # `load()` merges the process environment, so an empty result never happens.
     # The question that matters is whether the STORE's own keys resolved: if it

@@ -885,3 +885,68 @@ def test_an_agent_cannot_switch_the_asking_off(machine):
     assert _cli_as("claude-code", "policy", "--chat", "off").returncode == 0
     assert _cli_as("", "policy", "--app", "@agents", "--mode", "always").returncode == 0
     assert access.agents_mode(access.read_policy()) == ""
+
+
+# ── a sealed key its owner said no to ──────────────────────────────────────
+
+
+@pytest.fixture
+def sealed_checked(tmp_path, monkeypatch):
+    """A fully sealed store, signed in, with agents made to ask."""
+    home = tmp_path / "hive"
+    monkeypatch.setenv("HIVE_HOME", str(home))
+    for leaked in ("HIVE_ENV_FILES", "APP_SANDBOX_CONTAINER_ID", "HIVE_WORKSPACE", "PASSBOOK_OWNER_CHECK"):
+        monkeypatch.delenv(leaked, raising=False)
+    monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", "4")
+    monkeypatch.setenv("PASSBOOK_NO_NOTIFY", "1")
+    monkeypatch.setattr(vault, "SCRYPT_N", 1 << 12)
+    passbook.ensure(app="test")
+    passbook.set_values({"ALPHA": "a-value", "BETA": "b-value"})
+    profile = vault.create_profile("Owner", password=PASSWORD, root=home)["id"]
+    vault.seal_store(vault.unlock_with_password(profile, PASSWORD, root=home), profile_id=profile, root=home)
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    started = passbook_broker.start()
+    if not started.get("ok"):
+        pytest.skip(f"the broker would not start here: {started.get('detail')}")
+    try:
+        assert passbook_broker.signin(password=PASSWORD).get("ok")
+        yield home
+    finally:
+        passbook_broker.stop()
+
+
+@pytestmark_broker
+def test_a_declined_key_is_not_reported_as_a_locked_vault(sealed_checked):
+    """Seen on Liam's Mac, 2026-11-29: he declined, and the run said "In the store but
+    encrypted, and not readable here. Sign in to read them". Agents repeat that to their
+    owner as a request to sign in to a vault that is open."""
+    box, thread = _background(lambda: _run_as("claude-code"))
+    waiting = _waiting(timeout=20)
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=40)
+
+    ran = box["result"]
+    assert ran.stdout.strip() == "held 0"
+    assert "Not allowed: ALPHA: its owner did not allow it" in ran.stderr
+    assert "Sign in" not in ran.stderr and "encrypted" not in ran.stderr
+
+
+@pytestmark_broker
+def test_an_unanswered_key_says_nobody_answered(sealed_checked):
+    ran = _run_as("claude-code")
+
+    assert ran.stdout.strip() == "held 0"
+    assert "Not allowed: ALPHA: its owner did not answer in time" in ran.stderr
+    assert "Sign in" not in ran.stderr and "encrypted" not in ran.stderr
+
+
+@pytestmark_broker
+def test_an_allowed_sealed_key_still_arrives(sealed_checked):
+    box, thread = _background(lambda: _run_as("claude-code"))
+    waiting = _waiting(timeout=20)
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": True, "password": PASSWORD},
+                         timeout=30.0)
+    thread.join(timeout=40)
+
+    assert box["result"].stdout.strip() == f"held {len('a-value')}"
+    assert "Not allowed" not in box["result"].stderr

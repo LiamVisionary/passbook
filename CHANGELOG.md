@@ -4,6 +4,19 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A key you declined is no longer reported as a locked vault
+
+Seen on Liam's Mac on 2026-11-29, the day agents were first made to ask. He declined a request, and `passbook run`
+told the agent "In the store but encrypted, and not readable here … Sign in to read them". The vault was open. An
+agent repeats that to its owner as a request to sign in, which is the mistake the brief exists to prevent, now caused
+by the feature itself.
+
+- `passbook run` says what the owner answered: "Not allowed: KEY: its owner did not allow it" or "… did not answer
+  in time", and runs without the key. Nothing about signing in. When a whole store was asked for, it is one line, not
+  one per key.
+- It was already right for a key that is not encrypted, and for a store that seals reads. This was the third path:
+  an encrypted key on a machine whose reads are open, where the broker's answer came back as values and nothing else.
+
 ### An agent whose command runs in the background could still approve its own request
 
 Found on 2026-11-29 on Liam's Mac, minutes after "agents ask first" was switched on for real. The check that shipped

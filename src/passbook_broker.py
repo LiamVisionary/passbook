@@ -3438,8 +3438,29 @@ def request_through_broker(
     }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))
     if not answer or not answer.get("ok"):
         return None
+    why = answer.get("why")
+    if isinstance(why, dict):
+        _OWNER_SAID.update({str(key): str(said) for key, said in why.items()
+                            if said in ("declined", "no answer in time")})
     granted = answer.get("granted")
     return granted if isinstance(granted, dict) else {}
+
+
+# What the owner answered for the keys this process asked for and did not get.
+# `request_through_broker` hands back values and nothing else, so a key its owner
+# declined came back exactly like one in a locked vault, and the caller said
+# "encrypted; sign in" to somebody who had just said no.
+_OWNER_SAID: dict[str, str] = {}
+
+
+def owner_said(keys: Iterable[str] = ()) -> dict[str, str]:
+    """For each of these keys the owner did not allow: `declined` or `no answer in time`."""
+    wanted = set(keys)
+    return {key: said for key, said in _OWNER_SAID.items() if not wanted or key in wanted}
+
+
+def forget_owner_said() -> None:
+    _OWNER_SAID.clear()
 
 
 def seal_values(values: Mapping[str, str], *, app: str = "passbook",

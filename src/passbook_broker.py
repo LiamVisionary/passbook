@@ -3274,12 +3274,40 @@ def _dial(root: Path | None, timeout: float):
         yield client
 
 
+def _not_our_service(client: Any, payload: Mapping[str, Any], root: Path | None) -> dict[str, Any] | None:
+    """A refusal, when this is the app's own copy, `payload` carries a secret, and the process holding the socket is
+    not the service the app runs (passbook_service.py). None when the request may go.
+
+    Asked before a byte is sent: the password is the thing a process listening in the service's place is after.
+    """
+    if _WINDOWS:
+        return None  # The pipe is refused unless its server runs as you (passbook_pipe); nothing more yet.
+    try:
+        import passbook_lineage
+        import passbook_service
+    except ImportError:
+        return None
+    if not passbook_service.carries_secret(payload):
+        return None
+    runtime = passbook_service.own_runtime()
+    if runtime is None:
+        return None
+    why = passbook_service.check(passbook_lineage.peer_pid(client), store=store_root(root), runtime=runtime)
+    if not why:
+        return None
+    return {"ok": False, "code": "service-unverified", "why": why,
+            "error": f"{passbook_service.REFUSAL} ({why}.) Restart it from PassBook, then try again."}
+
+
 def _ask(payload: Mapping[str, Any], *, root: Path | None = None, timeout: float | None = None,
          report_transport_error: bool = False):
     if timeout is None:
         timeout = REQUEST_TIMEOUT if payload.get("op") == "request" else CONNECT_TIMEOUT
     try:
         with _dial(root, timeout) as client:
+            refused = _not_our_service(client, payload, root)
+            if refused:
+                return refused
             client.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
             chunks = []
             while True:
@@ -3571,6 +3599,44 @@ def vault_status(*, root: Path | None = None, workspace: str = "") -> dict[str, 
 # ── lifecycle ──────────────────────────────────────────────────────────────
 
 
+def _version_numbers(text: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in str(text).split("."))
+    except ValueError:
+        return ()
+
+
+def _service_program(package: Path) -> tuple[Path, dict[str, str], Path]:
+    """Which interpreter runs the service, in what environment, and the folder of modules it runs.
+
+    * The app's own copy starts it on the app's interpreter, sealed the way the app seals its own (no variable that
+      adds code to an interpreter or switches PassBook's checks off), so that the window can tell it is the app's
+      (passbook_service.py) and nothing outside the app has code in it.
+    * The command installed in a terminal starts the installed app's service instead of its own, when the app
+      carries one at least as new, and nothing in this environment asks for PassBook to run differently
+      (`PASSBOOK_*`, `HIVE_ENV_*`, which the app's service would drop). Then the service holding the vault's key
+      runs code no program of yours can edit, and the window can sign in to it.
+    * Otherwise, as before: this interpreter, with this copy's modules first.
+    """
+    plain = (Path(sys.executable), {**os.environ, "PYTHONPATH": os.pathsep.join(
+        [str(package), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}, package)
+    if _WINDOWS:
+        return plain
+    try:
+        import passbook_service
+    except ImportError:
+        return plain
+    runtime = passbook_service.own_runtime()
+    if runtime is not None:
+        return runtime["python"], passbook_service.sealed_environment(os.environ, runtime["cli"]), runtime["cli"]
+    installed = "site-packages" in Path(__file__).resolve().parts
+    switched = any(name.upper().startswith(("PASSBOOK_", "HIVE_ENV_")) for name in os.environ)
+    app = passbook_service.installed_app() if installed and not switched else None
+    if app and _version_numbers(app["version"]) >= _version_numbers(_package_version()) > ():
+        return app["python"], passbook_service.sealed_environment(os.environ, app["cli"]), app["cli"]
+    return plain
+
+
 def start(*, root: Path | None = None, wait: float = 5.0) -> dict[str, Any]:
     """Start the broker in the background."""
     if running(root=root):
@@ -3591,12 +3657,12 @@ def start(*, root: Path | None = None, wait: float = 5.0) -> dict[str, Any]:
     # environment said, which simply timed out; and a broker that names its own
     # store is a broker `strays()` can place later without process forensics.
     store = Path(root) if root is not None else passbook.root()
+    python, environment, modules = _service_program(package)
     process = subprocess.Popen(
-        [sys.executable, "-m", "passbook_broker", SERVE_FLAG, f"{ROOT_FLAG}={store}"],
-        cwd=str(package), **detach,
+        [str(python), "-m", "passbook_broker", SERVE_FLAG, f"{ROOT_FLAG}={store}"],
+        cwd=str(modules), **detach,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(
-            [str(package), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)},
+        env=environment,
     )
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:

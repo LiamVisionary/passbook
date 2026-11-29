@@ -1804,6 +1804,14 @@ Updating needs root afterwards, which for the code holding your credentials is
 the point rather than the cost. `passbook harden` reports what is true right now
 rather than assuming.
 
+**The window checks the service before it sends your password, and a determined
+program can still race it.** The app's command line types the password only to a
+process that is the app's own interpreter, started as the service, the way the
+app starts it. A program running as you that hands the socket to a second
+process and then becomes a real service can pass that check for a moment. The
+command in a terminal is not checked at all. A socket only root can write, or a
+service that is a signed program, would close it; neither exists yet.
+
 **Drawing a value protects the screen, not the machine.** It removes the text an
 agent reads and the copies the window could not erase. It does not stop code
 running as you from asking the store for the same key without opening the window

@@ -185,6 +185,7 @@ py-modules = [
     "passbook_pipe",
     "passbook_prompt",
     "passbook_seal",
+    "passbook_service",
     "passbook_services",
     "passbook_sinks",
     "passbook_stale",

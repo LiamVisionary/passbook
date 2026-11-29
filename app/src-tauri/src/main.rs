@@ -254,12 +254,18 @@ fn command_from(resources: &Path) -> Option<Command> {
     command.arg(entry);
     if own {
         seal_environment(&mut command, &resources.join("cli"));
+        // No cache folder at all. Python runs a compiled file from one if its header matches the source's size and
+        // time, both of which anyone can read, so any program running as you could leave a `passbook_vault` there
+        // and it would run here and in the service, with your password passing through. Seen working on
+        // 2026-11-29 against this interpreter. The compiled files the app runs are made when it is built, checked
+        // against each source by hash, and sealed inside it (scripts/stage-runtime.py), so nothing is written.
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        return Some(command);
     }
-    // Python writes `__pycache__` next to whatever it imports. Next to these
-    // modules is inside the installed app — a directory that is read-only under
-    // Program Files, and on macOS is sealed by the notarised signature, which
-    // Gatekeeper then rejects on a later launch. Somewhere else, then: still
-    // cached, so the window is not recompiling three thousand lines per click.
+    // A Python that is not the app's (a debug build, or a copy with no interpreter of its own): Python writes
+    // `__pycache__` next to whatever it imports, which is inside the installed app, read-only under Program Files
+    // and sealed on macOS. Somewhere else, then. This path protects nothing a program running as you could not
+    // change anyway: the interpreter itself is theirs to replace.
     match pycache() {
         Some(folder) => command.env("PYTHONPYCACHEPREFIX", folder),
         // Nowhere private to keep one: compile each time instead of trusting
@@ -3261,6 +3267,9 @@ mod window_tests {
         assert_eq!(set.get("PYTHONPATH"), Some(&Some(resources.join("cli").to_string_lossy().into_owned())));
         assert_eq!(set.get("PYTHONSAFEPATH"), Some(&Some("1".to_string())));
         assert_eq!(set.get("PYTHONNOUSERSITE"), Some(&Some("1".to_string())));
+        // No bytecode cache it would read from: a compiled file there runs as the module it is named for.
+        assert_eq!(set.get("PYTHONDONTWRITEBYTECODE"), Some(&Some("1".to_string())));
+        assert!(!matches!(set.get("PYTHONPYCACHEPREFIX"), Some(Some(_))), "a bytecode folder anyone running as you can fill");
         let _ = std::fs::remove_dir_all(&resources);
     }
 

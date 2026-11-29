@@ -325,6 +325,15 @@ jobs:
               PYTHONDONTWRITEBYTECODE=1 PASSBOOK_NO_BRIEF=1 HIVE_HOME="$RUNNER_TEMP/hive-smoke" \
               $launch "$found" -c "import ssl, platform, cryptography.hazmat.bindings._rust, passbook_cli, passbook_vault; assert passbook_vault.available()[0]; print('runs on', platform.machine(), 'with cryptography', cryptography.__version__, 'and', ssl.OPENSSL_VERSION)"
           fi
+          # Its compiled modules are inside it, hash-checked (flags 3 in the header), because the app gives its
+          # interpreter no cache folder to read them from: one anything running as you could write to was how a
+          # planted module ran as PassBook.
+          resources="$(dirname "$(dirname "$(dirname "$found")")")"
+          compiled="$(find "$resources/cli" -name '*.pyc' | wc -l | tr -d ' ')"
+          [ "$compiled" -gt 20 ] || { echo "only $compiled compiled modules in the app's cli" >&2; exit 1; }
+          header="$(find "$resources/cli" -name 'passbook_cli.*.pyc' | head -1)"
+          [ "$(od -An -tx1 -j4 -N4 "$header" | tr -d ' \n')" = 03000000 ] || { echo "$header is not hash-checked" >&2; exit 1; }
+          echo "$compiled compiled modules in the app's cli, hash-checked"
           if [ "${{ runner.os }}" = macOS ] && [ "${HAS_SIGNING}" = true ]; then
             app="$(find "$bundle/macos" -maxdepth 1 -name '*.app' | head -1)"
             codesign --verify --deep --strict --verbose=2 "$app"

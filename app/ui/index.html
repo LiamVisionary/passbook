@@ -5616,6 +5616,36 @@ Use the copy button to put it on the clipboard."
       </div>`;
   }
 
+  /** "Restart the service from PassBook", beside a refusal that says the service running here is not the app's.
+   *
+   *  The app's command line will not send a password, a recovery code or values to a background service it cannot
+   *  tell is its own (passbook_service.py): one any program of yours could have put in its place. The likeliest
+   *  reason by far is innocent, a service started from the terminal, and the cure is one press: it is stopped and
+   *  started again from the app. That closes the vault, which is no loss here, since signing in is what was refused. */
+  const SERVICE_REFUSED = "PassBook did not send this to the background service";
+  const serviceFix = (text) => String(text || "").includes(SERVICE_REFUSED)
+    ? `<button class="act" data-service-own="1">Restart the service from PassBook</button>` : "";
+  let restartingOwn = false;
+  document.addEventListener("click", async (event) => {
+    const button = event.target?.closest?.("[data-service-own]");
+    if (!button || restartingOwn) return;
+    restartingOwn = true;
+    button.disabled = true; button.textContent = "Restarting…";
+    const again = "PassBook's service was restarted from this app. Sign in again.";
+    try {
+      state = await invoke("broker", { action: "restart" });
+      await refreshVault();
+      if (String(notice).includes(SERVICE_REFUSED)) sayWell(again);
+      if (String(gateView?.error || "").includes(SERVICE_REFUSED)) gateView.error = again;
+      if (String(askView?.error || "").includes(SERVICE_REFUSED)) askView.error = again;
+    } catch (e) {
+      notice = said(e);
+    } finally {
+      restartingOwn = false;
+      paint(); paintGate(); paintAsk();
+    }
+  });
+
   /** The last thing that happened, said once, in the colour it deserves. */
   /** Say that something went well: the same bar, in its good colour, gone by itself in a few seconds.
    *  `notice` alone is how this window reports a failure, and it stays until dismissed. */
@@ -5629,7 +5659,7 @@ Use the copy button to put it on the clipboard."
     if (!notice) return "";
     const good = notice === saidWell || /\bcopied\.$/.test(notice);
     return `<div class="noticebar ${good ? "good" : ""}">${icon(good ? "check" : "alert")}
-      <span class="grow">${esc(notice)}</span>
+      <span class="grow">${esc(notice)}</span>${serviceFix(notice)}
       <button data-noticeclear="1" title="Dismiss" aria-label="Dismiss">${icon("cross", "tinyicon")}</button>
       </div>`;
   }
@@ -5951,7 +5981,7 @@ Use the copy button to put it on the clipboard."
           </form>` : `
           <p class="glede" style="text-align:left;margin:0">This workspace has no key of its
           own yet, so there is nothing to unlock. Give it one from the Vault page.</p>`}
-        <p class="gerror">${esc(gateView.error)}</p>
+        <p class="gerror">${esc(gateView.error)}</p>${serviceFix(gateView.error)}
         <div style="display:grid;justify-items:center">
           ${agentAskCard(row)
             ? `<button class="gback" data-gnotnow="1" ${gateView.busy ? "disabled" : ""}>Not now</button>`
@@ -6041,7 +6071,7 @@ Use the copy button to put it on the clipboard."
           <button class="gsecondary" data-gskip="1">Not now</button>`
         : `<p class="glede" style="text-align:left;margin:0">${esc(PASSKEY_ELSEWHERE)}</p>
            <button class="gsecondary" data-gskip="1">Continue</button>`}
-        <p class="gerror">${esc(gateView.error)}</p>
+        <p class="gerror">${esc(gateView.error)}</p>${serviceFix(gateView.error)}
       </section>`;
   }
 
@@ -6066,7 +6096,7 @@ Use the copy button to put it on the clipboard."
           <button class="gprimary" type="submit" ${gateView.busy ? "disabled" : ""}>
             ${gateView.busy ? "Creating…" : "Create workspace"}</button>
         </form>
-        <p class="gerror">${esc(gateView.error)}</p>
+        <p class="gerror">${esc(gateView.error)}</p>${serviceFix(gateView.error)}
         <div style="display:grid;justify-items:center">
           <button class="gback" data-gback="1">Choose a different workspace</button>
         </div>
@@ -6465,7 +6495,7 @@ Use the copy button to put it on the clipboard."
               ${esc(row.label)}${row.active ? " · current" : ""}
             </button></li>`).join("")}
         </ul>` : ""}
-        ${askView.error ? `<p class="aerr">${esc(askView.error)}</p>` : ""}
+        ${askView.error ? `<p class="aerr">${esc(askView.error)}</p>${serviceFix(askView.error)}` : ""}
         <div class="arow">
           <button class="aghost" data-acancel="1">Not now</button>
           <button class="aprimary" data-aadd="1" ${askView.busy ? "disabled" : ""}>
@@ -6490,7 +6520,7 @@ Use the copy button to put it on the clipboard."
           </div>
         </form>
         ${biometry.available ? `<button class="alink" data-abio="1">Use ${esc(biometry.label || "this device")} instead</button>` : ""}
-        ${askView.error ? `<p class="aerr">${esc(askView.error)}</p>` : ""}
+        ${askView.error ? `<p class="aerr">${esc(askView.error)}</p>${serviceFix(askView.error)}` : ""}
         <div class="arow">
           <button class="aghost" data-acancel="1">Cancel</button>
           <button class="aprimary" data-aunlock="1" ${askView.busy ? "disabled" : ""}>

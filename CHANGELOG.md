@@ -20,6 +20,43 @@ Focus that lets no app through put every one silently into Notification Center.
 
 ## [1.10.37] — 2026-11-29
 
+### The window gives your password only to the service the app runs
+
+Signing in hands the vault's password to whatever answers on PassBook's socket, `~/.hivemindos/broker.sock`, a file
+in your home folder. Any program running as you could take its place and receive the password. Once the window ran
+its own sealed command line (below), that socket was the easiest way left to the password (found in a review,
+2026-11-29).
+
+- **The app's command line checks who is listening before it sends a secret**: a password, a recovery code, a
+  passkey's secret, values to seal. The process holding the socket has to be the app's own interpreter, by the path
+  the system reports for it, started as this store's service, and started the way the app starts it (its modules
+  from inside the app only; nothing that adds code to an interpreter; none of PassBook's switches that turn its
+  own checks off). Anything else gets nothing, and the window offers **Restart the service from PassBook**.
+- **A service started from the terminal is the app's, when the app is installed.** `passbook broker start` (and
+  everything that starts the service for you) runs the installed app's service when it is at least as new and
+  nothing in the environment asks for PassBook to run differently. So the service holding the key runs code no
+  program of yours can edit, and the window signs in to it without a restart. A checkout runs its own, as before.
+
+What this does not close: a program trying hard can listen, hand the socket to a second process, and turn itself
+into a real service, so that for a moment the process the system names passes every check. That is a deliberate
+race, not a replacement. Closing it needs the system's help (a socket only root can write, or a service that is a
+signed program rather than an interpreter). The command in your terminal is not checked: its own files are yours
+to change, which is the larger hole, and `passbook harden` is what closes that. Windows is not checked yet.
+
+### The app's interpreter reads no compiled code from outside the app
+
+The app ran its interpreter with a bytecode cache in `~/.cache/passbook/pycache`, and the service it started
+inherited it. Python runs a compiled file from there when its header matches the source's size and time, and both
+are readable by anyone. So any program running as you could leave a compiled `passbook_vault` there and it would
+run inside the window's command line and the service, with your password passing through. It was tried against
+this release's interpreter on 2026-11-29 and it ran.
+
+- No cache folder. The app's interpreter never writes compiled code, and reads only what was compiled when the
+  app was built: every module, hash-checked against its source, sealed inside the app. The release checks that it
+  is there.
+- Faster than compiling on each start would be: about 380 ms a command against 720.
+- The Windows shims that run the app's copy from a terminal had the same cache under `%TEMP%`. Gone the same way.
+
 ### A new vault password is at least twelve characters, and a vault password can be changed
 
 The floor was eight characters and nothing else, so `password` was a vault password. And once one was chosen,

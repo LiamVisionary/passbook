@@ -127,12 +127,13 @@ REM setlocal keeps PASSBOOK_INVOKED_AS out of the prompt that ran this, and
 REM exit /b hands back the command's own status rather than the shim's.
 setlocal
 set "PASSBOOK_INVOKED_AS=%(name)s"
-REM Bytecode goes somewhere writable and disposable. Left to itself Python
-REM writes __pycache__ beside the modules, which is inside the installed app:
-REM the uninstaller only removes what it installed, so those .pyc files kept
-REM the install directory alive after an uninstall, and under a per-machine
-REM install the directory is not writable at all.
-set "PYTHONPYCACHEPREFIX=%%TEMP%%\\passbook-pycache"
+REM No bytecode is written, and none is read from a folder outside the app.
+REM A cache under TEMP let any program running as you leave a compiled
+REM module there that would run as PassBook. The compiled files this runs
+REM were made when the app was built, are checked against each source by
+REM hash, and sit inside the installed app.
+set "PYTHONPYCACHEPREFIX="
+set "PYTHONDONTWRITEBYTECODE=1"
 "%%~dp0..\\runtime\\python.exe" "%%~dp0..\\cli\\passbook_cli.py" %%*
 exit /b %%ERRORLEVEL%%
 """
@@ -248,6 +249,46 @@ def add_cryptography(target: Path, platforms: list[str], requirements: Path = RE
         shutil.rmtree(path, ignore_errors=True)
     # Nor the launcher scripts a wheel may bring: they name the build machine's interpreter.
     shutil.rmtree(target / "bin", ignore_errors=True)
+
+
+def interpreter_command(python: Path) -> list[str] | None:
+    """How to run the staged interpreter on this machine, or None when it cannot run here.
+
+    An Intel interpreter is staged on an Apple Silicon runner, and runs there under Rosetta when it is installed.
+    """
+    for prefix in ([], ["arch", "-x86_64"]):
+        if prefix and sys.platform != "darwin":
+            continue
+        try:
+            done = subprocess.run([*prefix, str(python), "-I", "-c", "import sys; print(sys.version_info[:2])"],
+                                  capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if done.returncode == 0:
+            return [*prefix, str(python)]
+    return None
+
+
+def precompile(python: Path, folders: list[Path]) -> int:
+    """Compile every module in `folders` with the interpreter that will run them. Returns how many were written.
+
+    Hash-checked: each file records its source's hash, and the interpreter compares them before using it, so a
+    compiled file can never stand for a source it was not made from. They are written beside the sources, inside
+    what the app's signature covers, and the app runs its interpreter with no cache folder of its own: a cache
+    anything running as you could write to was how a planted module ran as PassBook (found 2026-11-29).
+
+    Raises when the interpreter cannot run here: the app would still work, compiling each module every time it
+    starts (about twice as slow), and a release should not quietly ship that.
+    """
+    command = interpreter_command(python)
+    if command is None:
+        raise SystemExit(f"cannot run {python} on this machine, so its modules could not be compiled")
+    existing = [str(folder) for folder in folders if folder.is_dir()]
+    done = subprocess.run([*command, "-I", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode",
+                           "checked-hash", *existing], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit(f"compiling the app's modules failed:\n{(done.stdout + done.stderr).strip()[-2000:]}")
+    return sum(1 for folder in folders if folder.is_dir() for _ in folder.rglob("*.pyc"))
 
 
 def drop_libpython(lib: Path) -> list[str]:
@@ -428,7 +469,20 @@ def main() -> int:
             stage_unix_runtime(Path(args.cache), target)
         else:
             raise SystemExit(f"no pinned Python for {target}; known: {', '.join([WINDOWS_TARGET, *UNIX_RUNTIMES])}")
+    # Whatever is staged is compiled, on every run: the build's own `beforeBuildCommand` runs this again without
+    # `--runtime`, and copies the CLI afresh, so its compiled files are made again after that copy.
+    python = staged_interpreter()
+    if python is not None:
+        folders = [CLI_DIR, RUNTIME_DIR / "lib/python3.12"] if python.name == "python3" else [CLI_DIR, RUNTIME_DIR]
+        say(f"compiled: {precompile(python, folders)} modules, hash-checked, beside their sources")
     return 0
+
+
+def staged_interpreter() -> Path | None:
+    for candidate in (RUNTIME_DIR / "bin/python3", RUNTIME_DIR / "python.exe"):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 if __name__ == "__main__":

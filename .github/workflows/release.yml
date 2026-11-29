@@ -204,9 +204,16 @@ jobs:
       # whichever `passbook` or `python3` it found in the owner's home folder
       # or on PATH, which anything running as the owner can replace. Named by
       # target, because the Intel Mac build runs on an Apple Silicon runner.
+      # Staging runs on a Python chosen here, not on whatever `python3` the runner has. ubuntu-22.04's is 3.10,
+      # whose pip checked pycparser's `Requires-Python >=3.11` against itself instead of against the 3.12 it was
+      # installing for, and stopped v1.10.37's second build. 3.12 also has tarfile's extraction filters, which
+      # staging refuses to run without.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
       - name: Stage the CLI and its interpreter into the app
         shell: bash
-        run: python3 scripts/stage-runtime.py --runtime --target ${{ matrix.target }}
+        run: python scripts/stage-runtime.py --runtime --target ${{ matrix.target }}
 
       # The certificate is imported here rather than handed to the action,
       # because an unset secret is not absent. It is an empty string, and

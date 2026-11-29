@@ -286,10 +286,16 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PASSBOOK_UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          # Linux: the AppImage tool (linuxdeploy) strips every ELF file it finds, the app's interpreter among them,
+          # with a `strip` older than the files. v1.10.37's third build stopped there. The interpreter is already
+          # stripped and hash-checked, and is better carried as it was verified than rewritten on the way in.
+          NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
         with:
           projectPath: app
           tauriScript: cargo tauri
-          args: --target ${{ matrix.target }} --config src-tauri/tauri.runtime.conf.json ${{ env.UPDATER_CONFIG }}
+          # --verbose on Linux, where the bundler's helper otherwise fails with "failed to run linuxdeploy" and
+          # nothing else.
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.runtime.conf.json ${{ env.UPDATER_CONFIG }} ${{ runner.os == 'Linux' && '--verbose' || '' }}
 
       # The build must contain the interpreter it will run, in working order, or
       # the release opens on a window that can do nothing. Asked of what was

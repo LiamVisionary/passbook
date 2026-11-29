@@ -8291,6 +8291,32 @@ def _inside_agent() -> str:
         return ""
 
 
+def _person_at_terminal() -> bool:
+    """Whether somebody could be typing into this command.
+
+    `isatty()` alone is not that. On Windows it is true for the null device, which
+    is what a program gets for stdin when nobody is there, so a check built on it
+    let an agent through on exactly the platform with no other check (CI, Windows,
+    2026-11-29). A console answers `GetConsoleMode`; the null device does not.
+    """
+    try:
+        if not sys.stdin.isatty():
+            return False
+    except (AttributeError, ValueError):
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+    except Exception:  # noqa: BLE001 - not being able to tell is "nobody is there"
+        return False
+
+
 def _owners_to_loosen(what: str) -> str:
     """Why this command will not loosen who is asked, or "" when it may.
 
@@ -8303,7 +8329,7 @@ def _owners_to_loosen(what: str) -> str:
     file its owner's programs can write, and nothing here changes that.
     """
     agent = _inside_agent()
-    if not agent or sys.stdin.isatty():
+    if not agent or _person_at_terminal():
         return ""
     return (f"{what} is the owner's to do, and this command is running inside {agent}. "
             "Nothing was changed.")
@@ -8319,7 +8345,7 @@ def _owner_answer(module, payload: dict, *, quiet: bool = False) -> dict:
     """
     payload = {**payload, "agent": _inside_agent()}
     answer = module._ask(payload, timeout=30.0) or {}
-    if answer.get("code") != "owner-required" or quiet or not sys.stdin.isatty():
+    if answer.get("code") != "owner-required" or quiet or not _person_at_terminal():
         return answer
     print(answer.get("detail") or answer.get("error") or "")
     try:

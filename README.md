@@ -341,6 +341,12 @@ It creates a profile, encrypts every value, starts the broker and signs you in.
 From then on the file holds ciphertext, and the key that opens it exists only
 inside a signed-in broker process. Never on disk, never handed back to a caller.
 
+The password you choose is the one thing between a copy of that file and what is
+in it, so it has to be at least twelve characters and not one of the handful
+anybody tries first. Three or four unrelated words is enough; nothing is asked
+about capitals or symbols. Change it later with `passbook password`, which takes
+the one it has now and re-encrypts nothing.
+
 ![Security settings: encryption, profiles, recovery and backup](docs/app-security.png)
 
 ```bash

@@ -41,7 +41,8 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
           ${!current.workspace ? `<option value="new" ${choice === "new" ? "selected" : ""}>Create a HivemindOS workspace</option>` : ""}
         </select></div>
         <div class="akey"><label class="aplain" for="authorize-password">${creating() ? "Create a PassBook password" : "PassBook password"}</label>
-          <input id="authorize-password" type="password" autocomplete="${creating() ? "new-password" : "current-password"}" maxlength="4096" ${creating() ? 'minlength="8"' : ""} required ${busy ? "disabled" : ""}></div>
+          <input id="authorize-password" type="password" autocomplete="${creating() ? "new-password" : "current-password"}" maxlength="4096" ${creating() ? 'minlength="12"' : ""} required ${busy ? "disabled" : ""}>
+          ${creating() ? '<span class="ahint">12 characters or more. Three or four unrelated words is enough.</span>' : ""}</div>
         ${creating() ? '<div class="akey"><label class="aplain" for="authorize-confirm">Confirm password</label><input id="authorize-confirm" type="password" autocomplete="new-password" maxlength="4096" required></div>' : ""}
         <label class="aorigin"><input id="authorize-background" type="checkbox" ${background ? "checked" : ""} ${busy || !current.backgroundAvailable ? "disabled" : ""}> Keep approved tasks running while I am away</label>
         ${!current.backgroundAvailable ? '<p class="aorigin">Background access is unavailable on this device. Approved tasks can use keys while PassBook is open.</p>' : ""}

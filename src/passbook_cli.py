@@ -4208,21 +4208,38 @@ def _vault_or_fail():
     return module
 
 
+NEW_PASSWORD_PROMPT = "New vault password (12 characters or more): "
+
+
+def _new_password_problem(password: str) -> str:
+    """Why this cannot be a new vault password, or "" (passbook_vault.password_problem)."""
+    module = _vault()
+    return module.password_problem(password) if module is not None else ""
+
+
 def _ask_password(prompt: str = "Vault password: ", *, confirm: bool = False,
-                  from_stdin: bool = False) -> str:
+                  from_stdin: bool = False, new: bool = False) -> str:
     """Read a password without echoing it, and never from argv.
 
     A password on a command line lands in the shell history, in `ps` output, and
     in any process listing anyone on the machine can read, so there is no flag
     here that takes one — only `--password-stdin`, which is how the app and any
     other caller hands one over out of sight.
+
+    `new` is a password being chosen. One the vault would refuse is refused
+    after the first typing, not after the second: being told it is too short
+    once you have typed it twice is how a rule gets resented.
     """
     if from_stdin:
         supplied = sys.stdin.readline().rstrip("\n")
         if not supplied:
             raise ValueError("No password arrived on stdin")
+        if new and _new_password_problem(supplied):
+            raise ValueError(_new_password_problem(supplied))
         return supplied
     first = hidden_input(prompt)
+    if new and _new_password_problem(first):
+        raise ValueError(_new_password_problem(first))
     if not confirm:
         return first
     again = hidden_input("Again: ")
@@ -4331,7 +4348,7 @@ def cmd_secure(args: argparse.Namespace) -> int:
         print("that opens these credentials, and nothing else on this machine")
         print("stores it — so pick something you will not lose.")
         try:
-            password = _ask_password("New vault password: ", confirm=True,
+            password = _ask_password(NEW_PASSWORD_PROMPT, confirm=True, new=True,
                                      from_stdin=getattr(args, "password_stdin", False))
         except (EOFError, KeyboardInterrupt):
             print()
@@ -4421,7 +4438,7 @@ def cmd_profile_create(args: argparse.Namespace) -> int:
     if module is None:
         return _fail("The vault is not installed on this machine.", "Run:  passbook install")
     try:
-        password = _ask_password("New vault password: ", confirm=True,
+        password = _ask_password(NEW_PASSWORD_PROMPT, confirm=True, new=True,
                                  from_stdin=getattr(args, "password_stdin", False))
     except (EOFError, KeyboardInterrupt):
         print()
@@ -6619,7 +6636,7 @@ def _signin_bootstrap(module, args: argparse.Namespace, *, root: Path,
         return None
     print("Choose a password for PassBook on this Mac. This completes setup and signs you in.")
     try:
-        password = _ask_password("New vault password: ", confirm=True,
+        password = _ask_password(NEW_PASSWORD_PROMPT, confirm=True, new=True,
                                  from_stdin=getattr(args, "password_stdin", False))
         made = module.initialize_store(password, root=root, path=store,
                                        expected=expected, recovered=recovered)
@@ -6801,6 +6818,41 @@ def cmd_signin(args: argparse.Namespace) -> int:
         return _fail(error)
     print(answer.get("detail", "Signed in."))
     _say_rules_at_signin(answer)
+    if answer.get("factor") == "password" and not created and _new_password_problem(password):
+        # Only the moment of signing in knows what the password is like. Said every time, in one line,
+        # because a vault made under the old floor of eight characters has nothing else to tell its owner.
+        print("\nThis vault's password would not be accepted as a new one today. "
+              "Change it when you can:  passbook password", file=sys.stderr)
+    return 0
+
+
+def cmd_password(args: argparse.Namespace) -> int:
+    """Change the password of this machine's vault, by typing the one it has."""
+    module = _vault_or_fail()
+    if module is None:
+        return _fail("The vault is not installed on this machine.", "Run:  passbook install")
+    where = getattr(args, "workspace", "") or ""
+    root = module.workspace_root(where) if where else None
+    profile = module.active_profile_id(root=root)
+    if not profile:
+        return _fail("There is no vault here yet, so there is no password to change.", "Run:  passbook signin")
+    from_stdin = getattr(args, "password_stdin", False)
+    try:
+        current = _ask_password("Current vault password: ", from_stdin=from_stdin)
+        if not from_stdin:
+            # Checked before the new one is asked for: a mistyped current password is not something to
+            # find out about after choosing and typing a new one twice.
+            module.unlock_with_password(profile, current, root=root)
+        fresh = _ask_password(NEW_PASSWORD_PROMPT, confirm=True, from_stdin=from_stdin, new=True)
+        module.replace_password(profile, current, fresh, root=root)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return _fail("Cancelled; the password is unchanged.")
+    except (ValueError, module.VaultError) as error:
+        return _fail(str(error), "The password is unchanged.")
+    print("The vault password is changed. You are still signed in, and every other way in "
+          "(a passkey, this device, the recovery code) is as it was.")
+    print("It is this machine's password. Another machine keeps its own until you change it there.")
     return 0
 
 
@@ -9734,6 +9786,12 @@ def build_parser() -> argparse.ArgumentParser:
     signin.add_argument("--wait", type=float, default=300.0, metavar="SECONDS",
                         help="with --ask: how long to wait for the approval (default 300)")
     signin.set_defaults(func=cmd_signin)
+
+    password_cmd = subs.add_parser("password", help="change this machine's vault password")
+    password_cmd.add_argument("--workspace", default="", help="which workspace's vault; omit for the active one")
+    password_cmd.add_argument("--password-stdin", dest="password_stdin", action="store_true",
+                              help="read the current password, then the new one, from stdin: one a line")
+    password_cmd.set_defaults(func=cmd_password)
 
     vault_cmd = subs.add_parser("vault", help="is the vault open, and who can open it")
     vault_cmd.add_argument("--json", action="store_true")

@@ -169,8 +169,8 @@ def _recover(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction) -
             or any(body.get(key) != row[key] for key in ("storeDigest", "vaultDigest"))):
         raise ManagedError("This workspace changed during recovery. Start the connection again.", "recovery-changed")
     password = body.get("password")
-    if not isinstance(password, str) or not 8 <= len(password) <= 4096:
-        raise ManagedError("Choose a local PassBook password of at least 8 characters.", "authentication-required")
+    if not isinstance(password, str) or not password or len(password) > 4096:
+        raise ManagedError("Choose a local PassBook password.", "authentication-required")
     fingerprint = text(body.get("issuerFingerprint"), limit=128, required=True)
     if (not row["parts"] or any(not secrets.compare_digest(_fingerprint(fingerprint), _fingerprint(item["fingerprint"]))
                                for item in row["parts"])):
@@ -181,6 +181,10 @@ def _recover(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction) -
         if not binding or binding["workspace"] != row["workspace"] or profile != row.get("profile"):
             raise ManagedError("This recovery no longer matches the connected workspace.", "recovery-changed")
         return {"recovered": row["keys"], "recoveryCompleted": True}
+    if vault.password_problem(password):
+        # Past this point the password is one being chosen, for the vault this recovery makes. A retry of a
+        # recovery that finished (above) is opened with the password it was given then, whatever its length.
+        raise ManagedError(vault.password_problem(password), "authentication-required")
     if {key for item in row["parts"] for key in item["keys"]} != set(row["keys"]):
         raise ManagedError("Some encrypted keys have not arrived. Nothing was replaced.", "recovery-incomplete")
     path = workspace_path(root, row["workspace"])

@@ -4,6 +4,27 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A new vault password is at least twelve characters, and a vault password can be changed
+
+The floor was eight characters and nothing else, so `password` was a vault password. And once one was chosen,
+nothing could change it: the vault could rewrap its key under a new password and no command or screen asked it to.
+
+- **Twelve characters, and not one of the handful anybody tries first**: a common word with a year on the end, one
+  key repeated, a run along the keyboard, only digits. Nothing about capitals, digits or symbols. Whoever gets a copy
+  of the store pays for length, and three or four unrelated words is long.
+- **It is the vault's rule, said the same everywhere a password is chosen**: `passbook signin` on a new machine,
+  `passbook secure`, a new profile or workspace, a connection HivemindOS sets up, and the window. In a terminal it
+  is said after the first typing, not after the second.
+- **`passbook password` changes it**, and so does Settings → Encryption → "Change the vault password…". It takes the
+  password the vault has now. Nothing is re-encrypted, nobody is signed out, and a passkey, this device and the
+  recovery code keep working. It is this machine's password; another machine keeps its own.
+- **A vault from before still opens.** Signing in with a password that would not be accepted today says so, in one
+  line in a terminal and on the Encryption page in the window, with the way to change it.
+- **An export's passphrase has the same floor of twelve.** An export is the copy made to leave the machine. One
+  made with a shorter passphrase still imports.
+
+This refuses the obvious. It does not measure strength, and a password it accepts can still be a poor one.
+
 ### A key you declined is no longer reported as a locked vault
 
 Seen on Liam's Mac on 2026-11-29, the day agents were first made to ask. He declined a request, and `passbook run`

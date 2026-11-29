@@ -83,7 +83,7 @@ def test_an_export_carries_no_key_material_in_the_clear():
 
 
 def test_a_short_passphrase_is_refused():
-    with pytest.raises(backup.BackupError, match="at least 8"):
+    with pytest.raises(backup.BackupError, match="at least 12"):
         backup.encrypt(VALUES, "short")
 
 

@@ -488,7 +488,7 @@ def test_an_older_broker_is_named_as_the_problem_not_your_typing(monkeypatch):
     monkeypatch.setattr(passbook_broker, "running", lambda **kw: True)
     monkeypatch.setattr(passbook_broker, "vault_status", lambda **kw: {
         "ok": True, "supported": True, "unlocked": False})
-    monkeypatch.setattr(_sys, "stdin", io.StringIO("a password\n"))
+    monkeypatch.setattr(_sys, "stdin", io.StringIO("a password long enough\n"))
     monkeypatch.setattr(_sys, "stderr", io.StringIO())
     args = argparse.Namespace(profile="", workspace="", duration="always", passkey="",
                               device=False, recovery=False, password_stdin=True)

@@ -467,7 +467,7 @@ def test_a_profile_must_keep_a_password(root):
 
 
 def test_creating_a_profile_demands_a_real_password(root):
-    with pytest.raises(vault.VaultError, match="at least 8"):
+    with pytest.raises(vault.VaultError, match="at least 12"):
         vault.create_profile("Weak", password="short", root=root)
 
 

@@ -135,7 +135,8 @@
     "allow-team-activity",
     "allow-rules-ticket",
     "allow-rules-confirm",
-    "allow-rules-discard"
+    "allow-rules-discard",
+    "allow-vault-change-password"
   ],
   "local": false
 }

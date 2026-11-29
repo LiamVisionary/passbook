@@ -89,16 +89,20 @@ __all__ = [
     "available",
     "change_password",
     "DEFAULT_SKIP",
+    "MIN_PASSWORD",
     "PUBLIC_PREFIXES",
+    "check_new_password",
     "create_profile",
     "initialize_store",
     "is_sealed",
     "is_sealed_v1",
     "matches_skip",
+    "password_problem",
     "profiles",
     "read_vault",
     "remove_factor",
     "remove_profile",
+    "replace_password",
     "seal_store",
     "set_skip_list",
     "skip_list",
@@ -128,6 +132,85 @@ SCRYPT_MAXMEM = 256 * 1024 * 1024
 
 class VaultError(RuntimeError):
     """Anything the vault refuses to do."""
+
+
+# ── what a new password has to be ──────────────────────────────────────────
+
+# The vault file sits in the owner's home folder, and whoever copies it can guess
+# at its password for as long as they like, at about a tenth of a second and 64
+# MiB a guess. Eight characters was the floor, and "password" passed it.
+#
+# Twelve, and not one of the handful anybody tries first. Nothing about capitals,
+# digits or symbols: those rules make "Password1!" and are why people reuse one.
+# Length is what a guesser pays for, and three or four unrelated words is long.
+#
+# This refuses the obvious. It is not a measure of strength, and a password it
+# lets through can still be a poor one.
+#
+# It applies when a password is chosen. A vault made under the old floor still
+# opens with the password it has; signing in says so once (passbook_broker).
+MIN_PASSWORD = 12
+
+_ADVICE = "Three or four unrelated words is enough."
+
+# What is tried first, without its decoration: lower case, the digits and signs
+# that stand in for letters read as those letters, and anything stuck on either
+# end removed. So `P@ssw0rd2026!` is `password`.
+_FIRST_GUESSES = frozenset("""
+    password passwort pass word secret letmein welcome login admin administrator root user guest master
+    qwerty qwertz azerty asdf asdfgh zxcvbn iloveyou love trustno changeme change default temp test testing
+    passbook vault keys key hive hivemind dragon monkey shadow sunshine princess football baseball soccer
+    hockey superman batman starwars pokemon whatever freedom computer internet google apple samsung
+    michael jennifer jordan charlie hunter ashley daniel thomas summer winter spring autumn
+    abc abcd xyz hello please mypassword mypass thepassword
+""".split())
+_STANDS_FOR = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+                             "@": "a", "$": "s", "!": "i", "|": "i"})
+# Keys that sit next to each other, and the runs everybody knows.
+_RUNS = ("qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890", "abcdefghijklmnopqrstuvwxyz",
+         "qwertzuiop", "azertyuiop",
+         # The same idea down the keyboard and across the top two rows.
+         "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p", "1q2w3e4r5t6y7u8i9o0p", "qazwsxedcrfvtgbyhnujmikolp")
+
+
+def _made_of_first_guesses(letters: str) -> bool:
+    """Is this one of those words, or two or three of them end to end?"""
+    reach = {0}
+    for _ in range(3):
+        reach |= {start + len(word) for start in reach for word in _FIRST_GUESSES
+                  if letters.startswith(word, start)}
+    return bool(letters) and len(letters) in reach
+
+
+def _breaks(text: str) -> int:
+    """How many times the next character is neither the same nor the neighbouring key."""
+    pairs = {a + b for run in _RUNS for a, b in zip(run, run[1:])}
+    return sum(1 for a, b in zip(text, text[1:]) if a != b and a + b not in pairs and b + a not in pairs)
+
+
+def password_problem(password: str) -> str:
+    """Why this cannot be a new vault password, in words for whoever typed it. Empty when it can."""
+    password = str(password)
+    if len(password) < MIN_PASSWORD:
+        return f"A vault password must be at least {MIN_PASSWORD} characters. {_ADVICE}"
+    lowered = password.lower()
+    if lowered.isdigit():
+        return f"A vault password of only digits is among the first things tried. {_ADVICE}"
+    if len(set(lowered)) < 5 or _breaks(lowered) <= 2:
+        return ("That password is a character repeated or a run of neighbouring keys, "
+                f"which is among the first things tried. {_ADVICE}")
+    core = lowered.strip("0123456789 !@#$%^&*()-_=+.,;:?/\\|~`'\"[]{}<>")
+    letters = "".join(ch for ch in core.translate(_STANDS_FOR) if ch.isalpha())
+    plain = "".join(ch for ch in core if ch.isalpha())
+    if _made_of_first_guesses(letters) or _made_of_first_guesses(plain):
+        return f"That password is one of the first anybody would try. {_ADVICE}"
+    return ""
+
+
+def check_new_password(password: str) -> None:
+    problem = password_problem(password)
+    if problem:
+        raise VaultError(problem)
 
 
 class Locked(VaultError):
@@ -367,8 +450,7 @@ def create_profile(
     _require_crypto()
     if not str(label).strip():
         raise VaultError("A profile needs a label")
-    if len(password) < 8:
-        raise VaultError("A vault password must be at least 8 characters")
+    check_new_password(password)
 
     vault = read_vault(root=root)
     profile_id = _b64(os.urandom(9))
@@ -437,8 +519,7 @@ def add_password_factor(
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Add another password. Needs the data key, so it needs an open vault."""
-    if len(new_password) < 8:
-        raise VaultError("A vault password must be at least 8 characters")
+    check_new_password(new_password)
     vault = read_vault(root=root)
     profile = _find_profile(vault, profile_id)
     factor = _attach_password(profile, dek, new_password, label=label)
@@ -683,8 +764,7 @@ def change_password(
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Rewrap the data key under a new password. 32 bytes, not 279 values."""
-    if len(new_password) < 8:
-        raise VaultError("A vault password must be at least 8 characters")
+    check_new_password(new_password)
     vault = read_vault(root=root)
     profile = _find_profile(vault, profile_id)
     candidates = _factors_of(profile, "password")
@@ -700,6 +780,34 @@ def change_password(
     target["rotated_at"] = _now()
     _save_vault(vault, root=root)
     return {"id": target["id"], "rotated_at": target["rotated_at"]}
+
+
+def replace_password(
+    profile_id: str, current: str, new_password: str, *, root: Path | None = None,
+) -> dict[str, Any]:
+    """Change a password by typing the one it has. The data key, and so every value, stays as it is.
+
+    `change_password` needs the data key and so an open vault. This needs what
+    the person at the keyboard has: the password. Whichever password factor the
+    current one opens is the one rewrapped, so a profile with two keeps the other.
+    Every other way in (a passkey, this device, the recovery code) is untouched.
+    """
+    check_new_password(new_password)
+    if new_password == current:
+        raise VaultError("That is the password this vault already has.")
+    profile = _find_profile(read_vault(root=root), profile_id)
+    candidates = _factors_of(profile, "password")
+    if not candidates:
+        raise Locked("This profile has no password factor")
+    for factor in candidates:
+        try:
+            dek = _unwrap(factor["wrapped"], _password_kek(current, factor.get("params", {})),
+                          profile_id=profile["id"], factor_id=factor["id"])
+        except InvalidFactor:
+            continue
+        return change_password(profile_id, dek=dek, new_password=new_password,
+                               factor_id=factor["id"], root=root)
+    raise InvalidFactor("Wrong password")
 
 
 # ── sealing values ─────────────────────────────────────────────────────────

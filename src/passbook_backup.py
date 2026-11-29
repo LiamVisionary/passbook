@@ -101,9 +101,14 @@ def body(values: Mapping[str, str], *, workspace: str = "",
 
 # ── encrypted (the default) ────────────────────────────────────────────────
 
+MIN_PASSPHRASE = 12
+
 def encrypt(values: Mapping[str, str], passphrase: str, **meta: Any) -> str:
-    if len(passphrase) < 8:
-        raise BackupError("An export passphrase must be at least 8 characters")
+    # The same floor as a vault password (passbook_vault.MIN_PASSWORD), and for a stronger reason: an export
+    # is the copy made to leave the machine, and whoever ends up holding it can guess for as long as they like.
+    if len(passphrase) < MIN_PASSPHRASE:
+        raise BackupError(f"An export passphrase must be at least {MIN_PASSPHRASE} characters. "
+                          "Three or four unrelated words is enough.")
     AESGCM = _aesgcm()
     salt = os.urandom(16)
     kek = _scrypt(passphrase.encode("utf-8"), salt=salt, n=SCRYPT_N,

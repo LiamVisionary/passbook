@@ -1690,6 +1690,13 @@ Use the copy button to put it on the clipboard."
   let addingProfile = false;
   // Turning encryption off is a press away, not a password box that is always out.
   let unsealing = false;
+  // Changing the vault password, the same way. And whether the password this window was last signed in
+  // with is shorter than a new one may be: only signing in knows (vault_signin), so it is kept here and
+  // not asked of the vault, which never learns anything about a password but whether it opens.
+  let changingPw = false;
+  let passwordShort = false;
+  const notePassword = (v) => { if (typeof v?.password_short === "boolean") passwordShort = v.password_short; };
+  const NEW_PASSWORD_HINT = "12 characters or more. Three or four unrelated words is enough.";
   let recoveryCode = "";
   // Which row is mid-edit. The background refresh must not wipe a half-typed
   // value out from under someone, so polling pauses while this is set.
@@ -1771,7 +1778,7 @@ Use the copy button to put it on the clipboard."
    *
    *  Every one of these commands repaints twice, to gray the page and to un-gray it, and a repaint
    *  rebuilds every field empty. That is right when the press worked. When it was refused ("a vault
-   *  password must be at least 8 characters") it meant typing the name and the password again to fix
+   *  password must be at least 12 characters") it meant typing the name and the password again to fix
    *  one of them. A refused press gives back what was in the fields; one that worked still clears them.
    */
   function typedNow() {
@@ -1799,9 +1806,10 @@ Use the copy button to put it on the clipboard."
     const typed = typedNow();
     let refused = false;
     busy = true; paint();
-    try { vault = await invoke(name, args); notice = ""; }
+    try { vault = await invoke(name, args); notePassword(vault); notice = ""; }
     catch (e) { notice = said(e); refused = true; }
     finally { busy = false; paint(); if (refused) giveBack(typed); }
+    return !refused;
   }
 
   /** Approval requests, put in front of you by PassBook itself.
@@ -3194,10 +3202,10 @@ Use the copy button to put it on the clipboard."
         value under it, and signs you in.</p>
         <div class="addrow">
           <input id="sec-label" placeholder="Your name" spellcheck="false" value="Owner" />
-          <input id="sec-pw" type="password" placeholder="New vault password" />
+          <input id="sec-pw" type="password" autocomplete="new-password" placeholder="New vault password" />
           <button class="act primary" id="sec-go" ${busy ? "disabled" : ""}>Secure this device</button>
         </div>
-        <p class="note">Nothing else on this device stores that password, so pick
+        <p class="note">${NEW_PASSWORD_HINT} Nothing else on this device stores that password, so pick
         something you will not lose. You can undo the whole thing later.</p>
         ${aside(`<p>Values behind a framework's public prefix stay readable \u2014 a build
           inlines those into a browser bundle long before anyone could sign in, so
@@ -3232,6 +3240,20 @@ Use the copy button to put it on the clipboard."
             <button class="act destructive" id="unseal-go" ${busy ? "disabled" : ""}>Turn off encryption</button>
           </div>` : `<div class="addrow two"><span></span>
             <button class="act" data-unsealopen="1" ${busy ? "disabled" : ""}>Turn off encryption\u2026</button></div>`) : ""}
+        ${sealed && v?.unlocked ? (changingPw ? `
+          <div class="addrow">
+            <input id="cp-old" type="password" autocomplete="current-password" placeholder="Current vault password" aria-label="Current vault password" />
+            <input id="cp-new" type="password" autocomplete="new-password" placeholder="New vault password" aria-label="New vault password" />
+            <button class="act primary" id="cp-go" ${busy ? "disabled" : ""}>Change password</button>
+          </div>
+          <div class="addrow two"><span class="note">${NEW_PASSWORD_HINT} Nothing is re-encrypted and you stay
+            signed in. A passkey, this device and the recovery code keep working.</span>
+            <button class="act" data-cpclose="1" ${busy ? "disabled" : ""}>Cancel</button></div>` : `
+          ${passwordShort ? `<p class="note err">The password you signed in with is shorter than PassBook now asks
+            of a new one. It still works. Whoever gets a copy of this store can guess at a short one, so change
+            it when you can.</p>` : ""}
+          <div class="addrow two"><span></span>
+            <button class="act" data-cpopen="1" ${busy ? "disabled" : ""}>Change the vault password\u2026</button></div>`) : ""}
         ${aside(`<p>Encryption protects the store on a stolen laptop, a backup, a synced
           home folder, or a copy that ends up in a repo. While you are signed in, code
           running as you can still ask for a key \u2014 that is what Permissions are
@@ -3661,9 +3683,9 @@ Use the copy button to put it on the clipboard."
           : `<div class="empty">No profiles yet.</div>`}
         ${addingProfile ? `<div class="addrow">
           <input id="np-label" placeholder="Name for the new profile" spellcheck="false" />
-          <input id="np-pw" type="password" placeholder="A password for it" />
+          <input id="np-pw" type="password" autocomplete="new-password" placeholder="A password for it" />
           <button class="act primary" id="np-create" ${busy ? "disabled" : ""}>Create</button>
-        </div>` : ""}
+        </div><p class="note">${NEW_PASSWORD_HINT}</p>` : ""}
         ${aside(`<p>A profile is a sign-in and the key it holds, not a separate store.
           Every profile lists the same keys; what changes is whose key opens them.</p>
           <p>Adding one does not switch to it — press <strong>Use</strong> when you mean
@@ -6038,7 +6060,8 @@ Use the copy button to put it on the clipboard."
             <input id="g-name" type="text" autocomplete="off" maxlength="40" required />
           </label>
           <label>Its password
-            <input id="g-newpw" type="password" autocomplete="new-password" required />
+            <input id="g-newpw" type="password" autocomplete="new-password" minlength="12" required />
+            <span class="sub">${NEW_PASSWORD_HINT}</span>
           </label>
           <button class="gprimary" type="submit" ${gateView.busy ? "disabled" : ""}>
             ${gateView.busy ? "Creating…" : "Create workspace"}</button>
@@ -6316,6 +6339,7 @@ Use the copy button to put it on the clipboard."
             profile: "", password, duration: "always",
             workspace: gateView.chosen?.id ?? "",
           });
+          notePassword(vault);
           if (gateView.chosen && !gateView.chosen.active) {
             state = await invoke("set_workspace", { name: gateView.chosen.id });
           } else {
@@ -6646,6 +6670,7 @@ Use the copy button to put it on the clipboard."
       vault = await invoke("vault_signin", {
         profile: "", password, duration: "always", workspace: askTarget()?.id ?? "",
       });
+      notePassword(vault);
       unlockWindow();
       askView.busy = false;
       await askApply();
@@ -7970,6 +7995,14 @@ Use the copy button to put it on the clipboard."
       unsealing = true; paint(); document.getElementById("sl-pw")?.focus();
     });
     main.querySelectorAll("[data-unsealclose]").forEach((b) => b.onclick = () => { unsealing = false; paint(); });
+    wire("cp-go", async () => {
+      const changed = await callVault("vault_change_password", { current: pwd("cp-old"), fresh: pwd("cp-new"), workspace: "" });
+      if (changed) { changingPw = false; passwordShort = false; sayWell("The vault password is changed."); paint(); }
+    });
+    main.querySelectorAll("[data-cpopen]").forEach((b) => b.onclick = () => {
+      changingPw = true; paint(); document.getElementById("cp-old")?.focus();
+    });
+    main.querySelectorAll("[data-cpclose]").forEach((b) => b.onclick = () => { changingPw = false; paint(); });
     wire("sec-go", () => callVault("vault_secure",
       { label: document.getElementById("sec-label")?.value ?? "", password: pwd("sec-pw") }));
     wire("np-create", () => callVault("vault_create_profile",
@@ -7977,7 +8010,7 @@ Use the copy button to put it on the clipboard."
 
     // Enter submits the password field it is in, because a password field that
     // needs a mouse to submit is one people retype.
-    [["si-pw", "si-go"], ["sl-pw", "unseal-go"], ["rc-pw", "rc-go"], ["seal-pw", "seal-go"],
+    [["si-pw", "si-go"], ["sl-pw", "unseal-go"], ["rc-pw", "rc-go"], ["seal-pw", "seal-go"], ["cp-new", "cp-go"],
      ["sec-pw", "sec-go"], ["np-pw", "np-create"], ["sw-pw", "sw-go"]].forEach(([field, button]) => {
       const input = document.getElementById(field);
       if (input) input.onkeydown = (e) => { if (e.key === "Enter") document.getElementById(button)?.click(); };

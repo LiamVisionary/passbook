@@ -192,7 +192,7 @@ def test_a_short_password_is_refused_without_a_traceback(machine):
     done = _cli("profile", "create", "Weak", "--password-stdin", home=machine, stdin="short\n")
     assert done.returncode == 1
     assert "Traceback" not in done.stderr
-    assert "8 characters" in done.stderr
+    assert "at least 12 characters" in done.stderr
 
 
 def test_seal_and_unseal_over_stdin_both_exit_zero(machine):
@@ -1587,7 +1587,7 @@ def test_a_refusal_on_the_security_page_is_shown():
 
 
 def test_a_refused_press_gives_back_what_was_typed():
-    """"A vault password must be at least 8 characters", and then the name and the password to type again.
+    """"A vault password must be at least 12 characters", and then the name and the password to type again.
 
     The commands behind most of the window's forms repaint twice, to gray the page and to un-gray it,
     and a repaint rebuilds every field empty. Right when the press worked; when it was refused, the

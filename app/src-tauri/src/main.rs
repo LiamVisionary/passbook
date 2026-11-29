@@ -2590,6 +2590,42 @@ fn vault_state() -> Result<Value, String> {
     run_json(&["vault", "--json"])
 }
 
+/// The fewest characters a new vault password may have: `MIN_PASSWORD` in passbook_vault.py, which is
+/// where the rule is. This is its length only, said before a command is started. The rest of it (the
+/// passwords anybody tries first) is refused by the command, in the same words wherever it is typed.
+const MIN_PASSWORD: usize = 12;
+
+fn too_short_for_a_vault(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(format!(
+            "A vault password must be at least {MIN_PASSWORD} characters. Three or four unrelated words is enough."
+        ));
+    }
+    Ok(())
+}
+
+/// Change this vault's password, by typing the one it has.
+///
+/// Two lines to the command, the current password and then the new one, so neither is ever an argument.
+/// The data key does not change, so nothing is re-encrypted and nobody is signed out.
+#[tauri::command(async)]
+fn vault_change_password(current: String, fresh: String, workspace: String) -> Result<Value, String> {
+    if current.is_empty() {
+        return Err("Type the password this vault has now.".into());
+    }
+    too_short_for_a_vault(&fresh)?;
+    if current.contains('\n') || fresh.contains('\n') {
+        return Err("A password cannot hold a line break.".into());
+    }
+    let mut args = vec!["password", "--password-stdin"];
+    if !workspace.trim().is_empty() {
+        args.push("--workspace");
+        args.push(workspace.trim());
+    }
+    run_with_password(&args, &format!("{current}\n{fresh}"))?;
+    vault_state()
+}
+
 /// Open the vault. An empty `duration` takes the CLI's default, which is a
 /// session that lasts until somebody locks it — agents read credentials at
 /// four in the morning, and a vault that closes itself overnight does not
@@ -2620,7 +2656,13 @@ fn vault_signin(
         args.push(duration.trim());
     }
     run_with_password(&args, &password)?;
-    vault_state()
+    let mut state = vault_state()?;
+    // Only this moment knows what the password is like. A vault made under the old floor of eight
+    // characters still opens; the page offers to change it (securityGroup), and that is all this is for.
+    if let Some(fields) = state.as_object_mut() {
+        fields.insert("password_short".into(), Value::Bool(password.chars().count() < MIN_PASSWORD));
+    }
+    Ok(state)
 }
 
 /// Wrap a workspace's data key with a passkey's PRF output.
@@ -2838,9 +2880,7 @@ fn vault_create_workspace(name: String, password: String) -> Result<Value, Strin
     if name.is_empty() {
         return Err("Give the workspace a name.".into());
     }
-    if password.chars().count() < 8 {
-        return Err("A vault password must be at least 8 characters.".into());
-    }
+    too_short_for_a_vault(&password)?;
     let _ = run(&["broker", "start"]);
     run_with_password(
         &["profile", "create", "Owner", "--use", "--workspace", name.as_str(),
@@ -2876,9 +2916,7 @@ fn vault_create_profile(label: String, password: String) -> Result<Value, String
     if label.trim().is_empty() {
         return Err("Give the profile a name.".into());
     }
-    if password.chars().count() < 8 {
-        return Err("A vault password must be at least 8 characters.".into());
-    }
+    too_short_for_a_vault(&password)?;
     run_with_password(&["profile", "create", label.trim(), "--password-stdin"], &password)?;
     vault_state()
 }
@@ -2962,8 +3000,9 @@ fn export_store(path: String, shape: String, passphrase: String, note: String) -
     if shape == "plain" {
         run(&args)?;
     } else {
-        if passphrase.chars().count() < 8 {
-            return Err("An export passphrase must be at least 8 characters.".into());
+        if passphrase.chars().count() < MIN_PASSWORD {
+            return Err(format!("An export passphrase must be at least {MIN_PASSWORD} characters. \
+                                Three or four unrelated words is enough."));
         }
         args.push("--password-stdin");
         run_with_password(&args, &passphrase)?;
@@ -3051,9 +3090,7 @@ fn set_workspace(name: String) -> Result<Value, String> {
 /// secured a machine, which is exactly the thing a first-run screen is for.
 #[tauri::command(async)]
 fn vault_secure(label: String, password: String) -> Result<Value, String> {
-    if password.chars().count() < 8 {
-        return Err("A vault password must be at least 8 characters.".into());
-    }
+    too_short_for_a_vault(&password)?;
     let name = if label.trim().is_empty() { "Owner" } else { label.trim() };
     run_with_password(&["secure", "--profile-name", name, "--password-stdin"], &password)?;
     vault_state()
@@ -4269,7 +4306,7 @@ fn main() {
             backup_list, backup_passphrase, backup_store, backup_restore, backup_remove,
             phone_add, phone_check, phone_confirm, phone_list, phone_remove,
             team_invite, team_list, team_remove, team_activity,
-            rules_ticket, rules_confirm, rules_discard
+            rules_ticket, rules_confirm, rules_discard, vault_change_password
         ])
         .run(tauri::generate_context!())
         .expect("PassBook failed to start");

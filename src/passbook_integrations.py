@@ -131,9 +131,11 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     password = body.get("password")
     target = path.parent
     existing_profile = vault.active_profile_id(root=target)
-    if not isinstance(password, str) or not (1 if existing_profile else 8) <= len(password) <= 4096:
-        raise ManagedError("Enter your PassBook password" + ("." if existing_profile else " (at least 8 characters)."),
-                           "authentication-required")
+    if not isinstance(password, str) or not password or len(password) > 4096:
+        raise ManagedError("Enter your PassBook password.", "authentication-required")
+    if not existing_profile and vault.password_problem(password):
+        # A password being chosen here, for a vault this makes. One that already exists opens with what it has.
+        raise ManagedError(vault.password_problem(password), "authentication-required")
     recovered = {}
     if body.get("recoveryId"):
         import passbook_managed_recovery

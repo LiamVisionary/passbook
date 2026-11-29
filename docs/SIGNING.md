@@ -143,3 +143,25 @@ release address. It needs no signing identity and takes a few minutes:
 It proves the code that is about to ship can install the release before it.
 After publishing, run it once more: the same copy should take the new release,
 and the new release should start without printing anything.
+
+## Updating a pinned action
+
+Every `uses:` in `.github/workflows/` names an action by its commit, with the tag it was taken from in a comment:
+
+```yaml
+- uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5  # v0
+```
+
+The release workflow holds the update-signing key, the Apple certificate and the Azure sign-in. A tag such as
+`@v0` is whatever its owner last pointed it at, so a moved tag would run new code beside those secrets, and every
+installed app would take the update it signed. A commit cannot be moved. `tests/test_passbook_workflows.py` fails
+if a tag comes back.
+
+To take a newer version of one, read what changed between the two commits, then replace the commit:
+
+```bash
+gh api repos/tauri-apps/tauri-action/commits/v0 --jq .sha
+```
+
+`dtolnay/rust-toolchain` is pinned to a commit of its `stable` branch, whose default toolchain is `stable`. Pin to a
+commit of that branch, not of `master`, or name the toolchain in `with:`.

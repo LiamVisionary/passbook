@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.37] — 2026-11-29
+
 ### A new vault password is at least twelve characters, and a vault password can be changed
 
 The floor was eight characters and nothing else, so `password` was a vault password. And once one was chosen,

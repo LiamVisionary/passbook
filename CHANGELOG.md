@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.36] — 2026-11-29
+
 ### Agents ask before they use a key, and you choose how long the answer stands
 
 Liam, 2026-11-29: "even when I'm signed in, then they kind of just go ahead and use the keys as they want. But is it

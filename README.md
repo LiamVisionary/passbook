@@ -1267,6 +1267,72 @@ for three keys instead of helping itself to your environment, you can see which
 agent asked for what, and a key that is none of an agent's business can be
 marked so.
 
+### Agents ask first
+
+By default an open vault answers everything. Turn on **Settings → Permissions →
+Coding agents → Ask me first**, or:
+
+```bash
+passbook policy --app @agents --mode ask      # back to normal: --mode always
+```
+
+From then on a coding agent that wants a key has to ask, and your own programs
+and scheduled jobs do not. An agent is Claude Code, Codex, Cursor or Gemini CLI
+running a command (each sets a variable PassBook recognises), anything that
+calls over MCP, and anything started with `PASSBOOK_AGENT=<name>`.
+
+The request says which agent, which keys by name, and what for, and you choose
+how long the answer stands:
+
+| Answer | What it means |
+| --- | --- |
+| Just once | This use. |
+| 1 hour, 1 week, 1 month | The same agent may use the same keys until then without asking. |
+| Until I end it | The same, with no end date. |
+| Don't allow | The agent is told it was declined. |
+
+Whatever you allowed is listed under **Allowed without asking**, with an End
+button on each row. `passbook policy` prints the same list and
+`passbook lock <id>` ends one.
+
+**Where you answer.** PassBook's window (a week or longer asks for Touch ID
+where the Mac has it), your phone if one is linked (once, or an hour), a host
+app such as HivemindOS, or a terminal of your own:
+
+```bash
+passbook approve                         # what is waiting
+passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decline
+```
+
+**In the agent's own chat.** A chat program that supports MCP elicitation shows
+the question itself, as a form beside the conversation: `passbook mcp` asks it
+to. The model does not see the form and cannot fill it in. Because the answer
+still travels through the program that asked, how much it may grant is your
+setting, **Answering in the agent's own chat**:
+
+```bash
+passbook policy --chat off | short | full
+```
+
+`short` is the default: once, or an hour. `full` lets a chat grant anything the
+window can. A guarded key is never asked about in chat. A chat that cannot show
+the form changes nothing: the request waits in PassBook as before.
+
+**The agent cannot answer for you.** An approval that comes from inside the
+session that asked is refused and recorded: the agent's own
+`passbook approve <id>`, or a `passbook unlock` after it was made to ask.
+PassBook tells them apart by ancestry, which process started which. If you
+really are at a terminal inside that session, `passbook approve` asks for the
+vault password instead. `PASSBOOK_OWNER_CHECK=off` in the broker's environment
+turns the check off.
+
+Three limits, said plainly. An agent's name is its own word, so one that hides
+what it is (`env -u CLAUDECODE passbook run …`) is not asked. Ancestry stops the
+answer a helpful agent reaches for, and a program that sets out to cheat can
+leave its ancestry by handing a job to `launchd` or `cron`. And a key that is not
+encrypted can be read from the file without asking anyone: `passbook secure`
+closes that.
+
 ---
 
 ## The broker

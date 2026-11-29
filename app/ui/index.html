@@ -460,6 +460,28 @@
     font: inherit; font-size: 12px; font-weight: 600; padding: 4px 12px; border-radius: 7px; cursor: default;
   }
   .banner button:hover { background: #fff; }
+
+  /* A request for a key: who, which keys, what for, then how long and yes or no.
+     Drawn as a card, not a banner, because it is read before it is answered. */
+  .keyask { background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+         border-radius: var(--radius); padding: 13px 15px 12px; margin-bottom: 14px; box-shadow: var(--shadow); }
+  .keyask .who { font-size: 13.5px; line-height: 1.4; }
+  .keyask .who b { font-weight: 650; }
+  .keyask .keys { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .keyask .keys span { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace;
+                    background: var(--chip2); border-radius: 5px; padding: 2px 7px; }
+  .keyask dl { margin: 9px 0 0; display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; font-size: 12px; }
+  .keyask dt { color: var(--ink3); }
+  .keyask dd { margin: 0; color: var(--ink2); min-width: 0; overflow-wrap: anywhere; }
+  .keyask .span { margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .keyask .span > span { font-size: 12px; color: var(--ink3); }
+  .keyask .seg { flex-wrap: wrap; }
+  .keyask .go { margin-top: 11px; display: flex; gap: 8px; align-items: center; }
+  .keyask .go button { font: inherit; font-size: 12.5px; font-weight: 600; padding: 5px 16px;
+                    border-radius: 7px; cursor: default; border: 1px solid var(--line); background: var(--card); color: var(--ink1); }
+  .keyask .go button.yes { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .keyask .go button:disabled { opacity: .55; }
+  .keyask .go .hint { font-size: 11.5px; color: var(--ink3); margin-left: 2px; }
   .empty {
     color: var(--ink3); padding: 26px 14px; font-size: 12.5px;
     display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center;
@@ -1809,12 +1831,13 @@ Use the copy button to put it on the clipboard."
       const names = (request.keys || []).slice(0, 3).join(", ");
       const rest = (request.keys || []).length - 3;
       const verb = { add: "wants to add", modify: "wants to change",
-                     delete: "wants to remove" }[request.kind] || "wants to read";
+                     delete: "wants to remove" }[request.kind] || "is asking to use";
+      const reason = plainReason(request.reason);
       try {
         api.sendNotification({
           title: "PassBook",
-          body: `${request.app} ${verb} ${names || "a credential"}${
-            rest > 0 ? ` and ${rest} more` : ""}`,
+          body: `${askerOf(request) || "A program"} ${verb} ${names || "a key"}${
+            rest > 0 ? ` and ${rest} more` : ""}${reason ? `\n${reason}` : ""}`,
         });
       } catch { /* a refused notification must not stop the request */ }
     }
@@ -4895,6 +4918,55 @@ Use the copy button to put it on the clipboard."
    *  That switch now lives on the key, where it is a property of the key. What
    *  is left here is the part that is genuinely global.
    */
+  /** The span chosen on each waiting request. Kept here because every repaint rebuilds the
+   *  card, and a choice that reset to "once" each time the state refreshed would be a trap. */
+  const askSpan = {};
+  // Declared as functions so the notification, which is drawn from earlier in this file, can use them.
+  function askerOf(item) {
+    const names = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", "gemini-cli": "Gemini CLI", hermes: "Hermes" };
+    return item.asker || names[item.agent] || item.agent || item.app || "";
+  }
+  function plainReason(text) {
+    return String(text || "").replace(/\s*\[[a-z]+ caller\]\s*$/, "").replace(/^approved:\s*/, "");
+  }
+  function timeLeft(seconds) {
+    if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))} min left`;
+    if (seconds < 172800) return `${Math.round(seconds / 3600)} h left`;
+    return `${Math.round(seconds / 86400)} days left`;
+  }
+
+  /** One waiting request. A request to use a key offers how long the answer stands, as one
+   *  segmented choice; a request to add, change or remove one is answered each time. */
+  function askCard(p) {
+    const keys = p.keys || [];
+    const choices = p.kind && p.kind !== "read" ? [] : (p.choices?.length ? p.choices : state.access?.grant_choices || []);
+    const span = choices.some((c) => c.for === askSpan[p.id]) ? askSpan[p.id] : "";
+    const doing = { add: "wants to add", modify: "wants to change", delete: "wants to remove" }[p.kind]
+      || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`;
+    const reason = plainReason(p.reason);
+    const standing = span && span !== "1h" && span !== "15m";
+    return `
+      <div class="keyask" data-ask="${esc(p.id)}">
+        <div class="who"><b>${esc(askerOf(p) || "A program")}</b> ${esc(doing)}</div>
+        <div class="keys">${keys.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}</div>
+        <dl>
+          ${reason ? `<dt>For</dt><dd>${esc(reason)}</dd>` : ""}
+          ${p.workspace && p.workspace !== "main" ? `<dt>Workspace</dt><dd>${esc(p.workspace)}</dd>` : ""}
+          ${p.agent && p.app && p.app !== p.agent ? `<dt>Through</dt><dd class="mono">${esc(p.app)}</dd>` : ""}
+        </dl>
+        ${choices.length ? `<div class="span"><span>Allow</span>
+          <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
+            `<button data-span="${esc(p.id)}" data-for="${esc(c.for)}" aria-pressed="${c.for === span}">${esc(c.label)}</button>`).join("")}</div></div>` : ""}
+        <div class="go">
+          <button class="yes" data-ok="${esc(p.id)}" data-for="${esc(span)}"
+            data-asking="let ${esc(askerOf(p) || "a program")} use ${esc(keys.slice(0, 2).join(", "))}${keys.length > 2 ? " and more" : ""} ${esc(span === "forever" ? "until you end it" : "for " + (choices.find((c) => c.for === span)?.label || ""))}"
+            ${busy ? "disabled" : ""}>Allow</button>
+          <button data-no="${esc(p.id)}" ${busy ? "disabled" : ""}>Don\u2019t allow</button>
+          ${standing ? `<span class="hint">You can end it here at any time.</span>` : ""}
+        </div>
+      </div>`;
+  }
+
   function accessPage() {
     const a = state.access || {};
     const cat = state.catalog || {};
@@ -4902,20 +4974,35 @@ Use the copy button to put it on the clipboard."
     const open = a.sessions || [];
     return `
       ${settingsBack("Permissions")}
-      ${pending.map((p) => `
-        <div class="banner">
-          ${icon("alert")}
-          <div class="body">
-            <b>${esc(p.app)}</b> ${esc({ add: "wants to add", modify: "wants to change",
-              delete: "wants to remove" }[p.kind] || "wants")} ${esc((p.keys || []).join(", "))}
-            ${p.reason ? `<div style="opacity:.85;margin-top:2px">${esc(p.reason)}</div>` : ""}
-            <div class="acts">
-              <button data-ok="${esc(p.id)}" data-for="">Just once</button>
-              <button data-ok="${esc(p.id)}" data-for="1h">For 1 hour</button>
-              <button data-no="${esc(p.id)}">Decline</button>
-            </div>
+      ${pending.map(askCard).join("")}
+      <div class="group">
+        <h3>When an agent wants to use a key</h3>
+        <div class="row">
+          <div class="grow"><div><strong>Coding agents</strong></div>
+            <div class="sub">Claude Code, Codex, Cursor, Gemini CLI and anything else that asks over MCP.
+            Your own programs and scheduled jobs are not asked.</div></div>
+          <div class="seg">
+            <button data-agents="always" aria-pressed="${a.agents_mode !== "ask"}" ${busy ? "disabled" : ""}>Use it</button>
+            <button data-agents="ask" aria-pressed="${a.agents_mode === "ask"}" ${busy ? "disabled" : ""}>Ask me first</button>
           </div>
-        </div>`).join("")}
+        </div>
+        <div class="row">
+          <div class="grow"><div><strong>Answering in the agent\u2019s own chat</strong></div>
+            <div class="sub">${{
+              off: "The question appears here, on your phone and in HivemindOS. Never in the chat.",
+              short: "A chat that can show the question may allow a key once or for an hour. Anything longer is answered here.",
+              full: "A chat that can show the question may allow anything this window can, including until you end it.",
+            }[a.chat || "short"]} A guarded key is always answered here.</div></div>
+          <div class="seg">
+            ${[["off", "Never"], ["short", "Up to 1 hour"], ["full", "Any length"]].map(([id, label]) =>
+              `<button data-chat="${id}" aria-pressed="${(a.chat || "short") === id}" ${busy ? "disabled" : ""}>${label}</button>`).join("")}
+          </div>
+        </div>
+        ${a.agents_mode === "ask" && readableSet().size ? `
+        <div class="row"><div class="grow sub">${readableSet().size} key${readableSet().size === 1 ? " is" : "s are"} not
+          encrypted, so an agent can read ${readableSet().size === 1 ? "it" : "them"} from the file without asking.
+          Encrypt ${readableSet().size === 1 ? "it" : "them"} on the Keys page and every use goes through this question.</div></div>` : ""}
+      </div>
       <div class="group">
         <h3>Ask before changing a key</h3>
         ${(cat.confirm_ops || ["add", "modify", "delete"]).map((op) => {
@@ -4932,13 +5019,16 @@ Use the copy button to put it on the clipboard."
         }).join("")}
       </div>
       <div class="group">
-        <h3>Stop being asked</h3>
-        ${open.length ? open.map((u) => `
-          <div class="row"><div class="grow">${(u.keys || []).length
-              ? `<span class="mono">${esc(u.keys.join(", "))}</span>` : "Every key"}</div>
-            <span class="tag on">${Math.round(u.remaining_seconds / 60)}m left</span>
-            <button class="act" data-lock="1" ${busy ? "disabled" : ""}>Close now</button></div>`).join("")
-          : `<div class="row"><div class="grow">Answer everything without asking, for a while.
+        <h3>Allowed without asking</h3>
+        ${open.map((u) => `
+          <div class="row"><div class="grow">
+              <div><strong>${esc(askerOf(u) || "Anything")}</strong></div>
+              <div class="sub">${(u.keys || []).length
+                ? `<span class="mono">${esc(u.keys.join(", "))}</span>` : "Every key"}</div></div>
+            <span class="tag on">${u.forever ? "until you end it" : esc(timeLeft(u.remaining_seconds))}</span>
+            <button class="act" data-lock="${esc(u.id)}" ${busy ? "disabled" : ""}>End</button></div>`).join("")}
+        ${open.some((u) => !(u.keys || []).length && !u.app && !u.agent) ? "" : `
+          <div class="row"><div class="grow">Answer everything without asking, for a while.
              It closes on its own.</div>
              <div class="seg">${(a.presets || ["15m","1h","4h"]).map((p) =>
                `<button data-unlock="${p}">${p}</button>`).join("")}</div></div>`}
@@ -7746,9 +7836,16 @@ Use the copy button to put it on the clipboard."
       call("set_mode", { app: APP, key: b.dataset.key, mode: b.dataset.mode }));
     main.querySelectorAll("[data-unlock]").forEach((b) => b.onclick = () =>
       call("unlock", { duration: b.dataset.unlock, reason: "from PassBook" }));
-    main.querySelectorAll("[data-lock]").forEach((b) => b.onclick = () => call("lock"));
+    main.querySelectorAll("[data-lock]").forEach((b) => b.onclick = () => call("lock", { id: b.dataset.lock }));
+    main.querySelectorAll("[data-span]").forEach((b) => b.onclick = () => {
+      askSpan[b.dataset.span] = b.dataset.for; paint();
+    });
+    main.querySelectorAll("[data-agents]").forEach((b) => b.onclick = () =>
+      call("set_mode", { app: "@agents", key: "", mode: b.dataset.agents }));
+    main.querySelectorAll("[data-chat]").forEach((b) => b.onclick = () =>
+      call("set_chat_answers", { mode: b.dataset.chat }));
     main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () =>
-      call("resolve", { id: b.dataset.ok, approve: true, remember: b.dataset.for }));
+      call("resolve", { id: b.dataset.ok, approve: true, remember: b.dataset.for, asking: b.dataset.asking }));
     main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () =>
       call("resolve", { id: b.dataset.no, approve: false, remember: "" }));
     main.querySelectorAll("[data-broker]").forEach((b) => b.onclick = () =>

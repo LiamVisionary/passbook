@@ -396,7 +396,8 @@ def _visible(agent: str, names: list[str], policy: Mapping[str, Any], root: Path
                 elif held:
                     entry["umbrella"] = held["label"]
         if access is not None:
-            verdict = access.decide_key(agent, name, policy, root=root, project=passbook.project())
+            verdict = access.decide_key(agent, name, policy, root=root, project=passbook.project(),
+                                        agent=agent)
             entry["access"] = verdict["outcome"]
             entry["why"] = verdict["why"]
         else:
@@ -476,7 +477,8 @@ def _tool_get_credential(arguments: Mapping[str, Any], state: Mapping[str, Any])
     # door rather than at the one that happens to be open.
     if access is not None:
         policy = access.read_policy(root)
-        verdict = access.decide_key(agent, name, policy, root=root, project=passbook.project())
+        verdict = access.decide_key(agent, name, policy, root=root, project=passbook.project(),
+                                    agent=agent)
         if verdict["outcome"] == "refuse":
             _record(agent, name, granted=False, reason=verdict["why"], root=root)
             return {"name": name, "value": None, "refused": True, "why": verdict["why"]}
@@ -506,7 +508,14 @@ def _tool_get_credential(arguments: Mapping[str, Any], state: Mapping[str, Any])
     except ImportError:
         pass
 
-    granted = passbook.request([name], app=agent, reason=reason)
+    try:
+        import passbook_broker
+        speaking = passbook_broker.as_agent(agent)
+    except ImportError:
+        import contextlib
+        speaking = contextlib.nullcontext()
+    with speaking:
+        granted = passbook.request([name], app=agent, reason=reason)
     if name in granted:
         _record(agent, name, granted=True, reason=reason, root=root)
         return {"name": name, "value": granted[name]}
@@ -539,12 +548,18 @@ def _tool_run_with_credentials(arguments: Mapping[str, Any],
     if not passbook_broker.running():
         return {"ok": False, "error": "no broker is running, so nothing can be run under a grant",
                 "fix": "passbook broker start"}
-    answer = passbook_broker._ask({
-        "op": "spawn", "app": _client_name(state), "command": command, "keys": keys,
+    try:
+        import passbook_grant
+        running = float(passbook_grant.DEFAULT_TIMEOUT)
+    except ImportError:
+        running = 90.0
+    answer = _use_through_owner({
+        "op": "spawn", "app": _client_name(state), "agent": _client_name(state),
+        "command": command, "keys": keys,
         "cwd": str(arguments.get("cwd") or ""),
         "reason": str(arguments.get("reason") or "")[:200],
         "project": passbook.project(), "workspace": passbook.workspace() or "main",
-    }, root=state.get("root")) or {}
+    }, state, running=running, doing="Command: " + " ".join(command)[:160]) or {}
     if not answer:
         return {"ok": False, "error": "the broker did not answer"}
     recorded = _record_run_sinks(command, keys, str(arguments.get("cwd") or ""), answer)
@@ -563,16 +578,142 @@ def _tool_proxy_request(arguments: Mapping[str, Any],
     if not passbook_broker.running():
         return {"ok": False, "error": "no broker is running, so nothing can be proxied",
                 "fix": "passbook broker start"}
-    answer = passbook_broker._ask({
-        "op": "proxy", "app": _client_name(state),
-        "url": str(arguments.get("url") or ""),
-        "method": str(arguments.get("method") or "GET"),
+    url = str(arguments.get("url") or "")
+    method = str(arguments.get("method") or "GET")
+    answer = _use_through_owner({
+        "op": "proxy", "app": _client_name(state), "agent": _client_name(state),
+        "url": url, "method": method,
         "headers": arguments.get("headers") or {},
         "body": arguments.get("body"),
         "reason": str(arguments.get("reason") or "")[:200],
         "project": passbook.project(), "workspace": passbook.workspace() or "main",
-    }, root=state.get("root")) or {}
+    }, state, running=40.0, doing=f"Request: {method.upper()} {_host_of(url)}") or {}
     return answer or {"ok": False, "error": "the broker did not answer"}
+
+
+# ── asking the owner, in the chat when the chat can ────────────────────────
+#
+# A key set to `ask` waits for its owner. Until now the question appeared only
+# in PassBook's own window, so the person had to notice a notification, change
+# windows, answer, and come back. A chat program that supports MCP elicitation
+# can draw the question itself, beside the conversation that caused it, and that
+# is where it is easiest to answer.
+#
+# What is shown is a form the CLIENT draws and the PERSON fills in. The model
+# does not see it and cannot answer it. What the answer may grant is the owner's
+# setting in PassBook, not this file's and not the client's (passbook_broker.py,
+# "answering in the agent's own chat"). When the chat cannot ask, or the setting
+# says not to, the request waits in PassBook exactly as before.
+
+# The person is reading and deciding. Long enough for that; short enough that a
+# client which never answers does not hold the tool call for good.
+CARD_SECONDS = 180.0
+_DENY = "Don't allow"
+
+
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(url).hostname or "a web address"
+    except ValueError:
+        return "a web address"
+
+
+def _approval_wait() -> float:
+    try:
+        import passbook_broker
+        return float(passbook_broker._approval_timeout())
+    except Exception:  # noqa: BLE001
+        return 60.0
+
+
+def _card_labels(choices: Any) -> dict[str, str]:
+    """Button text for each span the owner allows a chat answer to grant, in order."""
+    labels: dict[str, str] = {}
+    for choice in choices if isinstance(choices, list) else []:
+        span = str((choice or {}).get("for") or "")
+        said = str((choice or {}).get("label") or span)
+        labels["Allow once" if not span else
+               "Allow until I end it" if span == "forever" else f"Allow for {said}"] = span
+    return labels
+
+
+def _card_text(card: Mapping[str, Any], doing: str) -> str:
+    keys = [str(key) for key in card.get("keys") or []]
+    lines = [f"{card.get('asker') or card.get('app') or 'An agent'} is asking to use "
+             f"{'this key' if len(keys) == 1 else f'these {len(keys)} keys'} from PassBook",
+             "", "Keys: " + ", ".join(keys)]
+    reason = str(card.get("reason") or "").split(" [")[0].strip()
+    if reason:
+        lines.append(f"For: {reason}")
+    if doing:
+        lines.append(doing)
+    workspace = str(card.get("workspace") or "")
+    if workspace and workspace != "main":
+        lines.append(f"Workspace: {workspace}")
+    lines += ["", "The agent uses the key and never sees its value. "
+                  "Your answer is recorded in PassBook, where you can end it."]
+    return "\n".join(lines)
+
+
+def _show_card(card: Mapping[str, Any], doing: str, state: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Put the question in the chat. ("approve", span), ("deny", ""), ("closed", ""), or None
+    when this chat could not ask, in which case the request waits in PassBook instead."""
+    ask_client = state.get("ask_client")
+    labels = _card_labels(card.get("choices"))
+    if not callable(ask_client) or not labels:
+        return None
+    reply = ask_client("elicitation/create", {
+        "message": _card_text(card, doing),
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string", "title": "Allow this?",
+                                      "enum": [*labels, _DENY], "default": next(iter(labels))}},
+            "required": ["answer"],
+        },
+    }, CARD_SECONDS)
+    result = (reply or {}).get("result")
+    if not isinstance(result, Mapping):
+        return None  # no answer, or a client that advertised this and then refused it
+    action = str(result.get("action") or "")
+    if action == "decline":
+        return ("deny", "")
+    if action != "accept":
+        return ("closed", "")
+    content = result.get("content") if isinstance(result.get("content"), Mapping) else {}
+    said = str(content.get("answer") or "")
+    if said == _DENY:
+        return ("deny", "")
+    return ("approve", labels[said]) if said in labels else ("closed", "")
+
+
+def _use_through_owner(payload: dict[str, Any], state: Mapping[str, Any], *,
+                       running: float, doing: str) -> dict[str, Any] | None:
+    """Send a use to the broker, asking the owner in the chat first when it can.
+
+    The wait is the command's own time plus the time a person has to answer.
+    It used to be the two seconds a status call gets, so any command that ran
+    longer came back as "the broker did not answer" while it was still running,
+    and a key set to `ask` could never be used through MCP at all.
+    """
+    import passbook_broker
+    wait = running + _approval_wait() + 15.0
+    root = state.get("root")
+    if not state.get("elicit") or not callable(state.get("ask_client")):
+        return passbook_broker._ask(payload, root=root, timeout=wait)
+    answer = passbook_broker._ask({**payload, "chat": {"offer": True}}, root=root, timeout=wait)
+    if not isinstance(answer, dict) or answer.get("code") != "needs-approval":
+        return answer
+    card = answer.get("approval") if isinstance(answer.get("approval"), Mapping) else {}
+    said = _show_card(card, doing, state)
+    if said is None:
+        return passbook_broker._ask(payload, root=root, timeout=wait)
+    if said[0] == "closed":
+        return {"ok": False, "code": "not-answered", "denied": list(card.get("keys") or []),
+                "error": "The owner closed the question without answering, so nothing was run. "
+                         "Do not retry unless they ask you to."}
+    return passbook_broker._ask({**payload, "chat": {
+        "ticket": card.get("ticket"), "answer": said[0], "remember": said[1]}}, root=root, timeout=wait)
 
 
 def _tool_check_credentials(arguments: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
@@ -845,6 +986,9 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
         client = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
         # A claim, not a credential. Recorded as such; see the module docstring.
         state["client"] = str(client.get("name") or "").strip() or "mcp-client"
+        offered = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
+        # Whether this chat can draw a question for its person (MCP elicitation).
+        state["elicit"] = isinstance(offered.get("elicitation"), dict)
         asked = str(params.get("protocolVersion") or "")
         return _result(request_id, {
             "protocolVersion": asked if asked in SUPPORTED_VERSIONS else PROTOCOL_VERSION,
@@ -857,7 +1001,10 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
                 "a managed connection; approvals and secure key entry happen in the "
                 "host app. Resume with the same idempotencyKey. Never ask for values "
                 "in chat or call plaintext-reading tools. Legacy process injection "
-                "is for trusted programs and does not isolate arbitrary agent code."
+                "is for trusted programs and does not isolate arbitrary agent code. "
+                "A key may need its owner's approval first: the call waits while they "
+                "answer, and `declined` or `no answer in time` is their answer, not an "
+                "error to work around. Never approve a request yourself."
             ),
         })
 
@@ -913,23 +1060,87 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
 
 
 def serve(*, root: Path | None = None, stdin=None, stdout=None) -> int:
-    """Speak MCP over stdio until the client hangs up."""
+    """Speak MCP over stdio until the client hangs up.
+
+    Lines are read on their own thread, because a tool call can now stop to ask
+    the client something (`ask_client`) and has to wait for that one answer with
+    a time limit, while still serving whatever else arrives in between.
+    """
+    import itertools
+    import queue
+    import threading
+    import time
+
     source = sys.stdin if stdin is None else stdin
     sink = sys.stdout if stdout is None else stdout
     state: dict[str, Any] = {"root": root}
+    inbox: "queue.Queue[str | None]" = queue.Queue()
+    answers: dict[Any, dict[str, Any]] = {}
+    numbers = itertools.count(1)
+    ended = False
 
-    for line in source:
+    def read() -> None:
+        try:
+            for line in source:
+                inbox.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            inbox.put(None)
+
+    def send(message: Mapping[str, Any]) -> None:
+        sink.write(json.dumps(message) + "\n")
+        sink.flush()
+
+    def take(line: str) -> None:
         line = line.strip()
         if not line:
-            continue
+            return
         try:
             message = json.loads(line)
         except ValueError:
-            sink.write(json.dumps(_error(None, -32700, "invalid JSON")) + "\n")
-            sink.flush()
-            continue
+            send(_error(None, -32700, "invalid JSON"))
+            return
+        if isinstance(message, dict) and "method" not in message and "id" in message \
+                and ("result" in message or "error" in message):
+            answers[message["id"]] = message  # the client answering something we asked
+            return
         reply = handle(message, state)
         if reply is not None:
-            sink.write(json.dumps(reply) + "\n")
-            sink.flush()
+            send(reply)
+
+    def ask_client(method: str, params: Mapping[str, Any], timeout: float) -> dict[str, Any] | None:
+        """Ask the client one thing and wait for its answer. None if it never comes."""
+        nonlocal ended
+        asked = f"passbook-{next(numbers)}"
+        send({"jsonrpc": "2.0", "id": asked, "method": method, "params": dict(params)})
+        deadline = time.monotonic() + timeout
+        while not ended:
+            if asked in answers:
+                return answers.pop(asked)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                line = inbox.get(timeout=left)
+            except queue.Empty:
+                break
+            if line is None:
+                ended = True
+                return None
+            take(line)
+        if asked in answers:
+            return answers.pop(asked)
+        if not ended:
+            send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                  "params": {"requestId": asked, "reason": "no answer in time"}})
+        return None
+
+    state["ask_client"] = ask_client
+    threading.Thread(target=read, daemon=True, name="passbook-mcp-stdin").start()
+    while not ended:
+        line = inbox.get()
+        if line is None:
+            break
+        take(line)
     return 0

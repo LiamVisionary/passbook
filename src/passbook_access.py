@@ -90,6 +90,20 @@ __all__ = [
     "sessions_path",
     "open_session",
     "parse_duration",
+    "parse_grant_duration",
+    "describe_grant",
+    "GRANT_CHOICES",
+    "GRANT_FOREVER",
+    "CHAT_MODES",
+    "chat_answers",
+    "chat_choices",
+    "set_chat_answers",
+    "AGENTS_APP",
+    "agent_label",
+    "agent_name",
+    "agent_runtime",
+    "agents_mode",
+    "set_agents_mode",
     "read_policy",
     "requires_passkey",
     "sessions",
@@ -109,6 +123,24 @@ DEFAULT_MODE = "always"
 # exist so a UI has something to put on buttons.
 DURATION_PRESETS = ("15m", "1h", "4h", "8h", "24h")
 MAX_SESSION_SECONDS = 7 * 24 * 3600
+
+# What a person is offered when one agent asks for named keys. An unlock covers
+# everything and is capped at a week; a grant covers one agent and the keys it
+# asked for, so it may last longer, or until its owner ends it.
+GRANT_FOREVER = "forever"
+GRANT_FOREVER_WORDS = frozenset({"forever", "always", "revoked", "until-revoked", "no-expiry"})
+MAX_GRANT_SECONDS = 366 * 24 * 3600
+GRANT_CHOICES = (
+    {"id": "once", "for": "", "label": "Just once"},
+    {"id": "1h", "for": "1h", "label": "1 hour"},
+    {"id": "7d", "for": "7d", "label": "1 week"},
+    {"id": "30d", "for": "30d", "label": "1 month"},
+    {"id": GRANT_FOREVER, "for": GRANT_FOREVER, "label": "Until I end it"},
+)
+# What an answer given inside the agent's own chat may grant. See `chat_answers`.
+CHAT_MODES = ("off", "short", "full")
+DEFAULT_CHAT_MODE = "short"
+CHAT_SHORT_SECONDS = 3600
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DURATION = re.compile(r"^\s*(\d+)\s*([smhd])?\s*$", re.IGNORECASE)
@@ -147,12 +179,7 @@ def _write_private(path: Path, payload: Mapping[str, Any]) -> Path:
 # ── durations ──────────────────────────────────────────────────────────────
 
 
-def parse_duration(text: str) -> int:
-    """`30m`, `2h`, `1d`, or a bare number of seconds. Raises on nonsense.
-
-    Capped at a week. An unlock that outlives the reason for it is just the
-    `always` mode with extra steps and a worse audit trail.
-    """
+def _seconds(text: str) -> int:
     match = _DURATION.match(str(text))
     if not match:
         raise ValueError(f"{text!r} is not a duration — try 30m, 2h or 1d")
@@ -161,8 +188,34 @@ def parse_duration(text: str) -> int:
     seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
     if seconds <= 0:
         raise ValueError("A duration has to be longer than nothing")
+    return seconds
+
+
+def parse_duration(text: str) -> int:
+    """`30m`, `2h`, `1d`, or a bare number of seconds. Raises on nonsense.
+
+    Capped at a week. An unlock that outlives the reason for it is just the
+    `always` mode with extra steps and a worse audit trail.
+    """
+    seconds = _seconds(text)
     if seconds > MAX_SESSION_SECONDS:
         raise ValueError("An unlock cannot last longer than 7 days")
+    return seconds
+
+
+def parse_grant_duration(text: str) -> int:
+    """How long one agent may keep using named keys: seconds, or 0 for until ended.
+
+    Longer than an unlock may be, because it is narrower than one: it names the
+    agent and the keys, it is listed, and its owner can end it. `forever` here
+    means until that happens, never "unconditionally".
+    """
+    said = str(text or "").strip().lower()
+    if said in GRANT_FOREVER_WORDS:
+        return 0
+    seconds = _seconds(said)
+    if seconds > MAX_GRANT_SECONDS:
+        raise ValueError("A grant lasts at most a year, or until you end it (forever)")
     return seconds
 
 
@@ -177,6 +230,19 @@ def describe_duration(seconds: int) -> str:
         hours, minutes = divmod(seconds // 60, 60)
         return f"{hours}h" if not minutes else f"{hours}h {minutes}m"
     return f"{seconds // 86400}d"
+
+
+def describe_grant(seconds: int) -> str:
+    """`for 1 week`, `for 30 days`, `until you end it`: a span the way a person says it."""
+    seconds = int(seconds or 0)
+    if seconds <= 0:
+        return "until you end it"
+    for size, one, many in ((604800, "week", "weeks"), (86400, "day", "days"),
+                            (3600, "hour", "hours"), (60, "minute", "minutes")):
+        if seconds >= size and seconds % size == 0 and (size != 604800 or seconds // size < 4):
+            count = seconds // size
+            return f"for {count} {one if count == 1 else many}"
+    return f"for {describe_duration(seconds)}"
 
 
 # ── policy ─────────────────────────────────────────────────────────────────
@@ -265,13 +331,19 @@ def write_policy(policy: Mapping[str, Any], root: Path | None = None) -> Path:
     return _write_private(policy_path(root), written)
 
 
-def mode_for(app: str, key: str, policy: Mapping[str, Any]) -> dict[str, Any]:
-    """The rule that applies to one key for one app. Most specific wins."""
+def mode_for(app: str, key: str, policy: Mapping[str, Any], *, agent: bool = False) -> dict[str, Any]:
+    """The rule that applies to one key for one app. Most specific wins.
+
+    `agent` says the caller is a coding agent rather than a program of the
+    owner's (see `agent_runtime`). An agent with no rule of its own, asking for
+    a key with no rule of its own, gets the `agents` rule before the default.
+    """
     apps = policy.get("apps")
     if not isinstance(apps, dict):
         apps = {}
     entry = apps.get(str(app))
-    if not isinstance(entry, dict):
+    own = isinstance(entry, dict)
+    if not own:
         entry = apps.get("*") if isinstance(apps.get("*"), dict) else {}
     # Shape, not just syntax. A hand-edited or older-format `keys` can be a list
     # rather than a mapping, and reaching for `.get` on it raised inside the
@@ -284,10 +356,82 @@ def mode_for(app: str, key: str, policy: Mapping[str, Any]) -> dict[str, Any]:
         rule = keys.get(candidate)
         if isinstance(rule, dict) and rule.get("mode") in GRANT_MODES:
             return rule
+    if own and isinstance(entry.get("default"), dict) and entry["default"].get("mode") in GRANT_MODES:
+        return entry["default"]
+    if agent:
+        rule = policy.get("agents")
+        if isinstance(rule, dict) and rule.get("mode") in GRANT_MODES:
+            return rule
     for source in (entry.get("default"), policy.get("default")):
         if isinstance(source, dict) and source.get("mode") in GRANT_MODES:
             return source
     return {"mode": DEFAULT_MODE}
+
+
+# ── which callers are agents ───────────────────────────────────────────────
+#
+# "Ask before a key is used" switched on for everything asks a nightly job at
+# three in the morning, which fails, which is how the setting gets switched off.
+# The callers a person wants asked are the coding agents: they decide for
+# themselves what to run. So a caller says when it is one, and the `agents` rule
+# applies to those and to nothing else.
+#
+# It is a claim, like an app's name, and for the same reason: an agent that runs
+# `env -u CLAUDECODE passbook run …` is not asked. This sorts honest callers. It
+# is what makes the common case right, not a boundary.
+#
+# `PASSBOOK_AGENT` is how any runtime names itself, and how a host that starts
+# agents names them. The rest are the variables each runtime already sets for
+# the commands it runs. `CODEX_HOME` is deliberately not one: people export it
+# in a shell profile, and then every command on the machine would be an agent.
+
+AGENTS_APP = "@agents"
+AGENT_LABELS = {"claude-code": "Claude Code", "codex": "Codex", "cursor": "Cursor",
+                "gemini-cli": "Gemini CLI", "hermes": "Hermes"}
+_AGENT_SIGNS = (("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"),
+                ("CODEX_SANDBOX_NETWORK_DISABLED", "codex"), ("CURSOR_TRACE_ID", "cursor"),
+                ("GEMINI_CLI", "gemini-cli"))
+_AGENT_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
+
+
+def agent_name(text: Any) -> str:
+    """An agent's name as it is stored and matched: short, one line, nothing odd."""
+    return " ".join(_AGENT_NAME.sub(" ", str(text or "")).split())[:60]
+
+
+def agent_runtime(environ: Mapping[str, str] | None = None) -> str:
+    """The agent this process is running inside, or "" when it is not inside one."""
+    environ = os.environ if environ is None else environ
+    said = agent_name(environ.get("PASSBOOK_AGENT", ""))
+    if said:
+        return said
+    for variable, name in _AGENT_SIGNS:
+        if environ.get(variable):
+            return name
+    return ""
+
+
+def agent_label(name: str) -> str:
+    return AGENT_LABELS.get(str(name), str(name))
+
+
+def agents_mode(policy: Mapping[str, Any]) -> str:
+    """What an agent with no rule of its own gets: `ask`, or "" for the same as everything else."""
+    rule = policy.get("agents")
+    return str(rule["mode"]) if isinstance(rule, Mapping) and rule.get("mode") in GRANT_MODES else ""
+
+
+def set_agents_mode(mode: str, policy: MutableMapping[str, Any]) -> str:
+    """`ask` makes agents ask. `always` removes the rule, so they follow the default again:
+    an agents rule pinned to `always` would sit above a default somebody later tightened."""
+    wanted = str(mode).strip().lower()
+    if wanted not in ("ask", "always", "never"):
+        raise ValueError("agents can be set to ask, always or never")
+    if wanted == "always":
+        policy.pop("agents", None)
+        return ""
+    policy["agents"] = {"mode": wanted}
+    return wanted
 
 
 
@@ -1247,6 +1391,9 @@ def sessions(*, root: Path | None = None, include_expired: bool = False) -> list
     now = _now()
     out = []
     for item in _read_sessions(root):
+        if _is_standing(item):
+            out.append({**item, "remaining_seconds": 0, "active": True})
+            continue
         try:
             expires = _parse_stamp(item["expires"])
         except (KeyError, ValueError):
@@ -1258,6 +1405,18 @@ def sessions(*, root: Path | None = None, include_expired: bool = False) -> list
     return out
 
 
+def _is_standing(item: Mapping[str, Any]) -> bool:
+    """A grant with no end date. Only ever one that names both an agent and its keys:
+    a record saying "everything, forever" is not one this module writes, so it is not
+    one it honours when something else wrote it."""
+    return (item.get("forever") is True and bool(item.get("app") or item.get("agent"))
+            and bool(item.get("keys")))
+
+
+def _live(item: Mapping[str, Any], now: datetime) -> bool:
+    return _is_standing(item) or _safe_future(item.get("expires"), now)
+
+
 def open_session(
     *,
     duration: str | int,
@@ -1267,30 +1426,55 @@ def open_session(
     approved_by: str = "owner",
     workspace: str = "",
     root: Path | None = None,
+    agent: str = "",
 ) -> dict[str, Any]:
     """Hold the door open for a stated period. Returns the unlock, no values.
+
+    `agent` binds it to one agent whatever name its commands go by: an agent's
+    shell command and its MCP server call themselves different things, and a
+    person who said yes to the agent meant both.
 
     Naming keys or an app narrows it; naming neither covers everything, which is
     the "open full access for an hour" case and is recorded as exactly that so
     it is legible later rather than looking like ordinary use.
     """
-    seconds = duration if isinstance(duration, int) else parse_duration(duration)
-    if isinstance(duration, int) and not 0 < seconds <= MAX_SESSION_SECONDS:
-        raise ValueError("An unlock cannot last longer than 7 days")
+    named = sorted({str(key).strip() for key in keys if str(key).strip()})
+    who = str(app).strip()
+    agent = agent_name(agent)
+    # One agent and the keys it asked for may be held longer than a week, or until
+    # ended. Anything wider keeps the week: "every key, for a month" is the `always`
+    # mode with a worse audit trail, which is what the cap was written to refuse.
+    narrow = bool((who or agent) and named)
+    if isinstance(duration, int):
+        seconds = duration
+        if seconds < 0 or (seconds == 0 and not narrow):
+            raise ValueError("A duration has to be longer than nothing")
+    elif narrow:
+        seconds = parse_grant_duration(duration)
+    else:
+        if str(duration or "").strip().lower() in GRANT_FOREVER_WORDS:
+            raise ValueError("Only a grant that names an agent and its keys can last until you end it")
+        seconds = parse_duration(duration)
+    if seconds > (MAX_GRANT_SECONDS if narrow else MAX_SESSION_SECONDS):
+        raise ValueError("A grant lasts at most a year, or until you end it (forever)" if narrow
+                         else "An unlock cannot last longer than 7 days")
     started = _now()
     record = {
         "id": secrets.token_hex(6),
         "started": _stamp(started),
-        "expires": _stamp(started + timedelta(seconds=seconds)),
+        "expires": _stamp(started + timedelta(seconds=seconds)) if seconds else "",
         "duration_seconds": seconds,
-        "keys": sorted({str(key).strip() for key in keys if str(key).strip()}),
-        "app": str(app).strip(),
+        "keys": named,
+        "app": who,
         "workspace": workspace or passbook.workspace() or passbook.ROOT_WORKSPACE_ID,
         "reason": str(reason)[:200],
         "approved_by": str(approved_by)[:64],
     }
-    live = [item for item in _read_sessions(root)
-            if _safe_future(item.get("expires"), started)]
+    if not seconds:
+        record["forever"] = True
+    if agent:
+        record["agent"] = agent
+    live = [item for item in _read_sessions(root) if _live(item, started)]
     _write_private(sessions_path(root), {"version": POLICY_VERSION, "sessions": [*live, record]})
     return {**record, "remaining_seconds": seconds, "active": True}
 
@@ -1306,7 +1490,7 @@ def close_session(session_id: str = "", *, root: Path | None = None) -> dict[str
     """End one unlock, or every unlock when given no id."""
     target = str(session_id).strip()
     now = _now()
-    live = [item for item in _read_sessions(root) if _safe_future(item.get("expires"), now)]
+    live = [item for item in _read_sessions(root) if _live(item, now)]
     kept = [item for item in live if target and item.get("id") != target]
     closed = len(live) - len(kept)
     _write_private(sessions_path(root), {"version": POLICY_VERSION, "sessions": kept})
@@ -1314,7 +1498,7 @@ def close_session(session_id: str = "", *, root: Path | None = None) -> dict[str
 
 
 def session_covers(app: str, key: str, *, root: Path | None = None,
-                   workspace: str = "") -> dict[str, Any] | None:
+                   workspace: str = "", agent: str = "") -> dict[str, Any] | None:
     """The unlock that covers this key for this app, if any is open."""
     workspace = workspace or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
     for item in sessions(root=root):
@@ -1322,7 +1506,12 @@ def session_covers(app: str, key: str, *, root: Path | None = None,
         # store. Absence is never permission to cross into a new workspace.
         if (item.get("workspace") or passbook.ROOT_WORKSPACE_ID) != workspace:
             continue
-        if item.get("app") and item["app"] != str(app):
+        if item.get("agent"):
+            # Given to an agent: it covers that agent under any name its commands use,
+            # and nobody else under the same name.
+            if item["agent"] != str(agent):
+                continue
+        elif item.get("app") and item["app"] != str(app):
             continue
         named = item.get("keys") or []
         if named and str(key) not in named:
@@ -1367,7 +1556,8 @@ def requires_passkey(rule: Mapping[str, Any]) -> bool:
 
 
 def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | None = None,
-               workspace: str | None = None, project: str | None = None) -> dict[str, Any]:
+               workspace: str | None = None, project: str | None = None,
+               agent: str = "") -> dict[str, Any]:
     """What to do about one key, right now: grant, refuse, or ask.
 
     Returns an outcome and the reason for it, because "denied" with no cause is
@@ -1405,7 +1595,7 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
     if not audience["allowed"]:
         return {"outcome": "refuse", "mode": "never", "why": audience["why"], "audience": True}
 
-    rule = mode_for(app, key, policy)
+    rule = mode_for(app, key, policy, agent=bool(agent))
     mode = rule.get("mode", DEFAULT_MODE)
 
     if mode == "always":
@@ -1413,10 +1603,11 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
     if mode == "never":
         return {"outcome": "refuse", "mode": mode, "why": "never allowed for this app"}
 
-    unlock = session_covers(app, key, root=root, workspace=workspace)
+    unlock = session_covers(app, key, root=root, workspace=workspace, agent=agent)
     if unlock:
-        return {"outcome": "grant", "mode": mode, "why": f"unlocked for {describe_duration(unlock['remaining_seconds'])} more",
-                "session": unlock["id"]}
+        why = ("allowed until its owner ends it" if unlock.get("forever")
+               else f"unlocked for {describe_duration(unlock['remaining_seconds'])} more")
+        return {"outcome": "grant", "mode": mode, "why": why, "session": unlock["id"]}
 
     if mode == "window":
         if within_window(rule):
@@ -1425,6 +1616,48 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
 
     return {"outcome": "ask", "mode": mode, "why": "needs approval",
             "timeout": ask_timeout(rule), "require_passkey": requires_passkey(rule)}
+
+# ── answering in the agent's own chat ──────────────────────────────────────
+#
+# A chat program that speaks MCP can show the question itself, as a form beside
+# the conversation, and that is the easiest place to answer it. It is also the
+# weakest: the answer travels through the program that asked. The model cannot
+# press the button, but the program around it could send any answer it liked.
+#
+# So how much a chat answer may grant is the owner's setting, not the caller's:
+#
+#   off     the chat is never asked; the window, a phone or the host app answers
+#   short   the chat may allow once or for an hour, and nothing longer (default)
+#   full    the chat may grant anything the window can
+#
+# A guarded key is never answered in chat under any setting. A guard exists for
+# the keys where a wrong yes costs money.
+
+
+def chat_answers(policy: Mapping[str, Any]) -> str:
+    said = str(policy.get("chat") or "").strip().lower()
+    return said if said in CHAT_MODES else DEFAULT_CHAT_MODE
+
+
+def set_chat_answers(mode: str, policy: MutableMapping[str, Any]) -> str:
+    wanted = str(mode).strip().lower()
+    if wanted not in CHAT_MODES:
+        raise ValueError(f"chat must be one of {', '.join(CHAT_MODES)}")
+    policy["chat"] = wanted
+    return wanted
+
+
+def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The spans a chat answer may pick, in the order they are offered."""
+    mode = chat_answers(policy)
+    if mode == "off":
+        return []
+    if mode == "full":
+        return [dict(choice) for choice in GRANT_CHOICES]
+    return [dict(choice) for choice in GRANT_CHOICES
+            if not choice["for"] or (choice["for"] != GRANT_FOREVER
+                                     and _seconds(choice["for"]) <= CHAT_SHORT_SECONDS)]
+
 
 # ── approved agents ────────────────────────────────────────────────────────
 #

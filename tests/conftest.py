@@ -33,6 +33,15 @@ os.environ["PASSBOOK_OWNER_LOOKUP"] = "off"
 # Nor sweep the developer's home folder for copies of the made-up values it replaces (passbook_stale.py);
 # the tests that sweep turn it back on with roots of their own.
 os.environ["PASSBOOK_STALE"] = "off"
+# Nor refuse an answer because it came from the session that asked (passbook_lineage.py). Nearly every
+# test here asks and answers from one process, which is exactly what that check refuses. The tests that
+# are about the check turn it back on before they start their broker.
+os.environ["PASSBOOK_OWNER_CHECK"] = "off"
+# Nor behave differently because the suite itself is being run by a coding agent: a caller says when it
+# is one (passbook_access.agent_runtime), and a run started by Claude Code would say so in every test.
+for _sign in ("PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",
+              "CURSOR_TRACE_ID", "GEMINI_CLI"):
+    os.environ.pop(_sign, None)
 
 BEGIN = "<!-- BEGIN PASSBOOK -->"
 END = "<!-- END PASSBOOK -->"

@@ -12,6 +12,7 @@
     "dialog:allow-open",
     "allow-state",
     "allow-set-mode",
+    "allow-set-chat-answers",
     "allow-set-reads",
     "allow-set-stay-open",
     "allow-unlock",

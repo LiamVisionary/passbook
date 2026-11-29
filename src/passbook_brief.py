@@ -179,6 +179,11 @@ Reporting a sealed, refused or guarded key as missing is what this note exists
 to prevent. Ask for a sign-in only when `passbook vault` says locked; a
 service's auth error never means a locked vault.
 
+**A key may wait for its owner** to allow it; the command then runs or says why
+not. `declined` and `no answer in time` are answers: report them and stop. Never
+answer a request yourself (`passbook approve`, `passbook unlock`): it is refused
+and recorded.
+
 An agent that speaks MCP should use the server: `passbook mcp` on stdio.
 `list_credentials` gives names, `run_with_credentials` runs a command holding
 them, and `proxy_request` makes an HTTPS call with `{{KEY_NAME}}` filled in at

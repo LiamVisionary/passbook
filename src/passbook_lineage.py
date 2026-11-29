@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rizzma, Inc.
+"""Whether the program answering a request is the program that asked.
+
+Optional companion to `passbook_broker.py`.
+
+## The hole this closes
+
+A key set to `ask` holds a request until its owner answers. The answer used to
+be accepted from anything that could reach the broker, and the thing that can
+most easily reach the broker is the agent that asked: `passbook approve <id>`
+was one command, printed by `passbook approve` itself. An agent that is told
+"waiting for approval" and is trying to be helpful runs it. Asking a question
+that the asker may answer is not asking.
+
+## What can be told apart, and what cannot
+
+Everything on a machine runs as the same user, so nothing here is identity. What
+the kernel does know is ancestry: which process started which. An agent's tool
+calls all descend from the agent. Its owner's window, phone and own terminal do
+not. So the test is provenance, the same idea `passbook_grant` rests on:
+
+    the answer is refused when it comes from inside the session that asked
+
+The session that asked (its *party*) is the asker's highest ancestor that is
+not itself a host: climbing stops below a process started by init (an app from
+the Dock, a tmux server, sshd), and below anything in the login session on
+macOS, where every app shares session 1. That keeps two terminal tabs, two tmux
+panes, and an app that both runs agents and shows their requests, as different
+parties, while every tool call of one agent is the same one.
+
+## What this does not buy
+
+A program that sets out to cheat can leave its own ancestry: it can hand a job
+to launchd or cron, and that job has no agent above it. This stops the answer a
+helpful agent reaches for, and it makes the other kind deliberate. It is not a
+boundary against something that has decided to lie, and nothing running as the
+same user can be.
+
+Where ancestry cannot be read at all (Windows, a locked-down process table) the
+answer is `unknown`, and an unknown is never treated as the asker.
+"""
+from __future__ import annotations
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+from typing import Any, Callable, Mapping
+
+__all__ = ["chain", "inside", "party", "peer_pid", "table"]
+
+# Far more than any real ancestry, and a stop for a table that loops.
+_MAX_DEPTH = 64
+
+
+def peer_pid(connection: Any) -> int | None:
+    """The pid at the other end of a broker connection, from the kernel."""
+    reported = getattr(connection, "peer_pid", None)
+    if callable(reported):  # the Windows named pipe answers this itself
+        try:
+            return int(reported()) or None
+        except (OSError, TypeError, ValueError):
+            return None
+    try:
+        if sys.platform == "darwin":
+            return int(connection.getsockopt(0, 2)) or None  # SOL_LOCAL, LOCAL_PEERPID
+        if sys.platform.startswith("linux"):
+            raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            return int(struct.unpack("3i", raw)[0]) or None
+    except (OSError, AttributeError, struct.error, ValueError):
+        return None
+    return None
+
+
+def table() -> dict[int, int]:
+    """Every process and its parent. Pids only: never arguments, never an environment."""
+    if os.name == "nt":
+        return {}
+    try:
+        listed = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True,
+                                text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found: dict[int, int] = {}
+    for line in listed.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            found[int(parts[0])] = int(parts[1])
+    return found
+
+
+def chain(pid: int, parents: Mapping[int, int]) -> list[int]:
+    """`pid` and everything above it, nearest first. Stops at init or at a gap."""
+    out: list[int] = []
+    current = int(pid or 0)
+    while current > 1 and current not in out and len(out) < _MAX_DEPTH:
+        out.append(current)
+        current = int(parents.get(current, 0))
+    return out
+
+
+def _session(pid: int) -> int:
+    try:
+        return os.getsid(pid)
+    except (OSError, AttributeError):
+        return 0
+
+
+def party(pid: int, parents: Mapping[int, int], *,
+          session: Callable[[int], int] = _session) -> int:
+    """The top of the session `pid` belongs to, or 0 when that cannot be told.
+
+    Climbs while the parent is an ordinary process, and stops below a host: a
+    process init started, or one in the login session. A parent that cannot be
+    read stops the climb too, which makes the party smaller, never larger: an
+    uncertain answer must not turn somebody else's terminal into the asker.
+    """
+    current = int(pid or 0)
+    if current <= 1 or current not in parents:
+        return 0
+    for _ in range(_MAX_DEPTH):
+        parent = int(parents.get(current, 0))
+        if parent <= 1 or parent not in parents:
+            return current
+        if int(parents.get(parent, 0)) <= 1 or session(parent) <= 1:
+            return current
+        current = parent
+    return current
+
+
+def inside(pid: int, root: int, parents: Mapping[int, int]) -> bool | None:
+    """Whether `pid` is `root` or runs beneath it. None when it cannot be told."""
+    if not root or not pid or int(pid) not in parents:
+        return None
+    return int(root) in chain(int(pid), parents)

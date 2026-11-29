@@ -4,6 +4,55 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Agents ask before they use a key, and you choose how long the answer stands
+
+Liam, 2026-11-29: "even when I'm signed in, then they kind of just go ahead and use the keys as they want. But is it
+possible also to have an option where they have to ask for the keys ... presented in whichever AI chat in a smart
+formatted way, like a card ... approve for 1 week, approve for a month, approve forever, or approve until access
+revoked."
+
+- **Coding agents can be made to ask, and nothing else is.** Settings → Permissions → Coding agents → Ask me first,
+  or `passbook policy --app @agents --mode ask`. A nightly job and your own programs keep working. An agent is known
+  by what its runtime sets (Claude Code, Codex, Cursor, Gemini CLI), by calling over MCP, or by `PASSBOOK_AGENT`.
+  The old way to do this was `ask` for every caller, which asked a 3am job and so was never left on.
+- **The answer is a span you choose.** Just once, 1 hour, 1 week, 1 month, or until you end it. A request used to be
+  allowed once or for an hour, and an unlock could not outlast a week. A longer grant is for one agent and the keys
+  it asked for, never for everything, and it follows the agent whatever its commands call themselves.
+- **The request is a card.** In PassBook's window: who is asking, the keys, what for, one row of spans, Allow and
+  Don't allow. What you allowed is listed under "Allowed without asking" with an End button on each row. A week or
+  longer asks for Touch ID where the Mac has it.
+- **The card appears in the agent's own chat where the chat can draw one.** `passbook mcp` asks the chat program to
+  show the question (MCP elicitation), so it is answered beside the conversation that caused it. What a chat answer
+  may grant is your setting: never, once or an hour (the default), or any length. A guarded key is never asked about
+  in chat. A chat that cannot draw it changes nothing.
+- **A run that is waiting says so.** `passbook run` prints what it is waiting for instead of sitting silent.
+- `passbook approve --json` and `--by <surface>`, and `wait`, `choices`, `agent` and `asker` on each waiting request,
+  so a host app can show the same card and offer the same spans.
+
+### The program that asked can no longer answer its own request
+
+Found while building the above, and true since `ask` existed: `passbook approve <id>` was accepted from anything that
+could reach the broker, and the thing best placed to do that is the agent that is waiting. `passbook approve` printed
+the command. Every older test in the suite asks and answers from one process.
+
+- An approval from inside the session that asked is refused and recorded (`passbook_lineage.py`: which process
+  started which, read from the kernel). So is a `passbook unlock` from a session that was made to ask. Declining is
+  always accepted. The window, a phone, a host app and your own terminal are outside that session and answer as
+  before. At a terminal inside it, `passbook approve` asks for the vault password, typed there.
+- A span that could not be granted (`--for "a while"`) marked the request approved and then failed to remember it.
+  It is refused before anything is decided, and the request keeps waiting.
+- A command that was allowed to run holding a key was asked a second time when it read that key through the library.
+
+Not closed, and said in the README: an agent that hides what it is is not asked, a program that sets out to cheat can
+leave its own ancestry, and a key that is not encrypted can be read from the file without asking anyone. Windows has
+no ancestry check yet, so an answer there is accepted from anywhere, as before.
+
+### `run_with_credentials` over MCP gave up after two seconds
+
+It waited for the broker as long as a status call does. Any command that ran longer came back as "the broker did not
+answer" while it was still running, and a key set to `ask` could not be used through MCP at all. It now waits for the
+command's own time plus the time a person has to answer.
+
 ### Five ways a key or the window could be reached by somebody else, closed
 
 Liam, 2026-11-29, asking for the code to be vetted: "we have to make sure that there is no possible way that any data

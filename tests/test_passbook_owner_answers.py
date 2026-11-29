@@ -1,0 +1,814 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rizzma, Inc.
+"""A request for a key is answered by its owner, not by the program that asked.
+
+Three things are held here, and each exists because of something that was true
+before it:
+
+  * `passbook approve <id>` was accepted from anything, including the agent that
+    was waiting on it. Every older test in this suite asks and answers from one
+    process and passes, which is that hole written down.
+  * An approval lasted once, or an hour, or a week at most, so an agent a person
+    trusts with one key asked for it again every week for ever.
+  * `run_with_credentials` over MCP waited two seconds for the broker, so a key
+    set to `ask` could not be used through it at all, and neither could any
+    command that ran longer than that.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _platform import broker_marker, needs_a_posix_shell, needs_a_process_table  # noqa: E402
+
+import passbook  # noqa: E402
+import passbook_access as access  # noqa: E402
+import passbook_broker  # noqa: E402
+import passbook_lineage as lineage  # noqa: E402
+import passbook_mcp  # noqa: E402
+import passbook_stamp  # noqa: E402
+import passbook_vault as vault  # noqa: E402
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+PASSWORD = "a properly long vault password"
+
+
+# ── ancestry, with no machine underneath it ────────────────────────────────
+
+# init(1) ─┬─ Terminal(10) ─┬─ login(20) ── zsh(21) ── agent(22) ─┬─ sh(23) ── run(24)
+#          │                │                                     └─ sh(25) ── approve(26)
+#          │                └─ login(30) ── zsh(31) ── approve(32)
+#          ├─ PassBook(40) ── approve(41)
+#          ├─ tmux(50) ─┬─ zsh(51) ── agent(52) ── run(53)
+#          │            └─ zsh(54) ── approve(55)
+#          └─ Host(60) ── node(61) ─┬─ agent(62) ── run(63)
+#                                   └─ approve(64)
+PARENTS = {10: 1, 20: 10, 21: 20, 22: 21, 23: 22, 24: 23, 25: 22, 26: 25,
+           30: 10, 31: 30, 32: 31, 40: 1, 41: 40,
+           50: 1, 51: 50, 52: 51, 53: 52, 54: 50, 55: 54,
+           60: 1, 61: 60, 62: 61, 63: 62, 64: 61}
+# On macOS every app from the Dock, and what it starts without a terminal, is in session 1.
+SESSIONS = {10: 1, 40: 1, 41: 1, 60: 1, 61: 1, 64: 1}
+
+
+def _session(pid: int) -> int:
+    return SESSIONS.get(pid, pid)
+
+
+def _party(pid: int) -> int:
+    return lineage.party(pid, PARENTS, session=_session)
+
+
+def test_every_tool_call_of_one_agent_is_the_same_party():
+    """The case the rule is for: the agent's second command answering its first."""
+    asked = _party(24)
+    assert asked == 20, "the party is the terminal tab the agent runs in"
+    assert lineage.inside(26, asked, PARENTS) is True
+
+
+def test_another_tab_and_the_window_are_other_parties():
+    asked = _party(24)
+    assert lineage.inside(32, asked, PARENTS) is False, "the owner's own tab"
+    assert lineage.inside(41, asked, PARENTS) is False, "PassBook's window"
+
+
+def test_two_panes_of_one_tmux_are_two_parties():
+    """tmux is started by init, so the climb stops at the pane and does not join them."""
+    asked = _party(53)
+    assert asked == 51
+    assert lineage.inside(55, asked, PARENTS) is False
+
+
+def test_an_app_that_runs_agents_may_still_answer_for_them():
+    """A host shows its agents' requests and answers them. Its own helper process is in the
+    login session, so the party stops at the agent and the host is outside it."""
+    asked = _party(63)
+    assert asked == 62
+    assert lineage.inside(64, asked, PARENTS) is False
+
+
+def test_what_cannot_be_read_is_unknown_and_never_the_asker():
+    assert lineage.party(999, PARENTS) == 0, "a process that is not in the table"
+    assert lineage.inside(999, 20, PARENTS) is None
+    assert lineage.inside(26, 0, PARENTS) is None, "no party was recorded"
+    assert lineage.chain(24, {24: 23, 23: 24}) == [24, 23], "a loop in the table ends"
+
+
+@needs_a_process_table
+def test_the_real_table_has_this_process_in_it():
+    parents = lineage.table()
+    assert os.getpid() in parents
+    assert lineage.inside(os.getpid(), lineage.party(os.getpid(), parents), parents) is True
+
+
+# ── how long an answer may stand ───────────────────────────────────────────
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path / "hive"))
+    for leaked in ("HIVE_ENV_FILES", "APP_SANDBOX_CONTAINER_ID", "HIVE_WORKSPACE"):
+        monkeypatch.delenv(leaked, raising=False)
+    passbook.ensure(app="test")
+    passbook.set_values({"ALPHA": "a-value", "BETA": "b-value"})
+    return tmp_path / "hive"
+
+
+def _ask_policy() -> dict:
+    policy = {"default": {"mode": "always"}, "apps": {"agent": {"default": {"mode": "ask"}}}}
+    access.write_policy(policy)
+    return access.read_policy()
+
+
+def test_one_agent_and_its_keys_can_be_allowed_for_a_month(machine):
+    policy = _ask_policy()
+    granted = access.open_session(duration="30d", keys=["ALPHA"], app="agent")
+
+    assert granted["duration_seconds"] == 30 * 86400
+    assert access.decide_key("agent", "ALPHA", policy)["outcome"] == "grant"
+    assert access.decide_key("agent", "BETA", policy)["outcome"] == "ask", "only the key that was asked for"
+    assert access.decide_key("another", "ALPHA", {**policy, "apps": {"*": {"default": {"mode": "ask"}}}})[
+        "outcome"] == "ask", "only the agent that asked"
+
+
+def test_until_ended_means_until_its_owner_ends_it(machine):
+    policy = _ask_policy()
+    granted = access.open_session(duration="forever", keys=["ALPHA"], app="agent")
+
+    assert granted["forever"] is True and granted["expires"] == ""
+    listed = access.sessions()
+    assert [item["id"] for item in listed] == [granted["id"]], "it is listed, so it can be found and ended"
+    verdict = access.decide_key("agent", "ALPHA", policy)
+    assert verdict["outcome"] == "grant" and "ends it" in verdict["why"]
+
+    # Writing another grant must not drop it, which is what "still has time left" used to decide.
+    access.open_session(duration="1h", keys=["BETA"], app="agent")
+    assert {item["id"] for item in access.sessions()} >= {granted["id"]}
+
+    assert access.close_session(granted["id"])["closed"] == 1
+    assert access.decide_key("agent", "ALPHA", policy)["outcome"] == "ask"
+
+
+@pytest.mark.parametrize("named", [{"keys": ["ALPHA"]}, {"app": "agent"}, {}])
+def test_only_a_grant_that_names_both_may_outlast_a_week(machine, named):
+    """`every key, for a month` is the always mode with a worse audit trail."""
+    with pytest.raises(ValueError):
+        access.open_session(duration="30d", **named)
+    with pytest.raises(ValueError):
+        access.open_session(duration="forever", **named)
+
+
+def test_a_record_that_says_everything_forever_is_not_honoured(machine):
+    """This module never writes one, so one that appears was written by something else."""
+    policy = _ask_policy()
+    access.sessions_path().write_text(json.dumps({"sessions": [
+        {"id": "x", "forever": True, "expires": "", "keys": [], "app": "", "workspace": "main"}]}))
+
+    assert access.sessions() == []
+    assert access.decide_key("agent", "ALPHA", policy)["outcome"] == "ask"
+
+
+def test_spans_are_said_the_way_a_person_says_them():
+    assert access.describe_grant(0) == "until you end it"
+    assert access.describe_grant(3600) == "for 1 hour"
+    assert access.describe_grant(7 * 86400) == "for 1 week"
+    assert access.describe_grant(30 * 86400) == "for 30 days"
+    with pytest.raises(ValueError):
+        access.parse_grant_duration("9999d")
+
+
+def test_what_a_chat_answer_may_grant_is_the_owners_setting():
+    spans = lambda policy: [choice["for"] for choice in access.chat_choices(policy)]  # noqa: E731
+
+    assert spans({}) == ["", "1h"], "once or an hour unless the owner says otherwise"
+    assert spans({"chat": "full"}) == ["", "1h", "7d", "30d", "forever"]
+    assert spans({"chat": "off"}) == []
+    assert spans({"chat": "anything else"}) == ["", "1h"]
+    with pytest.raises(ValueError):
+        access.set_chat_answers("always", {})
+
+
+# ── the broker, with the check on ──────────────────────────────────────────
+
+pytestmark_broker = broker_marker()
+
+
+@pytest.fixture
+def checked(tmp_path, monkeypatch):
+    """A sealed store, a broker over it, and the answer check ON (the suite turns it off)."""
+    home = tmp_path / "hive"
+    monkeypatch.setenv("HIVE_HOME", str(home))
+    for leaked in ("HIVE_ENV_FILES", "APP_SANDBOX_CONTAINER_ID", "HIVE_WORKSPACE", "PASSBOOK_OWNER_CHECK"):
+        monkeypatch.delenv(leaked, raising=False)
+    monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", "6")
+    monkeypatch.setenv("PASSBOOK_NO_NOTIFY", "1")
+    monkeypatch.setattr(vault, "SCRYPT_N", 1 << 12)
+    passbook.ensure(app="test")
+    passbook.set_values({"ALPHA": "a-value", "BETA": "b-value"})
+    profile = vault.create_profile("Owner", password=PASSWORD, root=home)["id"]
+    access.write_policy({"default": {"mode": "always"}, "apps": {"agent": {"default": {"mode": "ask"}}}})
+
+    started = passbook_broker.start()
+    if not started.get("ok"):
+        pytest.skip(f"the broker would not start here: {started.get('detail')}")
+    try:
+        yield home, profile
+    finally:
+        passbook_broker.stop()
+
+
+def _background(call):
+    box: dict = {}
+    thread = threading.Thread(target=lambda: box.update(result=call()), daemon=True)
+    thread.start()
+    return box, thread
+
+
+def _waiting(timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = (passbook_broker._ask({"op": "pending"}) or {}).get("pending") or []
+        if found:
+            return found[0]
+        time.sleep(0.02)
+    raise AssertionError("nothing ever queued for approval")
+
+
+def _use(keys=("ALPHA",), **extra) -> dict:
+    """What an agent does: run something holding a key, through the broker."""
+    return passbook_broker._ask({
+        "op": "spawn", "app": "agent", "keys": list(keys), "reason": "a job",
+        "command": [sys.executable, "-c", "import os; print(len(os.environ.get('ALPHA', '')))"],
+        **extra}, timeout=30.0) or {}
+
+
+def _resolve(request_id: str, **answer) -> dict:
+    return passbook_broker._ask({"op": "resolve", "id": request_id, "approve": True, **answer},
+                                timeout=30.0) or {}
+
+
+def _from_outside(home: Path, payload: dict) -> None:
+    """Send one broker message from a process that is nobody's child.
+
+    The shell starts it in the background and exits, so it is handed to init: it
+    has no ancestor in common with this test, which is what the owner's window or
+    their own terminal looks like to the broker.
+    """
+    script = home / "outside.py"
+    script.write_text(
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(SRC)!r})\n"
+        "import passbook_broker\n"
+        "passbook_broker._ask(json.loads(sys.argv[1]), timeout=30.0)\n", encoding="utf-8")
+    subprocess.run(["sh", "-c", '("$0" "$1" "$2" >/dev/null 2>&1 &)',
+                    sys.executable, str(script), json.dumps(payload)], check=True, timeout=10)
+
+
+@pytestmark_broker
+@needs_a_process_table
+def test_the_program_that_asked_cannot_approve_its_own_request(checked):
+    """The hole. This test process asks, and then answers, which is an agent running
+    `passbook approve` on the request its own tool call is waiting on."""
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    refused = _resolve(waiting["id"])
+
+    assert refused["ok"] is False and refused["code"] == "owner-required"
+    assert "inside the session that asked" in refused["detail"]
+    assert _waiting()["id"] == waiting["id"], "a refused answer leaves the request waiting for a real one"
+    thread.join(timeout=20)
+    assert box["result"]["denied"] == ["ALPHA"], "and nothing was handed over"
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("inside the asking session" in reason for reason in rows), "the attempt is on the record"
+
+
+@pytestmark_broker
+@needs_a_process_table
+def test_it_may_always_decline_its_own_request(checked):
+    box, thread = _background(_use)
+
+    declined = passbook_broker._ask({"op": "resolve", "id": _waiting()["id"], "approve": False}) or {}
+    thread.join(timeout=20)
+
+    assert declined["ok"] is True and declined["decision"] == "deny"
+    assert box["result"]["denied"] == ["ALPHA"]
+
+
+@pytestmark_broker
+@needs_a_process_table
+@needs_a_posix_shell
+def test_an_answer_from_outside_the_asking_session_is_accepted(checked):
+    home, _ = checked
+    box, thread = _background(_use)
+
+    _from_outside(home, {"op": "resolve", "id": _waiting()["id"], "approve": True, "remember": "30d"})
+    thread.join(timeout=20)
+
+    assert box["result"].get("ok") is True and box["result"]["denied"] == []
+    assert "a-value" not in json.dumps(box["result"])
+    held = access.sessions()
+    assert held and held[0]["app"] == "agent" and held[0]["keys"] == ["ALPHA"]
+    assert held[0]["duration_seconds"] == 30 * 86400
+    assert _use().get("ok") is True, "the same agent and key do not ask again"
+
+
+@pytestmark_broker
+@needs_a_process_table
+def test_the_owner_can_still_answer_from_that_session_with_the_vault_password(checked):
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    wrong = _resolve(waiting["id"], password="not the password")
+    assert wrong["ok"] is False and "not the password" in wrong["detail"]
+
+    right = _resolve(waiting["id"], password=PASSWORD, remember="forever")
+    thread.join(timeout=20)
+
+    assert right["ok"] is True and right["remembered"] == "until you end it"
+    assert box["result"].get("ok") is True
+    assert access.sessions()[0]["forever"] is True
+
+
+@pytestmark_broker
+@needs_a_process_table
+def test_a_session_that_had_to_ask_cannot_unlock_everything_instead(checked):
+    """The next thing a helpful agent tries when nobody answers: `passbook unlock`."""
+    box, thread = _background(_use)
+    _waiting()
+    thread.join(timeout=20)
+
+    refused = passbook_broker._ask({"op": "unlock", "duration": "1h"}, timeout=30.0) or {}
+    assert refused["ok"] is False and refused["code"] == "owner-required"
+    assert access.sessions() == []
+
+    allowed = passbook_broker._ask({"op": "unlock", "duration": "1h", "password": PASSWORD}, timeout=30.0) or {}
+    assert allowed["ok"] is True
+
+
+@pytestmark_broker
+def test_a_session_that_never_had_to_ask_unlocks_as_before(checked):
+    assert (passbook_broker._ask({"op": "unlock", "duration": "15m"}, timeout=30.0) or {})["ok"] is True
+
+
+@pytestmark_broker
+def test_a_span_that_cannot_be_granted_leaves_the_request_waiting(checked):
+    """It used to mark the request approved and then fail to remember it."""
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    bad = passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": True,
+                                "remember": "a while", "password": PASSWORD}, timeout=30.0) or {}
+
+    assert bad["ok"] is False and "not a duration" in bad["detail"]
+    assert _waiting()["id"] == waiting["id"]
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+
+@pytestmark_broker
+def test_a_waiting_request_says_what_its_owner_may_answer(checked):
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    assert [choice["for"] for choice in waiting["choices"]] == ["", "1h", "7d", "30d", "forever"]
+    assert waiting["wait"] == 6
+    assert not any(name.startswith("_") for name in waiting), "nothing internal is shown"
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+
+# ── answering in the agent's own chat ──────────────────────────────────────
+
+
+@pytestmark_broker
+def test_a_chat_that_can_ask_gets_a_card_instead_of_a_wait(checked):
+    started = time.monotonic()
+    answer = _use(chat={"offer": True})
+
+    assert time.monotonic() - started < 4, "it did not sit out the approval wait"
+    assert answer["ok"] is False and answer["code"] == "needs-approval"
+    card = answer["approval"]
+    assert card["app"] == "agent" and card["keys"] == ["ALPHA"] and card["ticket"]
+    assert [choice["for"] for choice in card["choices"]] == ["", "1h"]
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing was queued twice"
+
+
+@pytestmark_broker
+def test_a_chat_answer_is_spent_once_and_recorded(checked):
+    card = _use(chat={"offer": True})["approval"]
+
+    ran = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": ""})
+    assert ran.get("ok") is True and ran["stdout"].strip() == str(len("a-value"))
+    rows = [row for row in passbook_stamp.read_stamps(limit=50) if row.get("op") == "approve"]
+    assert rows and "in the agent's chat: once" in rows[-1]["reason"]
+
+    again = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": ""}, timeout=1)
+    assert again.get("ok") is not True or again.get("denied") == ["ALPHA"], "the ticket does not work twice"
+    assert access.sessions() == [], "once means once"
+
+
+@pytestmark_broker
+def test_a_chat_answer_cannot_grant_more_than_the_owner_allows(checked):
+    """Asking for a month through a chat that may give an hour gets this one use."""
+    card = _use(chat={"offer": True})["approval"]
+
+    ran = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "30d"})
+
+    assert ran.get("ok") is True
+    assert access.sessions() == []
+
+    card = _use(chat={"offer": True})["approval"]
+    _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "1h"})
+    assert access.sessions()[0]["approved_by"] == "chat"
+
+
+@pytestmark_broker
+def test_the_owner_can_let_a_chat_grant_anything_or_nothing(checked):
+    policy = access.read_policy()
+    access.set_chat_answers("full", policy)
+    access.write_policy(policy)
+    card = _use(chat={"offer": True})["approval"]
+    assert [choice["for"] for choice in card["choices"]][-1] == "forever"
+    _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "forever"})
+    assert access.sessions()[0]["forever"] is True
+
+    access.close_session()
+    access.set_chat_answers("off", policy)
+    access.write_policy(policy)
+    box, thread = _background(lambda: _use(chat={"offer": True}))
+    waiting = _waiting()
+    assert waiting["keys"] == ["ALPHA"], "with chat answers off the request waits in PassBook"
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+
+@pytestmark_broker
+def test_a_guarded_key_is_never_asked_about_in_chat(checked):
+    policy = access.read_policy()
+    policy["guards"] = {"ALPHA": {"commands": [sys.executable + " *"]}}
+    access.write_policy(policy)
+    import passbook_grant
+    if "ALPHA" not in passbook_grant.guarded(access.read_policy()):
+        pytest.skip("this build spells a guard differently")
+
+    box, thread = _background(lambda: _use(chat={"offer": True}))
+    waiting = _waiting()
+
+    assert waiting["keys"] == ["ALPHA"]
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+    assert box["result"].get("code") != "needs-approval"
+
+
+@pytestmark_broker
+def test_declining_in_chat_is_a_no_and_is_recorded(checked):
+    card = _use(chat={"offer": True})["approval"]
+
+    ran = _use(chat={"ticket": card["ticket"], "answer": "deny"})
+
+    assert ran["denied"] == ["ALPHA"] and ran["why"]["ALPHA"] == "declined"
+    assert any("declined in the agent's chat" in row.get("reason", "")
+               for row in passbook_stamp.read_stamps(limit=50))
+
+
+# ── the MCP server, talking to a chat that can draw the card ───────────────
+
+
+class _Chat:
+    """A chat program at the other end of `passbook mcp`: it sends lines, reads lines, and
+    answers the server's own questions with whatever the test says its person chose."""
+
+    def __init__(self, *, elicitation: bool, person=None):
+        self.lines: "queue.Queue[str | None]" = queue.Queue()
+        self.seen: list[dict] = []
+        self.cards: list[dict] = []
+        self.person = person
+        self.elicitation = elicitation
+        self.thread = threading.Thread(target=lambda: passbook_mcp.serve(stdin=self, stdout=self), daemon=True)
+        self.thread.start()
+        self.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "clientInfo": {"name": "agent"},
+            "capabilities": {"elicitation": {}} if elicitation else {}}})
+        self.reply(0)
+
+    def __iter__(self):
+        return iter(self.lines.get, None)
+
+    def write(self, text: str) -> None:
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            if message.get("method") == "elicitation/create":
+                self.cards.append(message["params"])
+                if self.person is not None:
+                    self.send({"jsonrpc": "2.0", "id": message["id"], "result": self.person(message["params"])})
+            else:
+                self.seen.append(message)
+
+    def flush(self) -> None:
+        pass
+
+    def send(self, message: dict) -> None:
+        self.lines.put(json.dumps(message) + "\n")
+
+    def reply(self, request_id, timeout: float = 30.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for message in self.seen:
+                if message.get("id") == request_id:
+                    return message
+            time.sleep(0.02)
+        raise AssertionError(f"the server never answered {request_id}")
+
+    def call(self, tool: str, arguments: dict, request_id: int = 1) -> dict:
+        self.send({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}})
+        return self.reply(request_id)["result"]["structuredContent"]
+
+    def close(self) -> None:
+        self.lines.put(None)
+        self.thread.join(timeout=5)
+
+
+def _picks(label: str):
+    return lambda card: {"action": "accept", "content": {"answer": label}}
+
+
+RUN = {"command": [sys.executable, "-c", "import os; print(len(os.environ.get('ALPHA', '')))"],
+       "keys": ["ALPHA"], "reason": "deploy the site"}
+
+
+@pytestmark_broker
+def test_the_question_is_drawn_in_the_chat_and_the_answer_runs_the_command(checked):
+    chat = _Chat(elicitation=True, person=_picks("Allow for 1 hour"))
+    try:
+        answer = chat.call("run_with_credentials", RUN)
+    finally:
+        chat.close()
+
+    assert answer.get("ok") is True and answer["stdout"].strip() == str(len("a-value"))
+    card = chat.cards[0]
+    assert "agent is asking to use this key" in card["message"]
+    assert "ALPHA" in card["message"] and "deploy the site" in card["message"]
+    assert "a-value" not in json.dumps(card)
+    assert card["requestedSchema"]["properties"]["answer"]["enum"] == [
+        "Allow once", "Allow for 1 hour", "Don't allow"]
+    held = access.sessions()
+    assert held and held[0]["approved_by"] == "chat" and held[0]["duration_seconds"] == 3600
+
+
+@pytestmark_broker
+@pytest.mark.parametrize("person, why", [
+    (_picks("Don't allow"), "declined"),
+    (lambda card: {"action": "decline"}, "declined"),
+])
+def test_saying_no_in_the_chat_runs_nothing(checked, person, why):
+    chat = _Chat(elicitation=True, person=person)
+    try:
+        answer = chat.call("run_with_credentials", RUN)
+    finally:
+        chat.close()
+
+    assert answer.get("ok") is not True or answer.get("denied") == ["ALPHA"]
+    assert answer["why"]["ALPHA"] == why
+
+
+@pytestmark_broker
+def test_closing_the_card_is_not_an_answer_and_nothing_waits(checked):
+    chat = _Chat(elicitation=True, person=lambda card: {"action": "cancel"})
+    try:
+        started = time.monotonic()
+        answer = chat.call("run_with_credentials", RUN)
+    finally:
+        chat.close()
+
+    assert answer["code"] == "not-answered" and time.monotonic() - started < 5
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == []
+
+
+@pytestmark_broker
+def test_a_chat_that_cannot_ask_leaves_the_request_waiting_in_passbook(checked):
+    chat = _Chat(elicitation=False)
+    try:
+        chat.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "run_with_credentials", "arguments": RUN}})
+        waiting = _waiting()
+        assert waiting["app"] == "agent" and chat.cards == []
+        passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+        answer = chat.reply(1)["result"]["structuredContent"]
+    finally:
+        chat.close()
+
+    assert answer["denied"] == ["ALPHA"]
+
+
+@pytestmark_broker
+def test_a_command_longer_than_two_seconds_comes_back_through_mcp(checked):
+    """It answered "the broker did not answer" while the command was still running."""
+    chat = _Chat(elicitation=False)
+    try:
+        answer = chat.call("run_with_credentials", {
+            "command": [sys.executable, "-c", "import time; time.sleep(3); print('done')"],
+            "keys": [], "reason": "a slow build"})
+    finally:
+        chat.close()
+
+    assert answer.get("ok") is True and answer["stdout"].strip() == "done"
+
+
+# ── agents ask; the owner's own programs do not ────────────────────────────
+
+
+def test_the_agents_rule_reaches_agents_and_nothing_else():
+    policy = {"default": {"mode": "always"}, "agents": {"mode": "ask"}}
+
+    assert access.mode_for("passbook-run", "ALPHA", policy, agent=True)["mode"] == "ask"
+    assert access.mode_for("passbook-run", "ALPHA", policy)["mode"] == "always", "a nightly job is not asked"
+
+
+def test_a_rule_written_for_one_app_or_one_key_still_wins():
+    policy = {"default": {"mode": "always"}, "agents": {"mode": "ask"}, "apps": {
+        "trusted": {"default": {"mode": "always"}},
+        "*": {"keys": {"BETA": {"mode": "never"}}}}}
+
+    assert access.mode_for("trusted", "ALPHA", policy, agent=True)["mode"] == "always"
+    assert access.mode_for("anything", "BETA", policy, agent=True)["mode"] == "never"
+    assert access.mode_for("anything", "ALPHA", policy, agent=True)["mode"] == "ask"
+
+
+def test_always_removes_the_rule_instead_of_pinning_it():
+    policy: dict = {}
+    assert access.set_agents_mode("ask", policy) == "ask" and access.agents_mode(policy) == "ask"
+    assert access.set_agents_mode("always", policy) == "" and "agents" not in policy
+    with pytest.raises(ValueError):
+        access.set_agents_mode("window", policy)
+
+
+def test_an_agent_is_known_by_what_its_runtime_sets():
+    assert access.agent_runtime({}) == ""
+    assert access.agent_runtime({"CLAUDECODE": "1"}) == "claude-code"
+    assert access.agent_runtime({"GEMINI_CLI": "1"}) == "gemini-cli"
+    assert access.agent_runtime({"PASSBOOK_AGENT": "Hermes\n(night)", "CLAUDECODE": "1"}) == "Hermes night"
+    assert access.agent_runtime({"CODEX_HOME": "/Users/me/.codex"}) == "", \
+        "a folder exported in a shell profile does not make every command an agent"
+    assert access.agent_label("claude-code") == "Claude Code" and access.agent_label("mine") == "mine"
+
+
+def test_a_grant_to_an_agent_follows_the_agent_not_the_command_name(machine):
+    """Its shell command is `passbook-run` and its MCP server is `claude-code`. One yes covers both,
+    and does not cover another agent that also runs `passbook-run`."""
+    policy = {"default": {"mode": "always"}, "agents": {"mode": "ask"}}
+    access.open_session(duration="7d", keys=["ALPHA"], app="passbook-run", agent="claude-code")
+
+    assert access.decide_key("passbook-run", "ALPHA", policy, agent="claude-code")["outcome"] == "grant"
+    assert access.decide_key("claude-code", "ALPHA", policy, agent="claude-code")["outcome"] == "grant"
+    assert access.decide_key("passbook-run", "ALPHA", policy, agent="codex")["outcome"] == "ask"
+    assert access.decide_key("passbook-run", "BETA", policy, agent="claude-code")["outcome"] == "ask"
+
+
+@pytestmark_broker
+def test_only_an_agent_is_made_to_ask_and_the_request_names_it(checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    ours = {"op": "spawn", "app": "passbook-run", "keys": ["ALPHA"], "reason": "a nightly job",
+            "command": [sys.executable, "-c", "print('ran')"]}
+
+    assert (passbook_broker._ask(ours, timeout=30.0) or {}).get("ok") is True, "the owner's own job runs"
+
+    box, thread = _background(lambda: passbook_broker._ask({**ours, "agent": "claude-code"}, timeout=30.0))
+    waiting = _waiting()
+    assert waiting["asker"] == "Claude Code" and waiting["agent"] == "claude-code"
+    assert waiting["app"] == "passbook-run"
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+
+@pytestmark_broker
+def test_a_command_that_was_allowed_is_not_asked_again_for_each_key_it_reads(checked):
+    """The command was approved holding ALPHA. When it then reads ALPHA through the library,
+    that is the same use, and it used to wait for a second answer nobody knew to give."""
+    reads = ("import sys; sys.path.insert(0, %r); import passbook; "
+             "print(sorted(passbook.request(['ALPHA'], app='agent')))" % str(SRC))
+    card = _use(chat={"offer": True})["approval"]
+
+    started = time.monotonic()
+    ran = passbook_broker._ask({
+        "op": "spawn", "app": "agent", "keys": ["ALPHA"], "reason": "a job",
+        "command": [sys.executable, "-c", reads],
+        "chat": {"ticket": card["ticket"], "answer": "approve"}}, timeout=30.0) or {}
+
+    assert ran.get("ok") is True and "ALPHA" in ran["stdout"], ran
+    assert time.monotonic() - started < 5, "it did not wait for a second approval"
+
+
+# ── the commands a person types ────────────────────────────────────────────
+
+
+def _cli(*argv: str) -> int:
+    import passbook_cli
+    return passbook_cli.main(list(argv))
+
+
+def test_one_command_makes_agents_ask(machine, capsys):
+    assert _cli("policy", "--app", "@agents", "--mode", "ask") == 0
+    assert access.agents_mode(access.read_policy()) == "ask"
+    assert "Agents now ask" in capsys.readouterr().out
+
+    assert _cli("policy", "--app", "@agents", "--mode", "always") == 0
+    assert access.agents_mode(access.read_policy()) == ""
+    assert _cli("policy", "--app", "@agents", "--key", "ALPHA", "--mode", "ask") != 0
+
+
+def test_the_chat_setting_is_one_switch_and_is_shown(machine, capsys):
+    assert _cli("policy", "--chat", "full") == 0
+    assert access.chat_answers(access.read_policy()) == "full"
+    assert _cli("policy", "--chat", "off", "--app", "agent") != 0, "it cannot be narrowed to one app"
+    capsys.readouterr()
+
+    assert _cli("policy") == 0
+    shown = capsys.readouterr().out
+    assert "answering in an agent's chat: full" in shown and "agents: the same as the default" in shown
+
+
+@pytestmark_broker
+def test_a_surface_can_read_what_is_waiting_and_answer_it_as_json(checked, capsys):
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    assert _cli("approve", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)["pending"]
+    assert listed[0]["id"] == waiting["id"] and listed[0]["choices"]
+
+    # This test process is the asker, so its own answer is refused, and says so as data.
+    assert _cli("approve", waiting["id"], "--for", "30d", "--by", "a host app", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "owner-required"
+
+    assert _cli("approve", waiting["id"], "--deny", "--json") == 0
+    thread.join(timeout=20)
+
+
+# ── `passbook run`, on a store that is not encrypted ───────────────────────
+
+_RUN = ("import sys; sys.path.insert(0, %r); import passbook_cli; "
+        "sys.exit(passbook_cli.main(sys.argv[1:]))" % str(SRC))
+_SHOWS = "import os; print('held', len(os.environ.get('ALPHA', '')))"
+
+
+def _run_as(agent: str, timeout: float = 40.0) -> subprocess.CompletedProcess:
+    env = {name: value for name, value in os.environ.items() if name != "PASSBOOK_AGENT"}
+    env["PASSBOOK_NO_BRIEF"] = "1"
+    if agent:
+        env["PASSBOOK_AGENT"] = agent
+    return subprocess.run(
+        [sys.executable, "-c", _RUN, "run", "--only", "ALPHA", "--reason", "a job", "--",
+         sys.executable, "-c", _SHOWS], env=env, capture_output=True, text=True, timeout=timeout)
+
+
+@pytestmark_broker
+def test_a_run_asks_about_a_key_it_could_have_read_off_the_file(checked):
+    """The store is not sealed here, so nothing was asking: `run` read the value from the
+    file and the broker never heard of it. Found by running it, 2026-11-29."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+
+    box, thread = _background(lambda: _run_as("claude-code"))
+    waiting = _waiting(timeout=20)
+    assert waiting["asker"] == "Claude Code" and waiting["keys"] == ["ALPHA"]
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=40)
+
+    ran = box["result"]
+    assert ran.stdout.strip() == "held 0", "the command ran without the key"
+    assert "waiting for the owner to allow ALPHA" in ran.stderr
+    assert "Not allowed: ALPHA" in ran.stderr and "Sign in" not in ran.stderr
+
+
+@pytestmark_broker
+def test_the_owners_own_run_is_not_asked(checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+
+    ran = _run_as("")
+
+    assert ran.stdout.strip() == f"held {len('a-value')}" and "waiting" not in ran.stderr
+
+
+def test_a_key_that_needs_an_answer_is_withheld_when_nothing_can_ask(machine):
+    """No broker is running. The setting was switched on by somebody who meant it, so the key
+    stays out of the command instead of the question being skipped."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+
+    ran = _run_as("claude-code")
+
+    assert ran.stdout.strip() == "held 0"
+    assert "nothing is running to ask them" in ran.stderr

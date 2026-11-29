@@ -3140,6 +3140,59 @@ def _run_reason(args: argparse.Namespace, command: list[str]) -> tuple[str, str]
     return said, (f"{said} (run {program})" if said else f"run {program}")
 
 
+def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, str], set[str]]:
+    """Ask the owner about the keys this run would otherwise simply be handed.
+
+    Returns the keys to withhold, each with why, and the keys the broker allowed
+    (it recorded those, so `run` does not record them again).
+
+    A value that is not encrypted is read from the file, and the broker is not
+    in that path, so a key set to `ask` was handed over without anyone being
+    asked. `run` is the command an agent uses, so it asks here. This is the
+    honest path being honest: a program can still read an unencrypted file for
+    itself, and `passbook secure` is what closes that.
+
+    When a key needs an answer and nothing is running that could ask for one, it
+    is withheld. A setting that stops applying when a daemon stops is a
+    suggestion, and this one was switched on by somebody who meant it.
+    """
+    try:
+        import passbook_access as access
+
+        policy = access.read_policy()
+        project = passbook.project()
+        agent = access.agent_runtime()
+    except Exception:  # noqa: BLE001 - a policy that cannot be read withholds nothing
+        return {}, set()
+    need = []
+    for key in keys:
+        try:
+            if access.mode_for(app, key, policy, agent=bool(agent)).get("mode") != "ask":
+                continue
+            if access.decide_key(app, key, policy, project=project, agent=agent)["outcome"] == "ask":
+                need.append(key)
+        except Exception:  # noqa: BLE001
+            continue
+    if not need:
+        return {}, set()
+    shown = ", ".join(need[:4]) + (f" and {len(need) - 4} more" if len(need) > 4 else "")
+    print(f"PassBook: waiting for the owner to allow {shown}. "
+          "They answer in PassBook or on their phone.", file=sys.stderr)
+    granted = None
+    try:
+        import passbook_broker
+
+        if passbook_broker.running():
+            granted = passbook_broker.request_through_broker(need, app=app, reason=reason)
+    except Exception:  # noqa: BLE001
+        granted = None
+    if granted is None:
+        why = "it needs its owner's approval, and nothing is running to ask them (passbook broker start)"
+        return {key: why for key in need}, set()
+    return ({key: "its owner did not allow it" for key in need if key not in granted},
+            {key for key in need if key in granted})
+
+
 def _record_run_reads(app: str, reason: str, names: Iterable[str],
                       resolved: dict[str, str], brokered: Iterable[str] | None) -> None:
     """Record the keys this run hands over that the broker did not.
@@ -3222,6 +3275,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         # stored value here means an unset one stays unset rather than quietly
         # becoming whatever the store holds.
         child.pop(name, None)
+    # A key its owner wants to be asked about is asked about here too. A sealed
+    # value was already decided by the broker when it opened it; one that is not
+    # encrypted came straight off the file, so nothing had asked.
+    brokered = set(brokered or ())
+    withheld, asked = _owner_decides(
+        [name for name in passbook.key_names()
+         if child.get(name) and name not in brokered and not os.environ.get(name)], who, reason)
+    for name, why in withheld.items():
+        child.pop(name, None)
+        resolved.pop(name, None)
+        print(f"Not allowed: {name}: {why}. Running without it.", file=sys.stderr)
+    brokered |= asked
     # `load()` merges the process environment, so an empty result never happens.
     # The question that matters is whether the STORE's own keys resolved: if it
     # lists keys and not one of them came back, the vault is shut rather than the
@@ -3240,10 +3305,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     # nothing. Say which policy withheld it instead.
     refused = _refusals([name for name in args.only if name in held and not resolved.get(name)
                          and not os.environ.get(name)], who) if args.only else {}
-    store_locked = bool(stored) and not any(resolved.get(name) for name in stored) and not refused
+    store_locked = (bool(stored) and not any(resolved.get(name) for name in stored)
+                    and not refused and not withheld)
     shut = [name for name in args.only
             if name in held and not resolved.get(name) and not os.environ.get(name)
-            and not _sealed_refusal([name]) and name not in refused]
+            and not _sealed_refusal([name]) and name not in refused and name not in withheld]
     for name, why in refused.items():
         print(f"Refused: {name} — {why}. Running without it; signing in does not change this.", file=sys.stderr)
     if refused:
@@ -7368,6 +7434,11 @@ def machine_state(*, verify: bool = False) -> dict:
             "presets": list(passbook_access.DURATION_PRESETS),
             "apps": policy["apps"],
             "sessions": passbook_access.sessions(),
+            # What an agent gets when nothing more specific says ("" is the default mode),
+            # and what an answer given in an agent's own chat may grant.
+            "agents_mode": passbook_access.agents_mode(policy),
+            "chat": passbook_access.chat_answers(policy),
+            "grant_choices": [dict(choice) for choice in passbook_access.GRANT_CHOICES],
         }
         try:
             import passbook_broker
@@ -8146,8 +8217,8 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     keys = [key for item in (args.keys or []) for key in item.split(",") if key.strip()]
     try:
         if broker is not None and broker.running():
-            answer = broker._ask({"op": "unlock", "duration": args.duration,
-                                  "keys": keys, "app": args.app, "reason": args.reason})
+            answer = _owner_answer(broker, {"op": "unlock", "duration": args.duration,
+                                            "keys": keys, "app": args.app, "reason": args.reason})
             if not answer or not answer.get("ok"):
                 return _fail((answer or {}).get("error") or "Could not open the unlock.")
             unlock = answer["session"]
@@ -8159,8 +8230,12 @@ def cmd_unlock(args: argparse.Namespace) -> int:
 
     scope = ", ".join(unlock["keys"]) if unlock["keys"] else "every key"
     where = f" for {unlock['app']}" if unlock["app"] else ""
-    print(f"Unlocked {scope}{where} for {module.describe_duration(unlock['duration_seconds'])}.")
-    print(f"It closes on its own at {unlock['expires']}. End it early with:  passbook lock")
+    if unlock.get("forever"):
+        print(f"Unlocked {scope}{where} until you end it.")
+        print(f"End it with:  passbook lock {unlock['id']}")
+    else:
+        print(f"Unlocked {scope}{where} for {module.describe_duration(unlock['duration_seconds'])}.")
+        print(f"It closes on its own at {unlock['expires']}. End it early with:  passbook lock")
     if not unlock["keys"] and not unlock["app"]:
         # Say the quiet part. This is the mode where anything running as this
         # user can use every key without being asked, and that is the point of
@@ -8193,8 +8268,12 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if not module.running():
         return _fail("The broker is not running, so nothing is waiting.",
                      "Requests only wait when a policy says `ask`.")
+    as_json = bool(getattr(args, "json", False))
     waiting = (module._ask({"op": "pending"}) or {}).get("pending", [])
     if not args.id:
+        if as_json:
+            print(json.dumps({"pending": waiting}))
+            return 0
         if not waiting:
             print("Nothing is waiting.")
             return 0
@@ -8202,19 +8281,47 @@ def cmd_approve(args: argparse.Namespace) -> int:
             print(f"{item['id']}  {item['app']:<28} {', '.join(item['keys'])}")
             if item.get("reason"):
                 print(f"          {item['reason']}")
-        print("\nApprove with:  passbook approve <id> [--for 1h]")
+        print("\nThese are answered by the store's owner, not by the program that asked.")
+        print("Approve with:  passbook approve <id> [--for 1h | 7d | 30d | forever]")
         print("Decline with:  passbook approve <id> --deny")
         return 0
 
-    answer = module._ask({"op": "resolve", "id": args.id, "approve": not args.deny,
-                          "remember": args.remember, "by": "owner"}) or {}
+    answer = _owner_answer(module, {"op": "resolve", "id": args.id, "approve": not args.deny,
+                                    "remember": args.remember, "by": getattr(args, "by", "") or "owner"},
+                           quiet=as_json)
+    if as_json:
+        print(json.dumps(answer))
+        return 0 if answer.get("ok") else 1
     if not answer.get("ok"):
-        return _fail(answer.get("detail") or "That request is no longer waiting.")
+        return _fail(answer.get("detail") or answer.get("error") or "That request is no longer waiting.")
     if args.deny:
         print("Declined.")
         return 0
-    print("Approved." + (f" Held open for {args.remember}." if args.remember else " This once."))
+    print("Approved." + (f" It stands {answer.get('remembered') or 'for ' + args.remember}. End it with:  passbook lock"
+                         if args.remember else " This once."))
     return 0
+
+
+def _owner_answer(module, payload: dict, *, quiet: bool = False) -> dict:
+    """Send an answer that only the store's owner may give, and prove it if asked to.
+
+    The broker refuses an approval that comes from inside the session that asked
+    (passbook_lineage.py). A person at a terminal of that same session can still
+    answer, by typing the vault's password here: it is read from the terminal,
+    never from an argument or a pipe, so a program cannot supply it for itself.
+    """
+    answer = module._ask(payload, timeout=30.0) or {}
+    if answer.get("code") != "owner-required" or quiet or not sys.stdin.isatty():
+        return answer
+    print(answer.get("detail") or answer.get("error") or "")
+    try:
+        import passbook_prompt
+        password = passbook_prompt.hidden_input("Or prove it is you. PassBook password: ")
+    except (KeyboardInterrupt, EOFError):
+        return answer
+    if not password:
+        return answer
+    return module._ask({**payload, "password": password}, timeout=30.0) or {}
 
 
 def cmd_policy(args: argparse.Namespace) -> int:
@@ -8283,6 +8390,41 @@ def cmd_policy(args: argparse.Namespace) -> int:
             print("Reads are open. Callers may read values directly again.")
         return 0
 
+    if getattr(args, "chat", ""):
+        if args.app or args.key or args.mode:
+            return _fail("--chat is one setting for the whole store. Nothing was changed.",
+                         f"Run it alone:  passbook policy --chat {args.chat}")
+        module.set_chat_answers(args.chat, policy)
+        module.write_policy(policy)
+        print({"off": "Requests are never answered in an agent's chat. PassBook, a phone or a host app answers.",
+               "short": "An agent's chat may allow a key once or for an hour. Anything longer is answered in PassBook.",
+               "full": "An agent's chat may grant anything PassBook's own window can."}[args.chat])
+        if args.chat != "off":
+            print("A guarded key is never answered in chat.")
+        return 0
+
+    if args.mode and args.app == module.AGENTS_APP:
+        if args.key:
+            return _fail("The agents rule is for every key an agent asks for. Nothing was changed.",
+                         "One key for everyone:  passbook policy --key <KEY> --mode ask")
+        try:
+            now = module.set_agents_mode(args.mode, policy)
+        except ValueError as error:
+            return _fail(str(error))
+        module.write_policy(policy)
+        if now == "ask":
+            print("Agents now ask before they use a key. Your own programs and jobs do not.")
+            print("You answer in PassBook, on your phone, or in the agent's chat.")
+            enforced, why = _approvals_are_enforced()
+            if not enforced:
+                print(f"\nNOT ENFORCED YET: {why}.")
+                print("Encrypt the store so every use goes through PassBook:  passbook secure")
+        elif now == "never":
+            print("Agents are refused every key that has no rule of its own.")
+        else:
+            print("Agents are answered like everything else again.")
+        return 0
+
     if args.mode:
         entry = policy["apps"].setdefault(args.app or "*", {})
         rule: dict = {"mode": args.mode}
@@ -8304,6 +8446,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
         return 0
 
     print(f"default: {policy['default'].get('mode', module.DEFAULT_MODE)}")
+    print(f"agents: {module.agents_mode(policy) or 'the same as the default'}")
+    print(f"answering in an agent's chat: {module.chat_answers(policy)}")
     for app, entry in sorted(policy["apps"].items()):
         fallback = (entry.get("default") or {}).get("mode", "—")
         print(f"\n{app}: {fallback}")
@@ -8315,7 +8459,10 @@ def cmd_policy(args: argparse.Namespace) -> int:
         print("\nopen unlocks:")
         for item in live:
             scope = ", ".join(item["keys"]) if item["keys"] else "every key"
-            print(f"  {item['id']}  {scope}  {module.describe_duration(item['remaining_seconds'])} left")
+            who = (f"  {module.agent_label(item['agent'])}" if item.get("agent")
+                   else f"  {item['app']}" if item.get("app") else "")
+            left = "until you end it" if item.get("forever") else f"{module.describe_duration(item['remaining_seconds'])} left"
+            print(f"  {item['id']}  {scope}{who}  {left}")
     return 0
 
 
@@ -10165,7 +10312,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     unlock = subs.add_parser("unlock", help="hold access open for a stated period")
     unlock.add_argument("--for", dest="duration", default="1h", metavar="DURATION",
-                        help="15m, 1h, 4h, 8h, 24h, or any duration up to 7d")
+                        help="15m, 1h, 4h, 8h, 24h, or any duration up to 7d; with both --app and "
+                             "--keys, up to a year, or `forever` for until you end it")
     unlock.add_argument("--keys", nargs="+", default=[], metavar="KEY",
                         help="only these keys; omit to cover every key")
     unlock.add_argument("--app", default="", help="only this app; omit to cover every app")
@@ -10180,11 +10328,17 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("id", nargs="?", default="", help="omit to list what is waiting")
     approve.add_argument("--deny", action="store_true", help="decline instead")
     approve.add_argument("--for", dest="remember", default="", metavar="DURATION",
-                         help="also hold it open for this long")
+                         help="also let the same agent use the same keys for this long without "
+                              "asking: 1h, 7d, 30d, or `forever` for until you end it")
+    approve.add_argument("--by", default="", metavar="SURFACE",
+                         help="where the answer was given (a window or host app names itself); recorded")
+    approve.add_argument("--json", action="store_true", help="what is waiting, or the answer, as JSON")
     approve.set_defaults(func=cmd_approve)
 
     policy_cmd = subs.add_parser("policy", help="how each key is answered: always, ask, window or never")
-    policy_cmd.add_argument("--app", default="", help="which app; omit for every app")
+    policy_cmd.add_argument("--app", default="",
+                            help="which app; omit for every app. `@agents` is every coding agent "
+                                 "(Claude Code, Codex, Cursor, Gemini CLI, anything over MCP)")
     policy_cmd.add_argument("--key", default="", help="which key; omit for the app's default")
     policy_cmd.add_argument("--mode", choices=["always", "ask", "window", "never"], default="")
     policy_cmd.add_argument("--from", dest="window_from", default="", metavar="HH:MM")
@@ -10193,6 +10347,9 @@ def build_parser() -> argparse.ArgumentParser:
     policy_cmd.add_argument("--reads", choices=["open", "sealed"], default="",
                             help="the whole store's switch: whether callers the broker did not "
                                  "start may receive values (cannot be narrowed by --app or --key)")
+    policy_cmd.add_argument("--chat", choices=["off", "short", "full"], default="",
+                            help="what an answer given in an agent's own chat may grant: nothing, "
+                                 "once or an hour (the default), or anything the window can")
     policy_cmd.add_argument("--learn", action="store_true",
                             help="derive a starting policy from what the record shows apps have asked for")
     policy_cmd.set_defaults(func=cmd_policy)

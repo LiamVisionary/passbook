@@ -400,20 +400,134 @@ def pending() -> list[dict[str, Any]]:
 
 def _queue(app: str, keys: list[str], reason: str,
            kind: str = "read", *, workspace: str = "", project: str = "",
-           root: Path | None = None) -> tuple[str, threading.Event]:
+           root: Path | None = None,
+           caller: Mapping[str, Any] | None = None, agent: str = "") -> tuple[str, threading.Event]:
     request_id = secrets.token_hex(4)
     event = threading.Event()
+    party = _party_of(caller)
     with _PENDING_LOCK:
         _PENDING[request_id] = {
             "id": request_id, "app": app, "keys": sorted(keys), "reason": reason,
             "kind": kind,
+            # The agent behind it, when the caller said it was one, and the name to
+            # show for it. Both are the caller's own word, like `app`.
+            "agent": agent, "asker": access.agent_label(agent) if agent else app,
             "workspace": workspace or _here(root), "project": project,
             "_root": str(store_root(root)),
             "asked": access._stamp(access._now()), "decision": "", "event": event,
+            # How long it will wait, and what its owner may answer. A surface that
+            # draws this request (the window, a host app) offers these and no others.
+            "wait": int(_approval_timeout()),
+            "choices": [dict(choice) for choice in access.GRANT_CHOICES] if kind == "read" else [],
+            "_party": party,
         }
-    notify(kind, app, sorted(keys))
+        if party:
+            _ASKERS[party] = time.time()
+    notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
     _ask_phones(request_id)
     return request_id, event
+
+
+# ── who may answer ─────────────────────────────────────────────────────────
+#
+# A request used to be answered by anything that could reach this socket, and the
+# program best placed to do that is the one that asked: `passbook approve <id>`
+# from the agent's own shell. passbook_lineage.py explains what can be told
+# apart and what cannot. The rule it gives this file:
+#
+#   an approval from inside the session that asked is refused,
+#   unless it comes with the vault's password
+#
+# Declining is always accepted: a program may always take less. A phone's answer
+# never comes through the socket (it is verified by its signature and applied in
+# this process), so it is not subject to this at all.
+#
+# `PASSBOOK_OWNER_CHECK=off` in the BROKER's environment turns it off. It is read
+# from this process, not from the caller, so a caller cannot set it for itself:
+# changing it means restarting the broker, which locks the vault.
+
+OWNER_CHECK_ENV = "PASSBOOK_OWNER_CHECK"
+OWNER_REQUIRED = "owner-required"
+# Sessions that have been made to ask, by the top of each. One that had to ask
+# may not then unlock everything for itself instead.
+_ASKERS: dict[int, float] = {}
+_ASKER_SECONDS = 24 * 3600.0
+_PASSWORD_FAILS: list[float] = []
+_PASSWORD_TRIES, _PASSWORD_WINDOW = 5, 600.0
+
+
+def _owner_check_on() -> bool:
+    return os.environ.get(OWNER_CHECK_ENV, "").strip().lower() not in {"off", "0", "no", "false"}
+
+
+def _party_of(caller: Mapping[str, Any] | None) -> int:
+    """The top of the session a caller runs in, or 0 when that cannot be told."""
+    pid = int((caller or {}).get("pid") or 0)
+    if not pid or not _owner_check_on():
+        return 0
+    try:
+        import passbook_lineage
+        return passbook_lineage.party(pid, passbook_lineage.table())
+    except Exception:  # noqa: BLE001 - not knowing who asked must never fail the asking
+        return 0
+
+
+def _recent_askers() -> list[int]:
+    now = time.time()
+    with _PENDING_LOCK:
+        for party in [party for party, seen in _ASKERS.items() if now - seen > _ASKER_SECONDS]:
+            _ASKERS.pop(party, None)
+        return list(_ASKERS)
+
+
+def _owner_password_ok(password: str, workspace: str, root: Path | None) -> bool:
+    """Whether this is the password that opens the workspace's vault. Never raises."""
+    now = time.time()
+    with _PENDING_LOCK:
+        _PASSWORD_FAILS[:] = [at for at in _PASSWORD_FAILS if now - at < _PASSWORD_WINDOW]
+        if len(_PASSWORD_FAILS) >= _PASSWORD_TRIES:
+            return False
+    try:
+        import passbook_vault
+        vault_root = passbook_vault.workspace_root(workspace, _workspace_environ(workspace, root))
+        profile = passbook_vault.active_profile_id(root=vault_root)
+        if profile:
+            passbook_vault.unlock_with_password(profile, str(password), root=vault_root)
+            return True
+    except Exception:  # noqa: BLE001 - a wrong password and a missing vault are both "no"
+        pass
+    with _PENDING_LOCK:
+        _PASSWORD_FAILS.append(now)
+    return False
+
+
+def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
+                    password: str = "", workspace: str = "", root: Path | None = None) -> str:
+    """Why this answer is not accepted, or "" when it is.
+
+    `answerer` is the caller of the socket. None means the answer was made inside
+    this process (a phone's verified answer), which has no caller to check.
+    """
+    if answerer is None or not _owner_check_on():
+        return ""
+    pid = int(answerer.get("pid") or 0)
+    wanted = [int(party) for party in parties if party]
+    if not pid or not wanted:
+        return ""  # unknown is never treated as the asker
+    try:
+        import passbook_lineage
+        parents = passbook_lineage.table()
+        same = any(passbook_lineage.inside(pid, party, parents) for party in wanted)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not same:
+        return ""
+    if password and _owner_password_ok(password, workspace, root):
+        return ""
+    if password:
+        return "That is not the password for this vault, so the answer was not accepted."
+    return ("This answer came from inside the session that asked, so it was not accepted. "
+            "The owner answers in the PassBook window, on their phone, or from a terminal of their own.")
 
 
 APP_BUNDLE_ID = "app.hivemindos.passbook"
@@ -463,7 +577,7 @@ def notify(kind: str, app: str, keys: list[str]) -> None:
         return
     named = ", ".join(keys[:3]) + (f" and {len(keys) - 3} more" if len(keys) > 3 else "")
     verb = {"add": "wants to add", "modify": "wants to change",
-            "delete": "wants to remove"}.get(kind, "wants to read")
+            "delete": "wants to remove"}.get(kind, "is asking to use")
     body = f"{app} {verb} {named or 'a credential'}"
     try:
         if sys.platform == "darwin":
@@ -486,12 +600,41 @@ def notify(kind: str, app: str, keys: list[str]) -> None:
         pass
 
 
-def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: str = "owner") -> dict[str, Any]:
-    """Answer one waiting request, optionally holding the door open afterwards."""
+def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: str = "owner",
+            answerer: Mapping[str, Any] | None = None, password: str = "") -> dict[str, Any]:
+    """Answer one waiting request, optionally letting it stand afterwards.
+
+    `remember` is how long the same agent may use the same keys without asking
+    again: a duration, or `forever` for until its owner ends it. Checked before
+    anything is decided, so a span that cannot be granted leaves the request
+    waiting for a real answer instead of approved and unremembered.
+    """
     with _PENDING_LOCK:
         item = _PENDING.get(str(request_id))
         if item is None:
             return {"ok": False, "detail": "No request is waiting under that id."}
+        waiting = dict(item)
+    remember = str(remember or "").strip() if approve else ""
+    if remember:
+        if waiting["kind"] != "read":
+            return {"ok": False, "detail": "Only a request to use a key can be remembered. "
+                                           "A change is approved one at a time."}
+        try:
+            access.parse_grant_duration(remember)
+        except ValueError as error:
+            return {"ok": False, "detail": str(error)}
+    if approve:
+        refusal = _answer_refusal([waiting.get("_party") or 0], answerer, password=password,
+                                  workspace=waiting["workspace"], root=Path(waiting["_root"]))
+        if refusal:
+            _record("denied", waiting["keys"] or ["*"], app=waiting["app"], granted=False,
+                    reason="an approval from inside the asking session was not accepted",
+                    workspace=waiting["workspace"], root=Path(waiting["_root"]))
+            return {"ok": False, "code": OWNER_REQUIRED, "detail": refusal}
+    with _PENDING_LOCK:
+        item = _PENDING.get(str(request_id))
+        if item is None or item["decision"]:
+            return {"ok": False, "detail": "That request has already been answered."}
         item["decision"] = "approve" if approve else "deny"
         item["approved_by"] = approved_by
         event = item["event"]
@@ -499,11 +642,16 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
     unlock = None
     if approve and remember:
         unlock = access.open_session(
-            duration=remember, keys=item["keys"], app=item["app"],
+            duration=remember, keys=item["keys"], app=item["app"], agent=item.get("agent") or "",
             reason=f"approved: {item['reason']}"[:200], approved_by=approved_by,
             workspace=item["workspace"], root=Path(item["_root"]))
+        _record("unlock", item["keys"], app=item["app"], granted=True,
+                reason=f"{item.get('asker') or item['app']} may use these {access.describe_grant(unlock['duration_seconds'])} "
+                       f"(answered by {approved_by})"[:200],
+                workspace=item["workspace"], root=Path(item["_root"]))
     event.set()
-    return {"ok": True, "decision": item["decision"], "session": (unlock or {}).get("id", "")}
+    return {"ok": True, "decision": item["decision"], "session": (unlock or {}).get("id", ""),
+            "remembered": access.describe_grant(unlock["duration_seconds"]) if unlock else ""}
 
 
 def _await_decision(request_id: str, event: threading.Event) -> str:
@@ -546,11 +694,25 @@ def _caller(connection: "socket.socket") -> dict[str, Any]:
     try:
         import passbook_peer
     except ImportError:
-        return {"status": "unknown", "reason": "caller identification is not installed"}
+        return _with_pid({"status": "unknown", "reason": "caller identification is not installed"}, connection)
     try:
-        return passbook_peer.peer_identity(connection, team=os.environ.get("PASSBOOK_TEAM_ID", ""))
+        return _with_pid(passbook_peer.peer_identity(connection, team=os.environ.get("PASSBOOK_TEAM_ID", "")),
+                         connection)
     except Exception as error:  # noqa: BLE001 — identification must never fail a read
-        return {"status": "unknown", "reason": f"could not identify the caller: {error}"}
+        return _with_pid({"status": "unknown", "reason": f"could not identify the caller: {error}"}, connection)
+
+
+def _with_pid(identity: dict[str, Any], connection: Any) -> dict[str, Any]:
+    """Add the caller's pid where the kernel will say it. It names a process, not an identity:
+    it is what `_answer_refusal` uses to tell an answer from the session that asked."""
+    if identity.get("pid"):
+        return identity
+    try:
+        import passbook_lineage
+        pid = passbook_lineage.peer_pid(connection)
+    except Exception:  # noqa: BLE001
+        pid = None
+    return {**identity, "pid": pid} if pid else identity
 
 
 # ── the signed-in vault ────────────────────────────────────────────────────
@@ -791,7 +953,7 @@ def _confirm(payload: Mapping[str, Any], root: Path | None,
     keys = sorted({str(k).strip() for k in (payload.get("keys") or []) if str(k).strip()})
     reason = str(payload.get("reason") or "")[:200]
     workspace = str(payload.get("workspace") or "") or _here(root)
-    request_id, event = _queue(app, keys, reason, kind=kind, workspace=workspace, root=root)
+    request_id, event = _queue(app, keys, reason, kind=kind, workspace=workspace, root=root, caller=caller)
     decision = _await_decision(request_id, event)
     granted = decision == "approve"
     _record("approve" if granted else "denied", keys or ["*"], app=app, granted=granted,
@@ -1293,9 +1455,88 @@ def _managed_owned_names(workspace: str, root: Path | None) -> set[str]:
     return protected
 
 
+# ── answering in the agent's own chat ──────────────────────────────────────
+#
+# A chat program that speaks MCP can draw the question itself. The MCP server
+# says it can (`chat: {"offer": true}`), and instead of holding the request this
+# file hands back a card and a ticket. The server shows the card, and repeats
+# the same call with the ticket and the person's answer.
+#
+# The ticket is the only thing that makes a chat answer different from an agent
+# approving itself: it exists only in the reply to the call that was refused, it
+# works once, for those keys, for five minutes. What it may grant is the owner's
+# setting (`access.chat_answers`), and a guarded key is never offered at all.
+# An answer that names more than the setting allows is taken as "once".
+
+TICKET_SECONDS = 300.0
+_TICKETS: dict[str, dict[str, Any]] = {}
+
+
+class _NeedsAnswer(Exception):
+    """Raised out of `_decide_many` to return a card instead of waiting."""
+
+    def __init__(self, card: dict[str, Any]):
+        super().__init__("needs approval")
+        self.card = card
+
+
+def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
+               policy: Mapping[str, Any], agent: str = "") -> dict[str, Any] | None:
+    choices = access.chat_choices(policy)
+    if not choices:
+        return None
+    try:
+        import passbook_grant
+        if set(asked) & set(passbook_grant.guarded(policy)):
+            return None
+    except ImportError:
+        pass
+    ticket = secrets.token_urlsafe(24)
+    now = time.time()
+    with _PENDING_LOCK:
+        for old in [name for name, held in _TICKETS.items() if held["expires"] <= now]:
+            _TICKETS.pop(old, None)
+        _TICKETS[ticket] = {"app": app, "keys": sorted(asked), "workspace": workspace,
+                            "project": project, "agent": agent, "expires": now + TICKET_SECONDS}
+    return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
+            "keys": sorted(asked), "reason": reason,
+            "workspace": workspace, "project": project, "choices": choices,
+            "expires_in": int(TICKET_SECONDS)}
+
+
+def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspace: str,
+                 project: str, policy: Mapping[str, Any], root: Path | None) -> str:
+    """Spend a ticket. Returns "approve", "deny", or "" when it does not cover this."""
+    with _PENDING_LOCK:
+        held = _TICKETS.pop(str(chat.get("ticket") or ""), None)
+    if (not held or held["expires"] <= time.time() or held["app"] != app
+            or held["workspace"] != workspace or held["project"] != project
+            or not set(asked) <= set(held["keys"])):
+        return ""
+    if str(chat.get("answer") or "") != "approve":
+        _record("denied", asked, app=app, granted=False, reason="declined in the agent's chat",
+                workspace=workspace, root=root)
+        return "deny"
+    allowed = {choice["for"] for choice in access.chat_choices(policy)}
+    remember = str(chat.get("remember") or "").strip().lower()
+    if remember not in allowed:
+        remember = ""
+    span = "once"
+    if remember:
+        unlock = access.open_session(duration=remember, keys=asked, app=app, agent=held.get("agent") or "",
+                                     reason="approved in the agent's chat", approved_by="chat",
+                                     workspace=workspace, root=root)
+        span = access.describe_grant(unlock["duration_seconds"])
+    _record("approve", asked, app=app, granted=True, reason=f"answered in the agent's chat: {span}",
+            workspace=workspace, root=root)
+    return "approve"
+
+
 def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  root: Path | None, workspace: str, project: str,
-                 reason: str) -> tuple[list[str], list[tuple[str, str]]]:
+                 reason: str, caller: Mapping[str, Any] | None = None,
+                 chat: Mapping[str, Any] | None = None,
+                 agent: str = "", waiting=None) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -1309,17 +1550,39 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             refused.append((key, "This key's owning workspace requires a verified connection."))
             continue
         verdict = access.decide_key(app, key, policy, root=root,
-                                    workspace=workspace, project=project)
+                                    workspace=workspace, project=project, agent=agent)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
             refused.append((key, verdict["why"]))
         else:
             asked.append(key)
+    if asked and isinstance(chat, Mapping):
+        if chat.get("ticket"):
+            said = _chat_answer(chat, app=app, asked=asked, workspace=workspace,
+                                project=project, policy=policy, root=root)
+            if said == "approve":
+                allowed.extend(asked)
+                asked = []
+            elif said == "deny":
+                refused.extend((key, "declined") for key in asked)
+                asked = []
+        elif chat.get("offer"):
+            card = _chat_card(app, asked, reason, workspace, project, policy, agent)
+            if card is not None:
+                _record("ask", asked, app=app, granted=False, reason=reason or "asked in the agent's chat",
+                        workspace=workspace, root=root)
+                raise _NeedsAnswer(card)
     if asked:
-        request_id, event = _queue(app, asked, reason, workspace=workspace, project=project, root=root)
+        request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
+                                   root=root, caller=caller, agent=agent)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
+        if waiting is not None:
+            try:
+                waiting(list(asked))
+            except Exception:  # noqa: BLE001 - saying that it is waiting must not stop the waiting
+                pass
         decision = _await_decision(request_id, event)
         if decision == "approve":
             allowed.extend(asked)
@@ -1327,6 +1590,17 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             refused.extend((key, "declined" if decision == "deny" else "no answer in time")
                            for key in asked)
     return allowed, refused
+
+
+def _agent_of(payload: Mapping[str, Any]) -> str:
+    """The agent a caller says it is running inside, or "". A claim, like its app name."""
+    return access.agent_name(payload.get("agent"))
+
+
+def _card_answer(card: Mapping[str, Any]) -> dict[str, Any]:
+    """What a caller that offered to ask in chat gets back instead of a result."""
+    return {"ok": False, "code": "needs-approval", "approval": dict(card),
+            "error": "These keys need their owner's approval first."}
 
 
 # Children this broker started and is still waiting on. They hold credentials
@@ -1455,9 +1729,14 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
         return {"ok": False, "error": pinned["why"], "denied": sorted(wanted),
                 "why": {key: pinned["why"] for key in sorted(wanted)}}
 
-    allowed, refused = _decide_many(
-        wanted, app=app, policy=policy, root=root,
-        workspace=workspace, project=project, reason=reason)
+    try:
+        allowed, refused = _decide_many(
+            wanted, app=app, policy=policy, root=root,
+            workspace=workspace, project=project, reason=reason, caller=caller,
+            chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
+            agent=_agent_of(payload))
+    except _NeedsAnswer as needed:
+        return _card_answer(needed.card)
 
     # The second bound, and the one a plain read never needed: a guarded key
     # goes into the commands its owner named and no others. Without this, spawn
@@ -1538,9 +1817,14 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
         return {"ok": False, "error": "no {{KEY}} placeholder in that request; "
                                       "use a plain HTTP client if it needs no credential"}
     policy = read_policy(root)
-    allowed, refused = _decide_many(
-        wanted, app=app, policy=policy, root=root,
-        workspace=workspace, project=project, reason=reason)
+    try:
+        allowed, refused = _decide_many(
+            wanted, app=app, policy=policy, root=root,
+            workspace=workspace, project=project, reason=reason, caller=caller,
+            chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
+            agent=_agent_of(payload))
+    except _NeedsAnswer as needed:
+        return _card_answer(needed.card)
 
     keeping = []
     for key in allowed:
@@ -1667,7 +1951,13 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
 
     allowed, refused = _decide_many(
         wanted, app=app, policy=policy, root=root,
-        workspace=workspace, project=project, reason=reason)
+        workspace=workspace, project=project, reason=reason, caller=caller,
+        agent=_agent_of(payload),
+        # A run that has gone quiet reads as a hung command. Say what it is waiting
+        # for, on stderr, so a person sees it and an agent can tell its owner.
+        waiting=lambda keys: send({"t": "err", "d": (
+            f"PassBook: waiting for the owner to allow {', '.join(keys)}. "
+            "They answer in PassBook or on their phone.\n")}))
     keeping = []
     for key in allowed:
         verdict = passbook_grant.command_allowed(key, command, policy)
@@ -1884,8 +2174,19 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": True, **resolve(
             str(payload.get("id") or ""), approve=bool(payload.get("approve")),
             remember=str(payload.get("remember") or ""),
-            approved_by=str(payload.get("by") or "owner"))}
+            approved_by=str(payload.get("by") or "owner"),
+            # No caller means this was reached in-process, not over the socket.
+            answerer=caller, password=str(payload.get("password") or ""))}
     if operation == "unlock":
+        # An unlock is an approval given in advance, so the same rule holds: a
+        # session that had to ask may not open the door for itself instead.
+        refusal = _answer_refusal(_recent_askers(), caller, password=str(payload.get("password") or ""),
+                                  workspace=str(payload["workspace"]), root=root)
+        if refusal:
+            _record("denied", payload.get("keys") or ["*"], app=str(payload.get("app") or "any app"),
+                    granted=False, reason="an unlock from inside a session that had to ask was not accepted",
+                    workspace=str(payload["workspace"]), root=root)
+            return {"ok": False, "code": OWNER_REQUIRED, "error": refusal}
         try:
             unlock = access.open_session(
                 duration=str(payload.get("duration") or "1h"),
@@ -1896,7 +2197,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         except ValueError as error:
             return {"ok": False, "error": str(error)}
         _record("unlock", unlock["keys"] or ["*"], app=unlock["app"] or "any app",
-                granted=True, reason=f"unlocked for {access.describe_duration(unlock['duration_seconds'])}",
+                granted=True, reason=("unlocked until its owner ends it" if unlock.get("forever") else
+                                      f"unlocked for {access.describe_duration(unlock['duration_seconds'])}"),
                 workspace=unlock["workspace"], root=root)
         return {"ok": True, "session": unlock}
     if operation == "lock":
@@ -1954,24 +2256,34 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     wanted = [str(key).strip() for key in (payload.get("keys") or []) if str(key).strip()]
 
     protected = _managed_owned_names(asking_workspace, root)
+    agent = _agent_of(payload)
+    # A process this broker started is asking for what it was started with. Its
+    # owner already answered for those keys when the command was allowed to run,
+    # so it is not asked a second time for each one the command then reads.
+    born = _placed(payload)
+    born_with = set(born["keys"]) if born and (
+        born.get("workspace") or passbook.ROOT_WORKSPACE_ID) == asking_workspace else set()
     allowed, refused, asked = [], [], []
     for key in wanted:
         if key in protected:
             refused.append((key, "This key's owning workspace requires a verified connection."))
             continue
         verdict = access.decide_key(app, key, policy, root=root,
-                                    workspace=asking_workspace, project=asking_project)
+                                    workspace=asking_workspace, project=asking_project, agent=agent)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
             refused.append((key, verdict["why"]))
+        elif key in born_with:
+            allowed.append(key)
         else:
             asked.append(key)
 
     if asked:
         # One prompt for the whole batch. Asking per key would train anyone into
         # approving without reading, which is worse than not asking at all.
-        request_id, event = _queue(app, asked, reason, workspace=asking_workspace, project=asking_project, root=root)
+        request_id, event = _queue(app, asked, reason, workspace=asking_workspace, project=asking_project,
+                                   root=root, caller=caller, agent=agent)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=asking_workspace, root=root)
         decision = _await_decision(request_id, event)
@@ -2380,6 +2692,7 @@ def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
         "cwd": cwd or os.getcwd(),
         "env": {name: value for name, value in os.environ.items()
                 if value and name != "PASSBOOK_GRANT"},
+        "agent": _agent_here(),
     }
     if capture is not None:
         payload["capture"] = dict(capture)
@@ -2428,6 +2741,26 @@ def running(*, root: Path | None = None) -> bool:
     return bool(answer and answer.get("ok"))
 
 
+_SAID = threading.local()
+
+
+@contextlib.contextmanager
+def as_agent(name: str):
+    """For a caller that knows which agent it is serving and is not running inside it:
+    the MCP server is started by the chat program, and nothing in its environment says so."""
+    before = getattr(_SAID, "agent", None)
+    _SAID.agent = access.agent_name(name)
+    try:
+        yield
+    finally:
+        _SAID.agent = before
+
+
+def _agent_here() -> str:
+    said = getattr(_SAID, "agent", None)
+    return said if said is not None else access.agent_runtime()
+
+
 def request_through_broker(
     keys: Iterable[str],
     *,
@@ -2457,7 +2790,11 @@ def request_through_broker(
         # set. Everything else is an unplaced caller and, in sealed mode, is
         # offered `spawn` rather than a value.
         "grant": os.environ.get("PASSBOOK_GRANT", ""),
-    }, root=root)
+        # Whether a coding agent is behind this, so the `agents` rule can apply to it.
+        "agent": _agent_here(),
+        # As long as a person has to answer, and a little more. The fixed two minutes
+        # gave up before a phone's three were over, and that read as "no broker".
+    }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))
     if not answer or not answer.get("ok"):
         return None
     granted = answer.get("granted")

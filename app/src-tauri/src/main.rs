@@ -359,6 +359,17 @@ fn set_mode(app: String, key: String, mode: String) -> Result<Value, String> {
     state()
 }
 
+/// What an answer given in an agent's own chat may grant: nothing, once or an
+/// hour, or anything this window can. One setting for the whole store.
+#[tauri::command(async)]
+fn set_chat_answers(mode: String) -> Result<Value, String> {
+    if !matches!(mode.as_str(), "off" | "short" | "full") {
+        return Err("That is not a setting for answering in chat.".into());
+    }
+    run(&["policy", "--chat", mode.as_str()])?;
+    state()
+}
+
 #[tauri::command(async)]
 fn unlock(duration: String, reason: String) -> Result<Value, String> {
     run(&["unlock", "--for", duration.as_str(), "--reason", reason.as_str()])?;
@@ -3926,7 +3937,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            state, set_mode, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
+            state, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
             forget_reveal, copy_key, capture_protection,
             key_history, vault_state, vault_signin, vault_signout, vault_create_profile,
             vault_use_profile, vault_seal, vault_unseal, vault_secure, set_key_group, set_key_audience, set_key_scope, set_keys_scope, remove_keys,

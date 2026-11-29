@@ -743,6 +743,7 @@ def test_the_chat_setting_is_one_switch_and_is_shown(machine, capsys):
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_a_surface_can_read_what_is_waiting_and_answer_it_as_json(checked, capsys):
     box, thread = _background(_use)
     waiting = _waiting()

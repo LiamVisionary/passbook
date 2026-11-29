@@ -101,6 +101,14 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
         (site / "cryptography/hazmat/bindings/_rust.abi3.so").write_bytes(b"compiled")
     monkeypatch.setattr(stage, "add_cryptography", wheels)
 
+    if not hasattr(tarfile, "data_filter"):
+        # A Python with no extraction filters (3.9 before 3.9.17, as CI's 3.9 is) is refused rather than
+        # allowed to extract unfiltered. The release stages on a newer one; the cut itself is proven there.
+        with pytest.raises(SystemExit, match="extraction filters"):
+            stage.stage_unix_runtime(cache, target)
+        assert not (tmp_path / "runtime").exists()
+        return
+
     stage.stage_unix_runtime(cache, target)
 
     runtime = tmp_path / "runtime"

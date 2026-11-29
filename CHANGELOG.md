@@ -18,37 +18,6 @@ finding which account to sign in to, so an agent about to spend money with the k
 - A note is advice for an agent, not a rule the broker enforces. The rules that keep a key from an agent are
   unchanged.
 
-### A chat that declines PassBook's question by itself is no longer taken as your answer
-
-Liam, 2026-11-29: "All my agents are asking me if I got the prompt and if I approved it ... but I'm not getting
-anything. Not in the chats, not notifications, nothing." PassBook's record showed six questions asked in an agent's
-chat and each "declined in the agent's chat" within the same second. Claude Code in the desktop app says it can show
-these questions, then declined them without drawing them, and PassBook recorded each as the owner's no.
-
-- An answer from a chat that comes back in under two seconds is not taken as the owner's, yes or no: nobody reads
-  the question and presses a button that fast. The request waits in PassBook instead, where the window, a phone or
-  a host app answers it, and that chat is not asked again while it is connected.
-
-The same evening the notifications had a cause outside PassBook: they were all delivered (100 that day), and a Work
-Focus that lets no app through put every one silently into Notification Center.
-
-## [1.10.37] — 2026-11-29
-
-### The window gives your password only to the service the app runs
-
-Signing in hands the vault's password to whatever answers on PassBook's socket, `~/.hivemindos/broker.sock`, a file
-in your home folder. Any program running as you could take its place and receive the password. Once the window ran
-its own sealed command line (below), that socket was the easiest way left to the password (found in a review,
-2026-11-29).
-
-- **The app's command line checks who is listening before it sends a secret**: a password, a recovery code, a
-  passkey's secret, values to seal. The process holding the socket has to be the app's own interpreter, by the path
-  the system reports for it, started as this store's service, and started the way the app starts it (its modules
-  from inside the app only; nothing that adds code to an interpreter; none of PassBook's switches that turn its
-  own checks off). Anything else gets nothing, and the window offers **Restart the service from PassBook**.
-- **A service started from the terminal is the app's, when the app is installed.** `passbook broker start` (and
-  everything that starts the service for you) runs the installed app's service when it is at least as new and
-
 ### PassBook tells you when a Focus mode would hide its requests, and opens the setting that fixes it
 
 Liam, 2026-11-29, after a Work Focus had silently hidden a hundred requests: "when users are setting up passkey on a
@@ -75,6 +44,37 @@ into a real service, so that for a moment the process the system names passes ev
 race, not a replacement. Closing it needs the system's help (a socket only root can write, or a service that is a
 signed program rather than an interpreter). The command in your terminal is not checked: its own files are yours
 to change, which is the larger hole, and `passbook harden` is what closes that. Windows is not checked yet.
+
+## [1.10.37] — 2026-11-29
+
+### A chat that declines PassBook's question by itself is no longer taken as your answer
+
+Liam, 2026-11-29: "All my agents are asking me if I got the prompt and if I approved it ... but I'm not getting
+anything. Not in the chats, not notifications, nothing." PassBook's record showed six questions asked in an agent's
+chat and each "declined in the agent's chat" within the same second. Claude Code in the desktop app says it can show
+these questions, then declined them without drawing them, and PassBook recorded each as the owner's no.
+
+- An answer from a chat that comes back in under two seconds is not taken as the owner's, yes or no: nobody reads
+  the question and presses a button that fast. The request waits in PassBook instead, where the window, a phone or
+  a host app answers it, and that chat is not asked again while it is connected.
+
+The same evening the notifications had a cause outside PassBook: they were all delivered (100 that day), and a Work
+Focus that lets no app through put every one silently into Notification Center.
+
+### The window gives your password only to the service the app runs
+
+Signing in hands the vault's password to whatever answers on PassBook's socket, `~/.hivemindos/broker.sock`, a file
+in your home folder. Any program running as you could take its place and receive the password. Once the window ran
+its own sealed command line (below), that socket was the easiest way left to the password (found in a review,
+2026-11-29).
+
+- **The app's command line checks who is listening before it sends a secret**: a password, a recovery code, a
+  passkey's secret, values to seal. The process holding the socket has to be the app's own interpreter, by the path
+  the system reports for it, started as this store's service, and started the way the app starts it (its modules
+  from inside the app only; nothing that adds code to an interpreter; none of PassBook's switches that turn its
+  own checks off). Anything else gets nothing, and the window offers **Restart the service from PassBook**.
+- **A service started from the terminal is the app's, when the app is installed.** `passbook broker start` (and
+  everything that starts the service for you) runs the installed app's service when it is at least as new and
 
 ### The app's interpreter reads no compiled code from outside the app
 

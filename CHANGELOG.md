@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A chat that declines PassBook's question by itself is no longer taken as your answer
+
+Liam, 2026-11-29: "All my agents are asking me if I got the prompt and if I approved it ... but I'm not getting
+anything. Not in the chats, not notifications, nothing." PassBook's record showed six questions asked in an agent's
+chat and each "declined in the agent's chat" within the same second. Claude Code in the desktop app says it can show
+these questions, then declined them without drawing them, and PassBook recorded each as the owner's no.
+
+- An answer from a chat that comes back in under two seconds is not taken as the owner's, yes or no: nobody reads
+  the question and presses a button that fast. The request waits in PassBook instead, where the window, a phone or
+  a host app answers it, and that chat is not asked again while it is connected.
+
+The same evening the notifications had a cause outside PassBook: they were all delivered (100 that day), and a Work
+Focus that lets no app through put every one silently into Notification Center.
+
 ## [1.10.37] — 2026-11-29
 
 ### A new vault password is at least twelve characters, and a vault password can be changed

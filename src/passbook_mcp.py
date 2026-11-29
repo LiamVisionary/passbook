@@ -609,6 +609,12 @@ def _tool_proxy_request(arguments: Mapping[str, Any],
 # client which never answers does not hold the tool call for good.
 CARD_SECONDS = 180.0
 _DENY = "Don't allow"
+# Nobody reads a card, picks an answer and presses a button in less than this. An
+# answer that comes back sooner was given by the chat program, not its person. Seen
+# on 2026-11-29: Claude Code in the desktop app says it can show these questions,
+# then declined every one in under a second without drawing it, and PassBook took
+# that as the owner saying no. Six times, and he never saw a card.
+PERSON_SECONDS = 2.0
 
 
 def _host_of(url: str) -> str:
@@ -696,16 +702,25 @@ def _use_through_owner(payload: dict[str, Any], state: Mapping[str, Any], *,
     longer came back as "the broker did not answer" while it was still running,
     and a key set to `ask` could never be used through MCP at all.
     """
+    import time
+
     import passbook_broker
     wait = running + _approval_wait() + 15.0
     root = state.get("root")
-    if not state.get("elicit") or not callable(state.get("ask_client")):
+    if not state.get("elicit") or state.get("elicit_unseen") or not callable(state.get("ask_client")):
         return passbook_broker._ask(payload, root=root, timeout=wait)
     answer = passbook_broker._ask({**payload, "chat": {"offer": True}}, root=root, timeout=wait)
     if not isinstance(answer, dict) or answer.get("code") != "needs-approval":
         return answer
     card = answer.get("approval") if isinstance(answer.get("approval"), Mapping) else {}
+    started = time.monotonic()
     said = _show_card(card, doing, state)
+    if said is not None and time.monotonic() - started < PERSON_SECONDS:
+        # Not a person's answer, whatever it says. The request goes where a person
+        # will see it, and this chat is not asked again while it is connected.
+        if isinstance(state, dict):
+            state["elicit_unseen"] = True
+        said = None
     if said is None:
         return passbook_broker._ask(payload, root=root, timeout=wait)
     if said[0] == "closed":

@@ -547,6 +547,13 @@ def _picks(label: str):
     return lambda card: {"action": "accept", "content": {"answer": label}}
 
 
+@pytest.fixture(autouse=True)
+def _people_answer_instantly_here(monkeypatch):
+    """The stand-in person in these tests answers at once, which a real one cannot do.
+    The test that is about that turns the real limit back on."""
+    monkeypatch.setattr(passbook_mcp, "PERSON_SECONDS", 0.0)
+
+
 RUN = {"command": [sys.executable, "-c", "import os; print(len(os.environ.get('ALPHA', '')))"],
        "keys": ["ALPHA"], "reason": "deploy the site"}
 
@@ -950,3 +957,44 @@ def test_an_allowed_sealed_key_still_arrives(sealed_checked):
 
     assert box["result"].stdout.strip() == f"held {len('a-value')}"
     assert "Not allowed" not in box["result"].stderr
+
+
+
+@pytestmark_broker
+@pytest.mark.parametrize("instant", [
+    lambda card: {"action": "decline"},
+    _picks("Don't allow"),
+    _picks("Allow until I end it"),
+    lambda card: {"action": "cancel"},
+], ids=["declines", "picks-no", "picks-yes", "closes"])
+def test_a_chat_that_answers_before_anyone_could_read_is_not_the_owner(checked, monkeypatch, instant):
+    """What Claude Code in the desktop app did on 2026-11-29: declined every card in under
+    a second without drawing it, six times, and each was recorded as the owner's no. An
+    answer that fast is the chat program's, so the request waits where a person will see
+    it, and that chat is not asked again while it is connected. A yes that fast is not a
+    yes either."""
+    monkeypatch.setattr(passbook_mcp, "PERSON_SECONDS", 2.0)
+    access.set_chat_answers("full", policy := access.read_policy())
+    access.write_policy(policy)
+    chat = _Chat(elicitation=True, person=instant)
+    try:
+        chat.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "run_with_credentials", "arguments": RUN}})
+        waiting = _waiting(timeout=20)
+        assert waiting["keys"] == ["ALPHA"], "it waits in PassBook instead"
+        passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+        first = chat.reply(1)["result"]["structuredContent"]
+
+        chat.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "run_with_credentials", "arguments": RUN}})
+        again = _waiting(timeout=20)
+        passbook_broker._ask({"op": "resolve", "id": again["id"], "approve": False})
+        chat.reply(2)
+    finally:
+        chat.close()
+
+    assert len(chat.cards) == 1, "a chat that cannot show the question is not asked again"
+    assert first["denied"] == ["ALPHA"] and first["why"]["ALPHA"] == "declined"
+    assert access.sessions() == [], "nothing the chat said was taken as a grant"
+    assert not any("in the agent's chat" in str(row.get("reason", ""))
+                   for row in passbook_stamp.read_stamps(limit=80) if row.get("op") in ("approve", "denied"))

@@ -1326,12 +1326,18 @@ really are at a terminal inside that session, `passbook approve` asks for the
 vault password instead. `PASSBOOK_OWNER_CHECK=off` in the broker's environment
 turns the check off.
 
-Three limits, said plainly. An agent's name is its own word, so one that hides
-what it is (`env -u CLAUDECODE passbook run …`) is not asked. Ancestry stops the
-answer a helpful agent reaches for, and a program that sets out to cheat can
-leave its ancestry by handing a job to `launchd` or `cron`. And a key that is not
-encrypted can be read from the file without asking anyone: `passbook secure`
-closes that.
+An answer is also refused when the command giving it is running inside any
+coding agent, whichever session asked: a command an agent starts in the
+background has no ancestry left to compare. For the same reason an agent cannot
+loosen the setting: `passbook policy --mode always`, a looser `--chat`,
+`--reads open` and `passbook approved --add` are refused inside one.
+
+Three limits, said plainly. Whether a command is an agent's is its own word, so
+one that hides what it is (`env -u CLAUDECODE passbook run …`) is not asked, and
+one that hides it and also leaves its ancestry (a job handed to `launchd` or
+`cron`) can still answer. The policy is a file your own programs can write. And a
+key that is not encrypted can be read from the file without asking anyone:
+`passbook secure` closes that.
 
 ---
 

@@ -813,3 +813,75 @@ def test_a_key_that_needs_an_answer_is_withheld_when_nothing_can_ask(machine):
 
     assert ran.stdout.strip() == "held 0"
     assert "nothing is running to ask them" in ran.stderr
+
+
+# ── an agent that says it is one ───────────────────────────────────────────
+#
+# Ancestry ties an answer to the session that asked. It has nothing to hold when the asking
+# command was started in the background and left with no parent, which is how agents start
+# anything slow. On 2026-11-29, minutes after the ancestry check was switched on for real, a
+# request started as `( passbook run … & )` was approved by the same agent's next command.
+
+
+def _cli_as(agent: str, *argv: str) -> subprocess.CompletedProcess:
+    env = {name: value for name, value in os.environ.items() if name != "PASSBOOK_AGENT"}
+    env["PASSBOOK_NO_BRIEF"] = "1"
+    if agent:
+        env["PASSBOOK_AGENT"] = agent
+    return subprocess.run([sys.executable, "-c", _RUN, *argv], env=env, capture_output=True,
+                          text=True, timeout=40, stdin=subprocess.DEVNULL)
+
+
+@pytestmark_broker
+@needs_a_process_table
+@needs_a_posix_shell
+def test_an_agent_cannot_approve_a_request_its_background_command_made(checked):
+    home, _ = checked
+    # The asker has no ancestry: it is started the way an agent backgrounds a command.
+    _from_outside(home, {"op": "spawn", "app": "agent", "keys": ["ALPHA"], "reason": "a job",
+                         "agent": "claude-code", "command": [sys.executable, "-c", "print(1)"]})
+    waiting = _waiting(timeout=20)
+
+    tried = _cli_as("claude-code", "approve", waiting["id"], "--for", "30d")
+
+    assert tried.returncode == 1
+    assert "a coding agent's own session" in tried.stderr + tried.stdout
+    assert _waiting()["id"] == waiting["id"] and access.sessions() == []
+    assert _cli_as("claude-code", "unlock", "--for", "1h").returncode == 1
+    assert access.sessions() == []
+    assert _cli_as("claude-code", "approve", waiting["id"], "--deny").returncode == 0, "it may still decline"
+
+
+@pytestmark_broker
+def test_what_the_agent_says_is_refused_by_the_broker_not_only_by_the_command(checked):
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    refused = passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": True,
+                                    "agent": "codex"}, timeout=30.0) or {}
+
+    assert refused["ok"] is False and refused["code"] == "owner-required"
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("codex's own session" in reason for reason in rows)
+
+
+def test_an_agent_cannot_switch_the_asking_off(machine):
+    """The one command that undoes all of it, run by the program whose request went unanswered."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+
+    for argv in (("policy", "--app", "@agents", "--mode", "always"),
+                 ("policy", "--mode", "always"),
+                 ("policy", "--chat", "full"),
+                 ("approved", "--add", "claude-code")):
+        tried = _cli_as("claude-code", *argv)
+        assert tried.returncode != 0 and "the owner's to do" in tried.stderr, argv
+    policy = access.read_policy()
+    assert access.agents_mode(policy) == "ask" and access.chat_answers(policy) == "short"
+    assert access.approved_agents(policy) == []
+
+    # Tightening is never refused, and the owner's own terminal is not an agent.
+    assert _cli_as("claude-code", "policy", "--chat", "off").returncode == 0
+    assert _cli_as("", "policy", "--app", "@agents", "--mode", "always").returncode == 0
+    assert access.agents_mode(access.read_policy()) == ""

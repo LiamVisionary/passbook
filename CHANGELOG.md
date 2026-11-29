@@ -4,6 +4,26 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### An agent whose command runs in the background could still approve its own request
+
+Found on 2026-11-29 on Liam's Mac, minutes after "agents ask first" was switched on for real. The check that shipped
+in 1.10.36 tells an answer from the session that asked by ancestry: which process started which. A request started
+the way agents start anything slow, `( passbook run … & )`, is left with no parent, so nothing tied it to the agent,
+and that agent's next command, `passbook approve <id>`, was accepted. The command ran holding the key.
+
+- **An answer from inside a coding agent is refused, whatever its ancestry.** `passbook approve` and `passbook unlock`
+  say when they are running inside one (the same signs that make an agent ask: Claude Code, Codex, Cursor, Gemini
+  CLI, `PASSBOOK_AGENT`), and the broker refuses the approval and records it. Declining is still accepted. A person
+  at a terminal inside one is asked for the vault password, as before. Ancestry is still checked, for the caller that
+  does not say what it is.
+- **An agent cannot switch the asking off.** `passbook policy --mode always`, `--chat` to a looser setting,
+  `--reads open` and `passbook approved --add / --everyone` are refused when they run inside a coding agent with no
+  person at a terminal. Tightening is never refused.
+
+Still true: both rest on what a command says about where it is running, so an agent that strips those variables
+(`env -u CLAUDECODE …`) and also leaves its ancestry is not caught, and the policy is a file its owner's programs can
+write. This closes what an agent does when it is trying to be helpful, which is what happened.
+
 ## [1.10.36] — 2026-11-29
 
 ### Agents ask before they use a key, and you choose how long the answer stands

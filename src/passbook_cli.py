@@ -8299,6 +8299,11 @@ def cmd_approved(args: argparse.Namespace) -> int:
             print("\nApprove one:  passbook approved --add <agent>")
         return 0
 
+    if args.everyone or args.add:
+        refused = _owners_to_loosen("Letting an agent through without asking")
+        if refused:
+            return _fail(refused, "They change it in PassBook's window or in a terminal of their own.")
+
     if args.everyone:
         module.set_default_mode("always", policy)
         module.write_policy(policy)
@@ -8469,6 +8474,34 @@ def cmd_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inside_agent() -> str:
+    """The coding agent this command is running inside, or "" when a person typed it."""
+    try:
+        import passbook_access
+
+        return passbook_access.agent_runtime()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _owners_to_loosen(what: str) -> str:
+    """Why this command will not loosen who is asked, or "" when it may.
+
+    Making agents ask is undone by one command, and the program most likely to
+    run it is an agent whose request has just gone unanswered. So a command that
+    loosens the answer is refused when it runs inside a coding agent with no
+    person at a terminal. Tightening is never refused.
+
+    This is the command being honest about where it is running. The policy is a
+    file its owner's programs can write, and nothing here changes that.
+    """
+    agent = _inside_agent()
+    if not agent or sys.stdin.isatty():
+        return ""
+    return (f"{what} is the owner's to do, and this command is running inside {agent}. "
+            "Nothing was changed.")
+
+
 def _owner_answer(module, payload: dict, *, quiet: bool = False) -> dict:
     """Send an answer that only the store's owner may give, and prove it if asked to.
 
@@ -8477,6 +8510,7 @@ def _owner_answer(module, payload: dict, *, quiet: bool = False) -> dict:
     answer, by typing the vault's password here: it is read from the terminal,
     never from an argument or a pipe, so a program cannot supply it for itself.
     """
+    payload = {**payload, "agent": _inside_agent()}
     answer = module._ask(payload, timeout=30.0) or {}
     if answer.get("code") != "owner-required" or quiet or not sys.stdin.isatty():
         return answer
@@ -8556,6 +8590,16 @@ def cmd_policy(args: argparse.Namespace) -> int:
         else:
             print("Reads are open. Callers may read values directly again.")
         return 0
+
+    loosening = ("Letting a chat grant more" if getattr(args, "chat", "") in ("short", "full")
+                 and module.CHAT_MODES.index(args.chat) > module.CHAT_MODES.index(module.chat_answers(policy))
+                 else "Opening reads" if getattr(args, "reads", "") == "open"
+                 else "Answering without asking" if args.mode == "always" else "")
+    if loosening:
+        refused = _owners_to_loosen(loosening)
+        if refused:
+            return _fail(refused, "They change it in PassBook's window (Settings, Permissions) "
+                                  "or in a terminal of their own.")
 
     if getattr(args, "chat", ""):
         if args.app or args.key or args.mode:

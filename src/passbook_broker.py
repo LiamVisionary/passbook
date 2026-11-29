@@ -502,31 +502,48 @@ def _owner_password_ok(password: str, workspace: str, root: Path | None) -> bool
 
 
 def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
-                    password: str = "", workspace: str = "", root: Path | None = None) -> str:
+                    password: str = "", workspace: str = "", root: Path | None = None,
+                    said_agent: str = "") -> str:
     """Why this answer is not accepted, or "" when it is.
 
     `answerer` is the caller of the socket. None means the answer was made inside
     this process (a phone's verified answer), which has no caller to check.
+
+    Two tests, because each misses what the other catches:
+
+      * `said_agent`: the answering command found itself inside a coding agent
+        (the same signs `access.agent_runtime` reads) and said so. An agent that
+        starts its command in the background leaves it with no ancestry at all,
+        and then nothing ties the request to the session that made it. Found on
+        2026-11-29, the day the ancestry test shipped: a request started with
+        `( passbook run … & )` was approved by the same agent's next command.
+      * ancestry: the answer comes from under the session that asked. This one
+        does not depend on what the caller says about itself.
     """
     if answerer is None or not _owner_check_on():
         return ""
-    pid = int(answerer.get("pid") or 0)
-    wanted = [int(party) for party in parties if party]
-    if not pid or not wanted:
-        return ""  # unknown is never treated as the asker
-    try:
-        import passbook_lineage
-        parents = passbook_lineage.table()
-        same = any(passbook_lineage.inside(pid, party, parents) for party in wanted)
-    except Exception:  # noqa: BLE001
-        return ""
+    where = "inside the session that asked"
+    same = bool(said_agent)
+    if same:
+        where = "a coding agent's own session"
+    else:
+        pid = int(answerer.get("pid") or 0)
+        wanted = [int(party) for party in parties if party]
+        if not pid or not wanted:
+            return ""  # unknown is never treated as the asker
+        try:
+            import passbook_lineage
+            parents = passbook_lineage.table()
+            same = any(passbook_lineage.inside(pid, party, parents) for party in wanted)
+        except Exception:  # noqa: BLE001
+            return ""
     if not same:
         return ""
     if password and _owner_password_ok(password, workspace, root):
         return ""
     if password:
         return "That is not the password for this vault, so the answer was not accepted."
-    return ("This answer came from inside the session that asked, so it was not accepted. "
+    return (f"This answer came from {where}, so it was not accepted. "
             "The owner answers in the PassBook window, on their phone, or from a terminal of their own.")
 
 
@@ -601,7 +618,8 @@ def notify(kind: str, app: str, keys: list[str]) -> None:
 
 
 def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: str = "owner",
-            answerer: Mapping[str, Any] | None = None, password: str = "") -> dict[str, Any]:
+            answerer: Mapping[str, Any] | None = None, password: str = "",
+            said_agent: str = "") -> dict[str, Any]:
     """Answer one waiting request, optionally letting it stand afterwards.
 
     `remember` is how long the same agent may use the same keys without asking
@@ -625,10 +643,12 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             return {"ok": False, "detail": str(error)}
     if approve:
         refusal = _answer_refusal([waiting.get("_party") or 0], answerer, password=password,
-                                  workspace=waiting["workspace"], root=Path(waiting["_root"]))
+                                  workspace=waiting["workspace"], root=Path(waiting["_root"]),
+                                  said_agent=said_agent)
         if refusal:
             _record("denied", waiting["keys"] or ["*"], app=waiting["app"], granted=False,
-                    reason="an approval from inside the asking session was not accepted",
+                    reason=(f"an approval from {said_agent}'s own session was not accepted" if said_agent
+                            else "an approval from inside the asking session was not accepted")[:200],
                     workspace=waiting["workspace"], root=Path(waiting["_root"]))
             return {"ok": False, "code": OWNER_REQUIRED, "detail": refusal}
     with _PENDING_LOCK:
@@ -2473,12 +2493,14 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             remember=str(payload.get("remember") or ""),
             approved_by=str(payload.get("by") or "owner"),
             # No caller means this was reached in-process, not over the socket.
-            answerer=caller, password=str(payload.get("password") or ""))}
+            answerer=caller, password=str(payload.get("password") or ""),
+            said_agent=_agent_of(payload))}
     if operation == "unlock":
         # An unlock is an approval given in advance, so the same rule holds: a
         # session that had to ask may not open the door for itself instead.
         refusal = _answer_refusal(_recent_askers(), caller, password=str(payload.get("password") or ""),
-                                  workspace=str(payload["workspace"]), root=root)
+                                  workspace=str(payload["workspace"]), root=root,
+                                  said_agent=_agent_of(payload))
         if refusal:
             _record("denied", payload.get("keys") or ["*"], app=str(payload.get("app") or "any app"),
                     granted=False, reason="an unlock from inside a session that had to ask was not accepted",

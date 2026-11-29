@@ -2596,6 +2596,24 @@ fn vault_state() -> Result<Value, String> {
     run_json(&["vault", "--json"])
 }
 
+/// Whether a Focus mode hides a request for a key from its owner (`passbook focus`).
+/// A CLI too old to know the command answers as "cannot tell", never as an error on screen.
+#[tauri::command(async)]
+fn focus_state() -> Value {
+    run_json(&["focus", "--json"]).unwrap_or_else(|_| serde_json::json!({ "supported": false, "readable": false }))
+}
+
+/// Open the system's Focus or notification settings, where PassBook is let through.
+/// Two fixed pages, named by one word each; the URLs live in passbook_focus.py.
+#[tauri::command(async)]
+fn open_focus_settings(page: String) -> Result<Value, String> {
+    if page != "focus" && page != "notifications" {
+        return Err("That is not a settings page PassBook opens.".into());
+    }
+    run(&["focus", "--open", page.as_str()])?;
+    Ok(serde_json::json!({ "opened": page }))
+}
+
 /// The fewest characters a new vault password may have: `MIN_PASSWORD` in passbook_vault.py, which is
 /// where the rule is. This is its length only, said before a command is started. The rest of it (the
 /// passwords anybody tries first) is refused by the command, in the same words wherever it is typed.
@@ -4303,7 +4321,7 @@ fn main() {
             pending_ask, dismiss_ask, apply_ask, inspect_env, import_env,
             pending_authorization, dismiss_authorization, decide_authorization,
             pending_web_link, dismiss_web_link, decide_web_link,
-            pending_signin_ask, dismiss_signin_ask,
+            pending_signin_ask, dismiss_signin_ask, focus_state, open_focus_settings,
             github_state, github_connect_token, github_connect_gh, github_connect_device,
             github_disconnect, github_targets, github_environments, github_check, github_push,
             balances_state, balances_enable, balances_open, balances_icons, balances_full, balances_known, balances_monthly, console_signin, balances_alerts, appearance, set_appearance,

@@ -34,6 +34,25 @@ its own sealed command line (below), that socket was the easiest way left to the
   own checks off). Anything else gets nothing, and the window offers **Restart the service from PassBook**.
 - **A service started from the terminal is the app's, when the app is installed.** `passbook broker start` (and
   everything that starts the service for you) runs the installed app's service when it is at least as new and
+
+### PassBook tells you when a Focus mode would hide its requests, and opens the setting that fixes it
+
+Liam, 2026-11-29, after a Work Focus had silently hidden a hundred requests: "when users are setting up passkey on a
+device with a do not disturb feature, its worth it to guide them or even better to have buttons for them to do it
+during the setup for do not disturb/work mode allowancce".
+
+- Right after you sign in (and after the Touch ID offer), if anything would hide an agent's request, a step says what:
+  PassBook's notifications being off, a Focus mode that is on now and silences PassBook, and the other modes that
+  would. "Turn on" asks for notification permission, or opens PassBook's notification settings when macOS will not ask
+  again. "Open Focus settings" opens Focus in System Settings, with one line saying where to add PassBook. "Check
+  again" reads it again. Seen once for a given set of problems; it comes back only when something new would hide a
+  request.
+- The same is always under Settings, Permissions, "Whether requests reach you".
+- `passbook focus` says it at a terminal (`--json` for a program, `--open focus|notifications` for the settings page).
+- It reads macOS's own Focus settings and never writes them: there is no supported way for an app to add itself to a
+  Focus mode. A mode macOS's files do not describe clearly is reported as "cannot tell", never guessed.
+- On Windows there is nothing PassBook can read, so Settings shows a button to the Do Not Disturb settings instead.
+  Linux shows only whether notifications are on.
   nothing in the environment asks for PassBook to run differently. So the service holding the key runs code no
   program of yours can edit, and the window signs in to it without a restart. A checkout runs its own, as before.
 

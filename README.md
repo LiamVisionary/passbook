@@ -1380,6 +1380,18 @@ environment turns all of it off.
 
 ## The broker
 
+**Make sure the question reaches you.** A request arrives as a notification, and
+a Focus mode that does not let PassBook through hides it in Notification Center.
+PassBook reads your Focus settings and says which modes would: right after you
+sign in, when one would, and always under Settings, Permissions. Its buttons open
+the right page of System Settings; macOS does not let an app add itself to a Focus,
+so the last press is yours.
+
+```bash
+passbook focus                    # which Focus modes let PassBook through
+passbook focus --open focus       # open Focus in System Settings
+```
+
 Without a broker, every app records its own reads, so the record is missing
 exactly the apps least likely to bother. The broker closes that and holds each
 app to the keys its policy names.

@@ -1062,6 +1062,16 @@
   }
   .gprimary:disabled { opacity: .55; cursor: default; }
   .gsecondary { background: var(--chip); color: var(--ink1); border: 1px solid var(--line2) !important; }
+  /* What would hide a request from its owner: one line each, with the button that fixes it. */
+  .reach { display: grid; gap: 8px; margin: 12px 0 2px; text-align: left; }
+  .reach .rrow { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 9px;
+                 background: var(--chip2); font-size: 12.5px; color: var(--ink1); }
+  .reach .rrow .grow { flex: 1; min-width: 0; }
+  .reach .rrow .sub { color: var(--ink3); font-size: 11.5px; margin-top: 2px; }
+  .reach .rrow.ok { background: transparent; color: var(--ink3); padding-top: 2px; padding-bottom: 2px; }
+  .reach .how { font-size: 11.5px; color: var(--ink3); line-height: 1.5; margin: 0 2px; }
+  .reach button.act { font: inherit; font-size: 12px; font-weight: 600; padding: 5px 12px; border-radius: 7px;
+                      border: 1px solid var(--line2); background: var(--card); color: var(--ink1); cursor: default; }
   .gdiv { display: flex; align-items: center; gap: 12px; color: var(--ink3); font-size: 11px; text-transform: uppercase; letter-spacing: .12em; }
   .gdiv::before, .gdiv::after { content: ""; flex: 1; height: 1px; background: var(--line); }
   .gcard form { display: grid; gap: 10px; }
@@ -1826,6 +1836,119 @@ Use the copy button to put it on the clipboard."
    */
   const announced = new Set();
   let canNotify = false;
+
+  /** Whether a request for a key will reach its owner (`passbook focus`): which
+   *  Focus modes would hide PassBook's notification, and which is on now. Read
+   *  when it is about to be shown, never polled: it changes when somebody edits
+   *  System Settings, and "Check again" is how they say they did. */
+  let reach = null;
+  let reachLoading = false;
+  async function loadReach() {
+    try { reach = await invoke("focus_state"); } catch { reach = null; }
+    const api = window.__TAURI__?.notification;
+    try { if (api) canNotify = await api.isPermissionGranted(); } catch { /* keep what we knew */ }
+    return reach;
+  }
+  /** The things that would hide a request, as short ids. Empty means nothing does,
+   *  or that nothing can be told: only a known problem is ever shown. */
+  function reachProblems() {
+    const out = [];
+    if (window.__TAURI__?.notification && !canNotify) out.push("notifications");
+    for (const name of reach?.blocking || []) out.push(`focus:${name}`);
+    return out;
+  }
+  const REACH_SEEN = "passbook.reach.seen";
+  function reachAlreadySeen() {
+    try { return localStorage.getItem(REACH_SEEN) === reachProblems().join("|"); } catch { return false; }
+  }
+  function reachMarkSeen() {
+    try { localStorage.setItem(REACH_SEEN, reachProblems().join("|")); } catch { /* a convenience, nothing more */ }
+  }
+
+  /** The rows, shared by the step after sign-in and by Settings, Permissions. */
+  function reachHtml({ quietWhenFine = false } = {}) {
+    const rows = [];
+    const notifyApi = Boolean(window.__TAURI__?.notification);
+    if (notifyApi && !canNotify) {
+      rows.push(`<div class="rrow"><div class="grow">PassBook's notifications are off
+        <div class="sub">A request for a key arrives as a notification, so none would reach you.</div></div>
+        <button class="act" data-reachnotify="1" ${busy ? "disabled" : ""}>Turn on</button></div>`);
+    }
+    const modes = reach?.modes || [];
+    const blocking = modes.filter((m) => m.lets_passbook_through === false);
+    const listed = (names) => names.length < 3 ? names.join(" and ")
+      : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+    const onNow = blocking.filter((m) => m.active).map((m) => m.name);
+    const later = blocking.filter((m) => !m.active).map((m) => m.name);
+    if (onNow.length) {
+      rows.push(`<div class="rrow"><div class="grow"><strong>${esc(listed(onNow))}</strong> is on now and silences PassBook
+        <div class="sub">Agents' requests are waiting silently in Notification Center.</div></div></div>`);
+    }
+    if (later.length) {
+      rows.push(`<div class="rrow"><div class="grow">${later.length === 1 ? "This Focus silences" : "These Focus modes silence"} PassBook
+        while ${later.length === 1 ? "it is" : "one is"} on: ${esc(listed(later))}
+        <div class="sub">A request would wait silently in Notification Center.</div></div></div>`);
+    }
+    const through = modes.filter((m) => m.lets_passbook_through === true).map((m) => m.name);
+    if (blocking.length && through.length) {
+      rows.push(`<div class="rrow ok">${esc(listed(through))} ${through.length === 1 ? "lets" : "let"} PassBook through.</div>`);
+    }
+    if (blocking.length) {
+      rows.push(`<p class="how">In System Settings, open Focus, then each mode above: Allowed Notifications, Apps,
+        Add, PassBook. macOS does not let an app add itself.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="act" data-reachfocus="focus" ${busy ? "disabled" : ""}>Open Focus settings</button>
+          <button class="act" data-reachcheck="1" ${busy ? "disabled" : ""}>Check again</button></div>`);
+    }
+    if (!rows.length) {
+      if (quietWhenFine) return "";
+      const said = !reach || reach.supported === false
+        ? (reach?.settings || []).includes("focus")
+          ? `PassBook cannot see this computer's Do Not Disturb setting. If it is on, requests wait silently.
+             <button class="act" data-reachfocus="focus" style="margin-left:6px">Open its settings</button>`
+          : "Requests arrive as notifications."
+        : !reach.readable ? "PassBook could not read this Mac's Focus settings, so it cannot tell whether one hides its requests."
+        : through.length ? `Requests reach you, including while ${esc(listed(through))} ${through.length === 1 ? "is" : "are"} on.`
+        : "Requests reach you. No Focus mode silences PassBook.";
+      rows.push(`<div class="rrow ok">${said}</div>`);
+    }
+    return `<div class="reach">${rows.join("")}</div>`;
+  }
+
+  /** The step after sign-in, shown once for a given set of problems. */
+  function gateReach() {
+    return `
+      <section class="gcard">
+        <div class="gwho"><span class="gav add">${icon("alert")}</span>
+          <div><h2>Make sure you see agents' requests</h2>
+            <p class="glede" style="text-align:left;margin:2px 0 0">When an agent asks for a key, PassBook asks you
+            with a notification. ${reachProblems().length ? "This is what would hide it from you." : "Nothing on this computer hides it now."}</p></div></div>
+        ${reachHtml()}
+        <button class="gprimary" data-reachdone="1">${reachProblems().length ? "Done for now" : "Done"}</button>
+      </section>`;
+  }
+
+  /** Where the gate goes once someone is signed in: the reach step if something would
+   *  hide their requests and they have not seen this same thing before, else away. */
+  async function afterSignIn() {
+    await loadReach();
+    gateView = reachProblems().length && !reachAlreadySeen()
+      ? { mode: "reach", chosen: null, error: "", busy: false, hint: "" }
+      : { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+  }
+
+  async function reachAct(target) {
+    if (target.dataset.reachnotify) {
+      const api = window.__TAURI__?.notification;
+      try { canNotify = (await api?.requestPermission?.()) === "granted"; } catch { canNotify = false; }
+      // Asked once already and refused: macOS will not ask again, only Settings can change it.
+      if (!canNotify) { try { await invoke("open_focus_settings", { page: "notifications" }); } catch {} }
+    } else if (target.dataset.reachfocus) {
+      try { await invoke("open_focus_settings", { page: target.dataset.reachfocus }); }
+      catch (e) { notice = said(e); }
+    }
+    await loadReach();
+  }
 
   async function readyNotifications() {
     const api = window.__TAURI__?.notification;
@@ -5154,6 +5277,8 @@ Use the copy button to put it on the clipboard."
               `<button data-chat="${id}" aria-pressed="${(a.chat || "short") === id}" ${busy ? "disabled" : ""}>${label}</button>`).join("")}
           </div>
         </div>
+        <div class="row"><div class="grow"><div><strong>Whether requests reach you</strong></div>
+          ${reachHtml()}</div></div>
         ${a.agents_mode === "ask" && readableSet().size ? `
         <div class="row"><div class="grow sub">${readableSet().size} key${readableSet().size === 1 ? " is" : "s are"} not
           encrypted, so an agent can read ${readableSet().size === 1 ? "it" : "them"} from the file without asking.
@@ -5892,6 +6017,7 @@ Use the copy button to put it on the clipboard."
     // moment it can succeed — and the same moment the gate would otherwise
     // decide it is no longer needed and take the offer down with it.
     if (gateView.mode === "enrol") return true;
+    if (gateView.mode === "reach") return true;
     if (appLocked) return true;
     const here = (state?.catalog?.workspace_rows || []).find((row) => row.active);
     return Boolean(here?.has_vault) && !vault?.unlocked;
@@ -6258,7 +6384,7 @@ Use the copy button to put it on the clipboard."
       try {
         vault = await invoke("vault_trust_device", { password: gateView.password || "" });
         state = await invoke("state");
-        gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+        await afterSignIn();
         paintGate(); paint();
       } catch (e) { fail(e); }
     });
@@ -6322,9 +6448,18 @@ Use the copy button to put it on the clipboard."
       finally { gateView.busy = false; paintGate(); }
     });
 
-    gate.querySelectorAll("[data-gskip]").forEach((b) => b.onclick = () => {
-      gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+    gate.querySelectorAll("[data-gskip]").forEach((b) => b.onclick = async () => {
+      await afterSignIn();
+      paintGate(); paint();
+    });
+    gate.querySelectorAll("[data-reachnotify],[data-reachfocus],[data-reachcheck]").forEach((b) => b.onclick = async () => {
+      await reachAct(b);
       paintGate();
+    });
+    gate.querySelectorAll("[data-reachdone]").forEach((b) => b.onclick = () => {
+      reachMarkSeen();
+      gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+      paintGate(); paint();
     });
     gate.querySelectorAll("[data-genrol]").forEach((b) => b.onclick = async () => {
       const row = gateView.chosen;
@@ -6335,7 +6470,7 @@ Use the copy button to put it on the clipboard."
         vault = await invoke("vault_state");
         await enrolPasskey(row?.id ?? "", "This device", password);
         state = await invoke("state");
-        gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+        await afterSignIn();
         paintGate(); paint();
       } catch (e) {
         fail(passkeyReason(e, started, "Adding a passkey"));
@@ -6383,7 +6518,7 @@ Use the copy button to put it on the clipboard."
             gateView = { mode: "enrol", chosen: gateView.chosen, error: "",
                          busy: false, hint: "", password: typed.password };
           } else {
-            gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
+            await afterSignIn();
           }
         }
         paintGate();
@@ -6413,7 +6548,8 @@ Use the copy button to put it on the clipboard."
     if (!show) return;
     const body = gateView.mode === "signin" ? gateSignIn()
       : gateView.mode === "create" ? gateCreate()
-      : gateView.mode === "enrol" ? gateEnrol() : gateTiles();
+      : gateView.mode === "enrol" ? gateEnrol()
+      : gateView.mode === "reach" ? gateReach() : gateTiles();
     gate.innerHTML = `<div class="gwrap">${body}</div>`;
     wireGate();
   }
@@ -8058,6 +8194,15 @@ Use the copy button to put it on the clipboard."
       call("set_mode", { app: "@agents", key: "", mode: b.dataset.agents }));
     main.querySelectorAll("[data-chat]").forEach((b) => b.onclick = () =>
       call("set_chat_answers", { mode: b.dataset.chat }));
+    main.querySelectorAll("[data-reachnotify],[data-reachfocus],[data-reachcheck]").forEach((b) => b.onclick = async () => {
+      busy = true; paint();
+      try { await reachAct(b); } finally { busy = false; paint(); }
+    });
+    // Read when the page that shows it is open, once; "Check again" reads it again.
+    if (page === "access" && reach === null && !reachLoading) {
+      reachLoading = true;
+      loadReach().finally(() => { reachLoading = false; if (page === "access") paint(); });
+    }
     main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () =>
       call("resolve", { id: b.dataset.ok, approve: true, remember: b.dataset.for, asking: b.dataset.asking }));
     main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () =>

@@ -4673,6 +4673,23 @@ def cmd_stay_open(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_focus(args: argparse.Namespace) -> int:
+    """Whether a request for a key can reach its owner, or a Focus mode will hide it."""
+    import passbook_focus
+
+    if args.open:
+        if passbook_focus.open_settings(args.open):
+            return 0
+        return _fail(f"PassBook cannot open the {args.open} settings on this computer.")
+    report = passbook_focus.focus_report()
+    if args.json:
+        print(json.dumps(report))
+        return 0
+    for line in passbook_focus.describe(report):
+        print(line)
+    return 0
+
+
 def cmd_vault(args: argparse.Namespace) -> int:
     """Locked or open, which profiles exist, and what the store still exposes.
 
@@ -9792,6 +9809,12 @@ def build_parser() -> argparse.ArgumentParser:
     password_cmd.add_argument("--password-stdin", dest="password_stdin", action="store_true",
                               help="read the current password, then the new one, from stdin: one a line")
     password_cmd.set_defaults(func=cmd_password)
+
+    focus_cmd = subs.add_parser("focus", help="whether a Focus mode hides PassBook's requests from you")
+    focus_cmd.add_argument("--json", action="store_true")
+    focus_cmd.add_argument("--open", choices=["focus", "notifications"], default="",
+                           help="open that page of the system's settings")
+    focus_cmd.set_defaults(func=cmd_focus)
 
     vault_cmd = subs.add_parser("vault", help="is the vault open, and who can open it")
     vault_cmd.add_argument("--json", action="store_true")

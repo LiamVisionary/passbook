@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.38] — 2026-11-30
+
 ### Requests are announced while PassBook's window is out of sight
 
 Liam, 2026-11-30: "im still not fucking getting the passbook permission requests". Fifteen requests were waiting and

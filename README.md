@@ -1325,12 +1325,46 @@ background has no ancestry left to compare. For the same reason an agent cannot
 loosen the setting: `passbook policy --mode always`, a looser `--chat`,
 `--reads open` and `passbook approved --add` are refused inside one.
 
-Three limits, said plainly. Whether a command is an agent's is its own word, so
+Two limits, said plainly. Whether a command is an agent's is its own word, so
 one that hides what it is (`env -u CLAUDECODE passbook run …`) is not asked, and
 one that hides it and also leaves its ancestry (a job handed to `launchd` or
-`cron`) can still answer. The policy is a file your own programs can write. And a
-key that is not encrypted can be read from the file without asking anyone:
-`passbook secure` closes that.
+`cron`) can still answer. And a key that is not encrypted can be read from the
+file without asking anyone: `passbook secure` closes that.
+
+### The rules are yours to change, and only yours
+
+Which keys are guarded, whether agents ask, whether values are handed out at
+all: these are `passbook-policy.json`, a file any program running as you can
+write. So while the vault is open, that file is not what PassBook enforces.
+
+The service keeps its own copy of the rules, sealed under a key made from the
+vault's key, and holds it in memory from the moment you sign in. A command still
+writes the policy file, and what it wrote is a **change waiting for you**:
+
+- **In the window** you are asked once, "Confirm it is you", with what would
+  change and a box for the vault's password. For the next fifteen minutes the
+  changes you make in the window go straight into force.
+- **In a terminal** the command that made the change asks for the password and
+  puts it in force.
+- **An agent, a script, a hand edit** leave it waiting. The command says so, and
+  the window shows it for you to put in force or discard.
+
+```bash
+passbook policy --accept      # put the waiting change in force (asks for the password)
+passbook policy --discard     # throw it away; the rules in force stay as they are
+```
+
+A password, a passkey or the recovery code is what counts. What a command says
+about itself does not. Standing approvals are kept the same way: a line added to
+`passbook-sessions.json` by anything but the service is not an approval.
+
+What this does not do. With the vault locked there is no key, and nothing is
+enforced from the sealed copy; a sealed value cannot be read then either. If the
+sealed copy is removed, the next sign-in takes the policy file as the rules and
+writes into Activity that it did: it cannot tell a first run from a removed
+copy. A machine that opens its own vault ("stay open") gives the same key to
+anything running as you. And `PASSBOOK_RULES_CHECK=off` in the service's
+environment turns all of it off.
 
 ---
 
@@ -1850,6 +1884,7 @@ are the sort of promise that erodes one convenience at a time.
 | `passbook_vault.py` | profiles, sign-in, and encryption that travels |
 | `passbook_keystore.py` | per-OS key storage for unattended machines |
 | `passbook_access.py` | which app may read which key, and when |
+| `passbook_rules.py` | the rules in force, sealed so only the vault's owner changes them |
 | `passbook_catalog.py` | groups, audiences, and the access matrix |
 | `passbook_mcp.py` | an MCP server, so agents can find all this |
 | `passbook_oauth.py` | sign-ins that stay alive, renewed on read |

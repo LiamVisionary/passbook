@@ -1172,6 +1172,9 @@
     cursor: pointer; text-decoration: none;
   }
   .alink:hover { text-decoration: underline; }
+  .ruleslist { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; max-height: 190px; overflow: auto; }
+  .ruleslist li { font-size: 12px; line-height: 1.45; color: var(--ink); background: var(--soft); border-radius: 6px;
+    padding: 5px 8px; overflow-wrap: anywhere; }
   .apick { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
   .apick button {
     width: 100%; text-align: left; min-height: 38px; padding: 0 11px; cursor: pointer;
@@ -1403,6 +1406,7 @@
 
 <script src="/authorize.js"></script>
 <script src="/weblink.js"></script>
+<script src="/rules.js"></script>
 <script src="/adddevice.js"></script>
 <script src="/plan.js"></script>
 <script>
@@ -4312,6 +4316,8 @@ Use the copy button to put it on the clipboard."
   function attentionItems() {
     if (!state) return [];
     const items = [];
+    if (rulesSheet.putOff()) items.push({ tone: "warn", glyph: "lock", title: "A change to your rules is waiting for you",
+      detail: "It is not in force until you confirm it is you.", rules: true });
     const pending = (state.broker?.pending || []).length;
     if (pending) items.push({ tone: "warn", glyph: "inbox", title: `${pending} request${pending === 1 ? " is" : "s are"} waiting for your answer`,
       detail: "Something asked for a key and is waiting on you.", go: ["access", "Review"] });
@@ -4363,6 +4369,7 @@ Use the copy button to put it on the clipboard."
       ${items.length ? `<div class="group">${items.map((item) => `<div class="row">
           <span class="statustile ${item.tone}">${icon(item.glyph)}</span>
           <div class="grow"><strong>${esc(item.title)}</strong><div class="note flat">${esc(item.detail || "")}</div></div>
+          ${item.rules ? `<button class="act primary" data-rules-open="1">Review</button>` : ""}
           ${item.go ? `<button class="act" data-goto="${item.go[0]}">${esc(item.go[1])}</button>` : ""}
           ${item.rotate ? `<button class="act" data-rotate-go="${esc(item.rotate)}">${esc(item.label)}</button>` : ""}
           ${item.topup ? `<button class="act" data-topup="${esc(item.topup)}">${esc(item.label)}</button>` : ""}
@@ -6485,6 +6492,8 @@ Use the copy button to put it on the clipboard."
    *  so the five second repaint took the import sheet down mid-decision and
    *  dropped the sign-in gate on top of it. One function decides now. */
   function paintSheet() {
+    // First: nothing else this window asks for is as much the owner's alone to answer.
+    if (rulesSheet.paint()) return;
     if (webLink.paint()) return;
     if (authorization.paint()) return;
     if (addDevice.paint()) return;
@@ -7327,6 +7336,7 @@ Use the copy button to put it on the clipboard."
       paint();
     });
     main.querySelectorAll("[data-key-sort]").forEach((b) => b.onchange = () => { keySort = b.value; resetRows(); paint(); });
+    main.querySelectorAll("[data-rules-open]").forEach((b) => b.onclick = () => rulesSheet.reopen());
     main.querySelectorAll("[data-sync-check]").forEach((b) => b.onclick = () => loadSync());
     main.querySelectorAll("[data-sync-now]").forEach((b) => b.onclick = () => syncNow());
     main.querySelectorAll("[data-pair-open]").forEach((b) => b.onclick = () => {
@@ -8191,6 +8201,9 @@ Use the copy button to put it on the clipboard."
 
   const authorization = window.createPassbookAuthorization({ invoke, container: ask, esc, repaint: paint });
   const webLink = window.createPassbookWebLink({ invoke, container: ask, esc, repaint: paint });
+  // A change to the rules, waiting for its owner (rules.js). `state.access.rules` says whether one is.
+  const rulesSheet = window.createPassbookRules({ invoke, container: ask, esc, repaint: paint,
+    waiting: () => state?.access?.rules, refreshed: (next) => { if (next) state = next; } });
   /** Text that is already on screen (a backup's code, the link a phone opens), put on the clipboard.
    *  Never a key's value: that is `copy_key`, which keeps the value out of this page. */
   const copyShown = (copytext) => navigator.clipboard.writeText(copytext);

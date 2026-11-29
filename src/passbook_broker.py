@@ -817,6 +817,210 @@ DEFAULT_SESSION_SECONDS = SESSION_FOREVER
 FOREVER_WORDS = frozenset({"always", "forever", "never", "none", "0", "no-expiry"})
 
 
+# ── the rules in force (passbook_rules.py) ─────────────────────────────────
+#
+# While the machine store's vault is open, the rules this broker enforces are the copy it sealed under a key
+# derived from the data key, held here in memory. The policy file is where a change is proposed, and a
+# proposal is put in force only with proof of the owner. See passbook_rules.py for why, and for what this
+# does not do.
+#
+# `PASSBOOK_RULES_CHECK=off` in the BROKER's environment turns it off: the file is then the policy, as before.
+# It is read here and not from a request, so a caller cannot switch it off for itself. The test suite sets it,
+# because nearly every test writes the policy file and expects the next request to obey it.
+
+RULES_CHECK_ENV = "PASSBOOK_RULES_CHECK"
+OWNER_TICKET_SECONDS = 15 * 60
+_RULES_LOCK = threading.Lock()
+# By store root: {"key": the MAC key, "policy": the rules in force, "note": how they came to be in force}.
+_RULES: dict[str, dict[str, Any]] = {}
+# Tickets handed to a caller that just proved it is the owner: token -> when it stops standing in for that.
+_OWNER_TICKETS: dict[str, float] = {}
+
+
+def _rules_on() -> bool:
+    return os.environ.get(RULES_CHECK_ENV, "").strip().lower() not in {"off", "0", "no", "false"}
+
+
+def _rules_open(dek: bytes, root: Path | None) -> None:
+    """Take up the sealed rules as the machine store's vault opens. Never fails a sign-in.
+
+    With no sealed copy this key vouches for, the policy file is taken as the rules and sealed, and that is
+    written into the record: it is what a first sign-in after this feature looks like, and also what a
+    sign-in looks like after somebody removed the sealed copy. The two cannot be told apart from here, so
+    both are said, where the owner reads what happened on their machine.
+    """
+    if not _rules_on():
+        return
+    try:
+        import hashlib
+        import hmac as _hmac
+        import passbook_rules
+
+        key = _hmac.new(bytes(dek), b"passbook/v2/rules", hashlib.sha256).digest()
+        place = store_root(root)
+        held = passbook_rules.open_sealed(place, key)
+        note = ""
+        if held is None:
+            note = "replaced" if passbook_rules.seal_path(place).exists() else "first"
+            held = access.read_policy_file(root)
+            passbook_rules.write_sealed(place, held, key)
+        with _RULES_LOCK:
+            _RULES[str(place)] = {"key": key, "policy": held, "note": note}
+        access.set_session_key(key)
+        if note:
+            _record("write", ["*"], app="passbook-rules", granted=True, root=root,
+                    reason=("the rules were taken from the policy file at sign-in: "
+                            + ("their sealed copy was unreadable or not this vault's"
+                               if note == "replaced" else "there was no sealed copy yet")))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _rules_close() -> None:
+    with _RULES_LOCK:
+        _RULES.clear()
+        _OWNER_TICKETS.clear()
+    access.set_session_key(None)
+
+
+def _enforced_policy(root: Path | None = None) -> dict[str, Any] | None:
+    """The rules in force, or None when nothing is sealed (a locked vault, the check off)."""
+    with _RULES_LOCK:
+        held = _RULES.get(str(store_root(root)))
+        if held is None:
+            return None
+        return access.upgrade_policy(json.loads(json.dumps(held["policy"])))
+
+
+def _write_rules(policy: Mapping[str, Any], root: Path | None) -> None:
+    """A change this broker makes itself (a guard that arrived from a paired machine): written, and in force."""
+    access.write_policy(policy, root)
+    with _RULES_LOCK:
+        held = _RULES.get(str(store_root(root)))
+        if held is None:
+            return
+        import passbook_rules
+
+        held["policy"] = access.read_policy_file(root)
+        passbook_rules.write_sealed(store_root(root), held["policy"], held["key"])
+
+
+def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, str]:
+    """(how the caller proved it is the owner, "") or ("", why not).
+
+    A ticket, the vault's password, a passkey, or the recovery code. Nothing the caller says about itself.
+    """
+    now = time.time()
+    offered = str(payload.get("ticket") or "")
+    with _RULES_LOCK:
+        for token in [token for token, until in _OWNER_TICKETS.items() if until <= now]:
+            del _OWNER_TICKETS[token]
+        for token in list(_OWNER_TICKETS):
+            if offered and secrets.compare_digest(token, offered):
+                _OWNER_TICKETS[token] = now + OWNER_TICKET_SECONDS
+                return "ticket", ""
+    if payload.get("password"):
+        if _owner_password_ok(str(payload["password"]), passbook.ROOT_WORKSPACE_ID, root):
+            return "password", ""
+        return "", "That is not the password for this vault, so nothing was changed."
+    try:
+        import passbook_vault
+
+        source = _workspace_environ(passbook.ROOT_WORKSPACE_ID, root)
+        vault_root = passbook_vault.workspace_root(passbook.ROOT_WORKSPACE_ID, source)
+        profile = passbook_vault.active_profile_id(root=vault_root)
+        if payload.get("recovery"):
+            passbook_vault.unlock_with_recovery(profile, str(payload["recovery"]), root=vault_root)
+            return "recovery", ""
+        if payload.get("prf_secret") and payload.get("credential_id"):
+            raw = str(payload["prf_secret"])
+            passbook_vault.unlock_with_passkey(profile, credential_id=str(payload["credential_id"]),
+                                               prf_secret=base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+                                               root=vault_root)
+            return "passkey", ""
+    except Exception:  # noqa: BLE001 — a wrong code and a missing vault are both "no"
+        return "", "That did not open this vault, so nothing was changed."
+    return "", ("A change to the rules is put in force by the vault's owner: its password, a passkey, "
+                "or its recovery code.")
+
+
+def _owner_ticket() -> str:
+    token = secrets.token_urlsafe(32)
+    with _RULES_LOCK:
+        _OWNER_TICKETS[token] = time.time() + OWNER_TICKET_SECONDS
+    return token
+
+
+def _rules_status(root: Path | None) -> dict[str, Any]:
+    import passbook_rules
+
+    with _RULES_LOCK:
+        held = _RULES.get(str(store_root(root)))
+        in_force = dict(held["policy"]) if held else None
+        note = held["note"] if held else ""
+    if in_force is None:
+        return {"ok": True, "sealed": False, "pending": False, "changes": []}
+    proposed = access.read_policy_file(root)
+    same = passbook_rules.canonical(proposed) == passbook_rules.canonical(in_force)
+    return {"ok": True, "sealed": True, "pending": not same, "note": note,
+            "changes": [] if same else passbook_rules.changes(in_force, proposed),
+            "digest": passbook_rules.digest(proposed)}
+
+
+def _rules_op(payload: Mapping[str, Any], root: Path | None,
+              caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    import passbook_rules
+
+    step = str(payload.get("step") or "status")
+    if step == "get":
+        return {"ok": True, "sealed": _enforced_policy(root) is not None, "policy": _enforced_policy(root)}
+    if step == "status":
+        return _rules_status(root)
+    status = _rules_status(root)
+    if not status["sealed"]:
+        return {"ok": False, "code": "not-sealed",
+                "error": "The rules are sealed while this vault is open. Sign in first:  passbook signin"}
+    if step == "discard":
+        # Putting the file back to the rules in force loosens nothing, so it asks for nothing.
+        if status["pending"]:
+            access.write_policy(_enforced_policy(root) or {}, root)
+            _record("write", ["*"], app="passbook-rules", granted=True, root=root,
+                    reason="a waiting change to the rules was discarded")
+        return {"ok": True, "discarded": bool(status["pending"])}
+    if step == "ticket":
+        proof, why = _owner_proof(payload, root)
+        if not proof:
+            return {"ok": False, "code": "owner-required", "error": why}
+        return {"ok": True, "ticket": _owner_ticket() if proof != "ticket" else str(payload.get("ticket"))}
+    if step != "accept":
+        return {"ok": False, "error": f"unknown rules step {step!r}"}
+    expect = str(payload.get("expect") or "")
+    if expect and expect != status["digest"]:
+        return {"ok": False, "code": "changed", "changes": status["changes"], "digest": status["digest"],
+                "error": "The rules were changed again after that was asked, so nothing was put in force. "
+                         "Look at what is waiting now."}
+    proof, why = _owner_proof(payload, root)
+    if not proof:
+        return {"ok": False, "code": "owner-required", "error": why,
+                "changes": status["changes"], "digest": status["digest"], "pending": status["pending"]}
+    answer: dict[str, Any] = {"ok": True, "changed": bool(status["pending"]), "changes": status["changes"]}
+    if status["pending"]:
+        proposed = access.read_policy_file(root)
+        with _RULES_LOCK:
+            held = _RULES.get(str(store_root(root)))
+            if held is not None:
+                held["policy"] = proposed
+                held["note"] = ""
+                passbook_rules.write_sealed(store_root(root), proposed, held["key"])
+        said = "; ".join(status["changes"][:3]) + (f"; and {len(status['changes']) - 3} more"
+                                                   if len(status["changes"]) > 3 else "")
+        _record("write", ["*"], app="passbook-rules", granted=True, root=root,
+                reason=f"rules put in force by the owner ({proof}): {said}"[:200])
+    if payload.get("want_ticket") and proof != "ticket":
+        answer["ticket"] = _owner_ticket()
+    return answer
+
+
 def _ledger_key(dek: bytes) -> bytes:
     """The key this service vouches for the access record with (passbook_stamp, "a head only the signed-in
     service can write"). Derived from the vault's data key, so it exists only here and only while signed in."""
@@ -860,6 +1064,7 @@ def _forget_dek(workspace: str = "") -> bool:
     names = [workspace] if workspace else list(_VAULT_STATE)
     if passbook.ROOT_WORKSPACE_ID in names and passbook.ROOT_WORKSPACE_ID in _VAULT_STATE:
         _vouch_for_the_record(None, None)
+        _rules_close()
     dropped = False
     for name in names:
         session = _VAULT_STATE.pop(name, None)
@@ -1119,16 +1324,26 @@ def _signin(payload: Mapping[str, Any], root: Path | None,
         }
     if workspace == passbook.ROOT_WORKSPACE_ID:
         _vouch_for_the_record(dek, root)
+        _rules_open(dek, root)
     _refresh_standing(workspace, root)
     span = access.describe_duration(seconds) if seconds else "until it is locked"
     _record("signin", ["*"], app=str(payload.get("app") or "passbook"), granted=True,
             reason=f"{factor} sign-in to {workspace} for {span} "
                    f"[{(caller or {}).get('status', 'unknown')} caller]",
             workspace=workspace, root=root)
-    return {"ok": True, "profile": profile, "factor": factor, "workspace": workspace,
-            "expires_in": seconds,
-            "detail": f"Signed in for {span}." if seconds
-                      else "Signed in. It stays open until you lock it or the broker stops."}
+    answer = {"ok": True, "profile": profile, "factor": factor, "workspace": workspace,
+              "expires_in": seconds,
+              "detail": f"Signed in for {span}." if seconds
+                        else "Signed in. It stays open until you lock it or the broker stops."}
+    if workspace == passbook.ROOT_WORKSPACE_ID and _rules_on():
+        rules = _rules_status(root)
+        answer["rules"] = {key: rules.get(key) for key in ("sealed", "pending", "note", "changes", "digest")}
+        # Signing in with a password, a passkey or the recovery code IS proof of the owner, so the caller
+        # that just gave it may have a ticket for the rule changes that follow. A device sign-in is not:
+        # anything running as the owner can make one.
+        if payload.get("want_ticket") and factor in {"password", "passkey", "recovery"} and rules.get("sealed"):
+            answer["ticket"] = _owner_ticket()
+    return answer
 
 
 def _opens_how_many(dek: bytes | None, profile: str, root: Path | None,
@@ -1190,7 +1405,9 @@ def _vault_status(root: Path | None, workspace: str = "") -> dict[str, Any]:
             "opens": _opens_how_many(dek, profile, root, target),
             "sealed_count": len(state["sealed"]),
             "store": {k: state[k] for k in ("sealed", "legacy_v1", "plaintext", "fully_sealed", "detail")},
-            "profiles": state["profiles"], "active": state["active"]}
+            "profiles": state["profiles"], "active": state["active"],
+            **({"rules": {key: value for key, value in _rules_status(None).items() if key != "ok"}}
+               if _rules_on() else {})}
 
 
 # ── keeping sign-ins alive ─────────────────────────────────────────────────
@@ -2470,7 +2687,8 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
                 for key, at in plan["clear"].items():
                     access.clear_guard(key, policy, now=at)
                 if plan["guard"] or plan["clear"]:
-                    access.write_policy(policy, root)
+                    # From a machine this vault's owner paired, with the password: in force as it lands.
+                    _write_rules(policy, root)
                 if plan["values"]:
                     _gs_write_plain({key: value for key, (value, _at) in plan["values"].items()}, local, root)
                     for key, (_value, at) in plan["values"].items():
@@ -2639,6 +2857,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _spawn(payload, root, caller)
     if operation == "proxy":
         return _proxy(payload, root, caller)
+    if operation == "rules":
+        return _rules_op(payload, root, caller)
     if operation == "ledger":
         # Is the access record still the one this service wrote? Names nothing; needs the key held here.
         import passbook_stamp
@@ -2903,6 +3123,8 @@ def serve(*, root: Path | None = None, ready: threading.Event | None = None,
         _HARDENED = {"ok": False, "how": "not installed",
                      "why": "process hardening is not installed on this machine"}
 
+    # In this process the rules in force are the ones held here, not the file (passbook_rules.py).
+    access.ENFORCER = _enforced_policy
     try:
         # For this machine's collector: keys here travel sealed to paired machines only (passbook_sync).
         import passbook_sync

@@ -298,17 +298,73 @@ def upgrade_policy(loaded: Mapping[str, Any]) -> dict[str, Any]:
     return current
 
 
-def read_policy(root: Path | None = None) -> dict[str, Any]:
-    """The policy, or a permissive default. A broken policy never refuses.
+# ── the rules in force, and the file ───────────────────────────────────────
+#
+# While the machine store's vault is open, the rules in force are the copy the
+# signed-in broker sealed (passbook_rules.py), and this file is where a change
+# is proposed. So a reader asks for the rules in force first:
+#
+#   * in the broker, `ENFORCER` answers from its own memory;
+#   * in every other process, the broker is asked, when one is running;
+#   * a process that has written the file itself reads back what it wrote, so a
+#     command still sees and prints its own change, which is then put in force
+#     or left waiting (passbook_cli._settle_rules).
+#
+# With no broker, a locked vault, or no vault at all, the file is the policy, as
+# it always was.
 
-    A parse error that silently denied everything would take the machine down
-    and look like a credential fault the whole time.
-    """
+ENFORCER: Any = None  # the broker's: root -> the policy in force, or None
+_WROTE: set[str] = set()
+
+
+def _root_name(root: Path | None) -> str:
+    return str(Path(root) if root is not None else passbook.root())
+
+
+def wrote_policy(root: Path | None = None) -> bool:
+    """Has this process written the policy file? Then its change may be waiting for the owner."""
+    return _root_name(root) in _WROTE
+
+
+def read_policy_file(root: Path | None = None) -> dict[str, Any]:
+    """The policy file as it is on disk: the rules where nothing is sealed, a proposal where something is."""
     try:
         return upgrade_policy(json.loads(policy_path(root).read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {"version": POLICY_VERSION, "default": {"mode": DEFAULT_MODE},
                 "apps": {}, "keys": {}, "groups": {}}
+
+
+def _in_force(root: Path | None) -> dict[str, Any] | None:
+    if ENFORCER is not None:
+        try:
+            return ENFORCER(root)
+        except Exception:  # noqa: BLE001 — the file is still an answer
+            return None
+    try:
+        import passbook_broker
+
+        answer = passbook_broker._ask({"op": "rules", "step": "get"}, root=root, timeout=3.0)
+    except Exception:  # noqa: BLE001 — no broker, or one that does not know the question
+        return None
+    if isinstance(answer, dict) and answer.get("sealed") and isinstance(answer.get("policy"), dict):
+        return upgrade_policy(answer["policy"])
+    return None
+
+
+def read_policy(root: Path | None = None) -> dict[str, Any]:
+    """The policy in force, or a permissive default. A broken policy never refuses.
+
+    A parse error that silently denied everything would take the machine down
+    and look like a credential fault the whole time.
+    """
+    # The broker answers from its own memory, whatever it has written itself. Any other process reads back
+    # its own proposal once it has made one.
+    if ENFORCER is not None or _root_name(root) not in _WROTE:
+        held = _in_force(root)
+        if held is not None:
+            return held
+    return read_policy_file(root)
 
 
 def write_policy(policy: Mapping[str, Any], root: Path | None = None) -> Path:
@@ -329,6 +385,7 @@ def write_policy(policy: Mapping[str, Any], root: Path | None = None) -> Path:
     # rather than silently deleted by an older machine sharing the same store.
     for section, value in policy.items():
         written.setdefault(str(section), value)
+    _WROTE.add(_root_name(root))
     return _write_private(policy_path(root), written)
 
 
@@ -1406,13 +1463,32 @@ def describe_window(rule: Mapping[str, Any]) -> str:
 # ── unlocks ────────────────────────────────────────────────────────────────
 
 
+# The signed-in broker's key for standing approvals (passbook_rules.py), or None in every other
+# process and while the vault is locked. With it, a row counts only if this key sealed it: the file is
+# one any program running as the owner can append to, and an appended row was an approval nobody gave.
+_SESSION_KEY: bytes | None = None
+
+
+def set_session_key(key: bytes | None) -> None:
+    global _SESSION_KEY
+    _SESSION_KEY = bytes(key) if key else None
+
+
 def _read_sessions(root: Path | None = None) -> list[dict[str, Any]]:
     try:
         loaded = json.loads(sessions_path(root).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return []
     found = loaded.get("sessions") if isinstance(loaded, dict) else loaded
-    return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+    rows = [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+    if _SESSION_KEY is None:
+        return rows
+    import hmac
+
+    import passbook_rules
+
+    return [row for row in rows
+            if hmac.compare_digest(str(row.get("seal") or ""), passbook_rules.row_seal(row, _SESSION_KEY))]
 
 
 def sessions(*, root: Path | None = None, include_expired: bool = False) -> list[dict[str, Any]]:
@@ -1507,6 +1583,10 @@ def open_session(
         record["forever"] = True
     if agent:
         record["agent"] = agent
+    if _SESSION_KEY is not None:
+        import passbook_rules
+
+        record["seal"] = passbook_rules.row_seal(record, _SESSION_KEY)
     live = [item for item in _read_sessions(root) if _live(item, started)]
     _write_private(sessions_path(root), {"version": POLICY_VERSION, "sessions": [*live, record]})
     return {**record, "remaining_seconds": seconds, "active": True}

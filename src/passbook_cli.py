@@ -565,6 +565,134 @@ COMPANY_HOST_SELF_NOTE = ("this machine runs companies moved to it and keeps onl
                           "you share to it, so it does not sync with your other machines")
 
 
+def _approvals_in_force(module) -> list:
+    try:
+        import passbook_broker
+
+        answer = passbook_broker._ask({"op": "status"}, timeout=5)
+        if isinstance(answer, dict) and isinstance(answer.get("sessions"), list):
+            return answer["sessions"]
+    except Exception:  # noqa: BLE001
+        pass
+    return module.sessions()
+
+
+def _rules(step: str, **more) -> dict:
+    """Ask the broker about the rules in force (passbook_rules.py). {} when none is running."""
+    try:
+        import passbook_broker
+
+        return passbook_broker._ask({"op": "rules", "step": step, **more}, timeout=30) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _say_waiting(changes: list, *, to=None) -> None:
+    to = to or sys.stderr
+    for line in changes[:12]:
+        print(f"  {line}", file=to)
+    if len(changes) > 12:
+        print(f"  and {len(changes) - 12} more", file=to)
+
+
+def _say_rules_at_signin(answer: dict) -> None:
+    """What signing in found about the rules: sealed for the first time, taken from the file again, or a change waiting."""
+    rules = answer.get("rules") if isinstance(answer, dict) else None
+    if not isinstance(rules, dict) or not rules.get("sealed"):
+        return
+    if rules.get("note") == "first":
+        print("The rules PassBook enforces are now sealed under this vault: a change to them takes this password.")
+    elif rules.get("note") == "replaced":
+        print("The sealed copy of your rules was missing or not this vault's, so the policy file was taken as the "
+              "rules.\nIf you did not expect that, look at them now:  passbook policy", file=sys.stderr)
+    if rules.get("pending"):
+        print("\nA change to the rules is waiting for you:")
+        _say_waiting(list(rules.get("changes") or []), to=sys.stdout)
+        print("Put it in force:  passbook policy --accept     Throw it away:  passbook policy --discard")
+
+
+def _settle_rules(args: argparse.Namespace) -> None:
+    """After a command that wrote the policy: put its change in force, or say plainly that it is waiting.
+
+    While the vault is open the rules in force are the broker's sealed copy, and what this command wrote is
+    a proposal (passbook_rules.py). A person at a terminal is asked for the vault's password here and the
+    change is in force a moment later. Anything else (an agent, a script, the window's own call) is told the
+    change is waiting, with a line the window reads to offer its "confirm it is you" sheet.
+
+    Everything goes to stderr: stdout may be the JSON another program is parsing.
+    """
+    try:
+        import passbook_access
+    except ImportError:
+        return
+    if not passbook_access.wrote_policy() or getattr(args, "rules_settled", False):
+        return
+    status = _rules("status")
+    if not status.get("sealed") or not status.get("pending"):
+        return
+    changes = list(status.get("changes") or [])
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        print(f"@rules-pending {status.get('digest', '')}", file=sys.stderr)
+        print("Saved, and waiting for the owner: a change to the rules is put in force with the vault's "
+              "password.\nConfirm it in the PassBook window, or in your own terminal:  passbook policy --accept",
+              file=sys.stderr)
+        return
+    print("\nThis changes the rules PassBook enforces:", file=sys.stderr)
+    _say_waiting(changes)
+    try:
+        password = hidden_input("Vault password to put it in force (Enter leaves it waiting): ")
+    except (KeyboardInterrupt, EOFError):
+        password = ""
+    if not password:
+        print("Left waiting. Put it in force later:  passbook policy --accept", file=sys.stderr)
+        return
+    answer = _rules("accept", password=password, expect=status.get("digest", ""))
+    print("In force." if answer.get("ok") else (answer.get("error") or "Not put in force."), file=sys.stderr)
+
+
+def _cmd_rules(args: argparse.Namespace) -> int:
+    """`passbook policy --accept` / `--discard`: decide a change to the rules that is waiting."""
+    def out(answer: dict, text: str, code: int) -> int:
+        if args.json:
+            print(json.dumps(answer))
+        else:
+            print(text, file=sys.stdout if code == 0 else sys.stderr)
+        return code
+
+    args.rules_settled = True
+    if args.discard:
+        answer = _rules("discard")
+        if not answer.get("ok"):
+            return out(answer or {"ok": False}, answer.get("error") or "PassBook's service is not running.", 1)
+        return out(answer, "Discarded: the rules in force are unchanged." if answer.get("discarded")
+                   else "Nothing was waiting.", 0)
+    status = _rules("status")
+    if not status.get("sealed"):
+        return out({"ok": False, "code": "not-sealed"},
+                   "The rules are sealed while the vault is open. Sign in first:  passbook signin", 1)
+    if not status.get("pending") and not args.want_ticket:
+        return out({"ok": True, "changed": False}, "Nothing is waiting. The rules in force are the ones you see.", 0)
+    proof: dict = {}
+    if args.ticket_stdin:
+        proof["ticket"] = sys.stdin.readline().strip()
+    elif args.password_stdin:
+        proof["password"] = sys.stdin.readline().rstrip("\n")
+    elif sys.stdin.isatty():
+        if status.get("pending"):
+            print("Waiting to be put in force:")
+            _say_waiting(list(status.get("changes") or []), to=sys.stdout)
+        try:
+            proof["password"] = hidden_input("Vault password: ")
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 1
+    answer = _rules("accept", expect=args.expect or status.get("digest", ""),
+                    want_ticket=bool(args.want_ticket), **proof)
+    if not answer.get("ok"):
+        return out(answer, answer.get("error") or "Not put in force.", 1)
+    return out(answer, "In force." if answer.get("changed") else "Nothing was waiting.", 0)
+
+
 def _verify_record() -> dict:
     """The access record, checked both ways: that its rows agree with each other (`verify_chain`, which anything
     can check), and that it still holds every row the signed-in service wrote (`verify_head`, which only that
@@ -4197,6 +4325,7 @@ def cmd_secure(args: argparse.Namespace) -> int:
         print("Try:  passbook signin", file=sys.stderr)
         return 1
     print(answer.get("detail", "Signed in."))
+    _say_rules_at_signin(answer)
     print()
     print("Done. The store is encrypted and apps read it through the broker.")
     print("  passbook signout   lock it now")
@@ -6626,6 +6755,7 @@ def cmd_signin(args: argparse.Namespace) -> int:
                          "Restart it:  passbook broker restart")
         return _fail(error)
     print(answer.get("detail", "Signed in."))
+    _say_rules_at_signin(answer)
     return 0
 
 
@@ -7251,7 +7381,11 @@ def machine_state(*, verify: bool = False) -> dict:
             "modes": list(passbook_access.GRANT_MODES),
             "presets": list(passbook_access.DURATION_PRESETS),
             "apps": policy["apps"],
-            "sessions": passbook_access.sessions(),
+            # The broker's own list where one answers: while it is signed in it counts only the approvals it
+            # wrote itself, and a row somebody appended to the file must not be drawn as one.
+            "sessions": _approvals_in_force(passbook_access),
+            # Is a change to the rules waiting for the owner, and what would it change (passbook_rules.py).
+            "rules": {key: value for key, value in _rules("status").items() if key != "ok"},
             # What an agent gets when nothing more specific says ("" is the default mode),
             # and what an answer given in an agent's own chat may grant.
             "agents_mode": passbook_access.agents_mode(policy),
@@ -8363,6 +8497,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
     module = _access()
     if module is None:
         return _fail("Access modes are not installed on this machine.")
+    if getattr(args, "accept", False) or getattr(args, "discard", False):
+        return _cmd_rules(args)
 
     if getattr(args, "reads", "") and (args.app or args.key):
         # --reads is one switch for the whole store: may a caller this broker
@@ -10402,6 +10538,16 @@ def build_parser() -> argparse.ArgumentParser:
                                  "once or an hour (the default), or anything the window can")
     policy_cmd.add_argument("--learn", action="store_true",
                             help="derive a starting policy from what the record shows apps have asked for")
+    policy_cmd.add_argument("--accept", action="store_true",
+                            help="put a waiting change to the rules in force; asks for the vault's password")
+    policy_cmd.add_argument("--discard", action="store_true",
+                            help="throw a waiting change away; the rules in force stay as they are")
+    # How the window puts in force a change it made itself: proof on stdin, never in an argument.
+    policy_cmd.add_argument("--password-stdin", dest="password_stdin", action="store_true", help=argparse.SUPPRESS)
+    policy_cmd.add_argument("--ticket-stdin", dest="ticket_stdin", action="store_true", help=argparse.SUPPRESS)
+    policy_cmd.add_argument("--want-ticket", dest="want_ticket", action="store_true", help=argparse.SUPPRESS)
+    policy_cmd.add_argument("--expect", default="", help=argparse.SUPPRESS)
+    policy_cmd.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     policy_cmd.set_defaults(func=cmd_policy)
 
     broker = subs.add_parser("broker", help="one door for credential reads, and a record of them")
@@ -10509,7 +10655,9 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "version", False):
         print(installed_version() or "unknown (running from a checkout)")
         return 0
-    return int(args.func(args) or 0)
+    code = int(args.func(args) or 0)
+    _settle_rules(args)
+    return code
 
 
 if __name__ == "__main__":

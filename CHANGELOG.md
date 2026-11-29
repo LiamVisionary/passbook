@@ -24,6 +24,32 @@ Still true: both rest on what a command says about where it is running, so an ag
 (`env -u CLAUDECODE …`) and also leaves its ancestry is not caught, and the policy is a file its owner's programs can
 write. This closes what an agent does when it is trying to be helpful, which is what happened.
 
+### The rules can be changed only by you
+
+Liam, 2026-11-29, choosing what to build next from the two things the review left open: "Owner-proof policy". Which
+keys are guarded, whether agents ask, whether values are handed out at all, is a file in your home folder, and the
+service read it afresh for every request. Anything running as you could rewrite it, or delete it, which reads as
+"allow everything". Earlier fixes made the command refuse when it could tell an agent was running it. That is the
+command being honest; this does not depend on anybody's honesty.
+
+- **While the vault is open, the service enforces its own sealed copy of the rules**, kept in memory from sign-in
+  and on disk under a key made from the vault's key (`passbook_rules.py`). Rewriting the policy file, deleting it,
+  or deleting the sealed copy changes nothing that is enforced. Tested against a real vault and service.
+- **A command's change waits for you.** It is put in force with the vault's password, a passkey or the recovery
+  code. What a caller says about itself counts for nothing.
+- **In the window: "Confirm it is you", once.** It shows what would change and asks for the password. For fifteen
+  minutes after, changes you make in the window go into force without asking; a change somebody else made is
+  still shown, and then takes one press. Decide later keeps it on the Attention page.
+- **In a terminal** the command asks for the password and puts its change in force. `passbook policy --accept`
+  and `--discard` decide one that is waiting.
+- **An agent's `passbook guard` or `passbook policy` is saved and says it is waiting.** It is not in force.
+- **Standing approvals are the service's too.** A row added to `passbook-sessions.json` by anything else is
+  ignored while the vault is open.
+
+Not done by this, and said in the README: nothing is enforced from the sealed copy while the vault is locked;
+removing the sealed copy makes the next sign-in take the policy file as the rules, and Activity says so; a machine
+set to open its own vault gives the same key to anything running as you.
+
 ### Keys travel only between paired machines, sealed to each
 
 Liam, 2026-11-29, asked how sync should work after a review found how it did: "Paired only". Until now every key

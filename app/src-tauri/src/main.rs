@@ -275,7 +275,96 @@ fn run(args: &[&str]) -> Result<String, String> {
             detail.to_string()
         });
     }
+    settle_rules(&String::from_utf8_lossy(&output.stderr));
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+// ── the rules in force, and proof of the owner ────────────────────────────
+//
+// While the vault is open, a change to the policy is a proposal until its owner puts it in force with the
+// vault's password (passbook_rules.py). The window is where most rules are changed, and asking for the password
+// at every toggle would teach people to stop reading the box. So after one password the broker hands back a
+// ticket that stands in for it for fifteen minutes, and this process keeps it.
+//
+// It is kept here and nowhere else: not in the page, where a script that got in could read it, not in a file or
+// an environment variable, where any program running as the owner could. It reaches the CLI on stdin.
+static OWNER_TICKET: std::sync::Mutex<Option<Zeroizing<String>>> = std::sync::Mutex::new(None);
+
+fn owner_ticket() -> Option<Zeroizing<String>> {
+    OWNER_TICKET.lock().ok().and_then(|held| held.clone())
+}
+
+/// The digest of the change a command left waiting, from the line the CLI writes for this (`_settle_rules`).
+fn waiting_change(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| line.trim().strip_prefix("@rules-pending "))
+        .map(str::trim)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A command this window just ran left a change to the rules waiting: put exactly that change in force, if
+/// this window holds a ticket. Without one nothing happens here, and the page asks for the password.
+///
+/// `--expect` names the change by its digest, so a ticket never puts in force anything but what this
+/// command wrote: if the file changed again in between, the broker refuses and the page shows what is there.
+fn settle_rules(stderr: &str) {
+    let (Some(digest), Some(ticket)) = (waiting_change(stderr), owner_ticket()) else { return };
+    let line = Zeroizing::new(format!("{}\n", ticket.as_str()));
+    let ran = run_with_stdin(&["policy", "--accept", "--ticket-stdin", "--expect", digest, "--json"], line.as_str());
+    let refused = match ran {
+        Ok((_, out, _)) => serde_json::from_str::<Value>(&out).ok()
+            .is_some_and(|answer| answer.get("code").and_then(Value::as_str) == Some("owner-required")),
+        Err(_) => false,
+    };
+    if refused {
+        // It ran out. Forget it, and let the page ask.
+        if let Ok(mut held) = OWNER_TICKET.lock() { *held = None; }
+    }
+}
+
+/// Does this window hold a ticket? The page asks so it knows whether to draw a password box. Never the ticket.
+#[tauri::command(async)]
+fn rules_ticket() -> bool {
+    owner_ticket().is_some()
+}
+
+/// Put the waiting change in force: with this window's ticket when it holds one and no password was typed,
+/// otherwise with the password, which also earns the ticket for what follows.
+#[tauri::command(async)]
+fn rules_confirm(password: String, expect: String) -> Result<Value, String> {
+    let password = Zeroizing::new(password);
+    if !(expect.len() == 64 && expect.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("That change is no longer the one waiting. Look at what is there now.".into());
+    }
+    let (args, line): (Vec<&str>, Zeroizing<String>) = match (password.is_empty(), owner_ticket()) {
+        (true, Some(ticket)) => (vec!["policy", "--accept", "--ticket-stdin", "--expect", expect.as_str(), "--json"],
+                                 Zeroizing::new(format!("{}\n", ticket.as_str()))),
+        (true, None) => return Err("Type this vault's password to put the change in force.".into()),
+        (false, _) => (vec!["policy", "--accept", "--password-stdin", "--want-ticket", "--expect", expect.as_str(), "--json"],
+                       Zeroizing::new(format!("{}\n", password.as_str()))),
+    };
+    let (_, out, complaint) = run_with_stdin(&args, line.as_str())?;
+    let mut answer: Value = serde_json::from_str(&out)
+        .map_err(|_| if complaint.is_empty() { "PassBook did not answer.".to_string() } else { complaint })?;
+    // The ticket stays on this side. The page learns only that the change is in force.
+    if let Some(ticket) = answer.as_object_mut().and_then(|fields| fields.remove("ticket")) {
+        if let (Some(text), Ok(mut held)) = (ticket.as_str(), OWNER_TICKET.lock()) {
+            *held = Some(Zeroizing::new(text.to_string()));
+        }
+    }
+    if answer.get("ok").and_then(Value::as_bool) != Some(true) {
+        if answer.get("code").and_then(Value::as_str) == Some("owner-required") {
+            if let Ok(mut held) = OWNER_TICKET.lock() { *held = None; }
+        }
+        return Err(answer.get("error").and_then(Value::as_str).unwrap_or("Not put in force.").to_string());
+    }
+    state()
+}
+
+/// Throw the waiting change away. The rules in force stay as they are, so this asks for nothing.
+#[tauri::command(async)]
+fn rules_discard() -> Result<Value, String> {
+    run_json(&["policy", "--discard", "--json"])?;
+    state()
 }
 
 /// `run`, for the calls whose output is a credential.
@@ -3040,6 +3129,73 @@ mod window_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The CLI says a change is waiting with one line on stderr, and names it by its digest. Anything else on
+    /// that line is not a digest, and is not passed to a command.
+    #[test]
+    fn a_waiting_change_is_read_from_the_line_the_cli_writes_for_it() {
+        let digest = "a".repeat(64);
+        let said = format!("Agents now ask.\n@rules-pending {digest}\nSaved, and waiting for the owner");
+        assert_eq!(waiting_change(&said), Some(digest.as_str()));
+        assert_eq!(waiting_change("nothing is waiting"), None);
+        assert_eq!(waiting_change("@rules-pending --password-stdin"), None);
+        assert_eq!(waiting_change(&format!("@rules-pending {}", "z".repeat(64))), None);
+    }
+
+    /// The whole of what this window does with the owner's proof, against a stand-in for the command line:
+    /// a password earns a ticket, the ticket never reaches the page, the next change is put in force with it
+    /// and names the change it is for, and a ticket the broker no longer honours is forgotten.
+    #[cfg(unix)]
+    #[test]
+    fn a_password_earns_a_ticket_that_stays_on_this_side_and_is_dropped_when_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("passbook-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let script = folder.join("passbook");
+        let log = folder.join("calls.log");
+        std::fs::write(&script, format!(r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$1" in
+  state) echo '{{"access":{{"rules":{{"sealed":true,"pending":false}}}}}}'; exit 0;;
+esac
+read line
+case "$*" in
+  *--password-stdin*) [ "$line" = "the password" ] && echo '{{"ok":true,"changed":true,"ticket":"TICKET-1"}}' && exit 0;;
+  *--ticket-stdin*) [ "$line" = "TICKET-1" ] && [ ! -f "{folder}/expired" ] && echo '{{"ok":true,"changed":true}}' && exit 0;;
+esac
+echo '{{"ok":false,"code":"owner-required","error":"That is not the password for this vault, so nothing was changed."}}'
+exit 1
+"#, log = log.display(), folder = folder.display())).expect("a script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        std::env::set_var("PASSBOOK_CLI", &script);
+        let digest = "b".repeat(64);
+
+        assert!(!rules_ticket());
+        assert!(rules_confirm(String::new(), digest.clone()).is_err(), "nothing typed and no ticket");
+        let refused = rules_confirm("a guess".into(), digest.clone()).expect_err("a wrong password");
+        assert!(refused.contains("not the password"), "{refused}");
+        assert!(!rules_ticket());
+
+        let page_got = rules_confirm("the password".into(), digest.clone()).expect("the right password");
+        assert!(rules_ticket(), "the ticket was not kept");
+        assert!(!page_got.to_string().contains("TICKET-1"), "the ticket reached the page");
+
+        // A change this window makes next is put in force with the ticket, and named by its digest.
+        settle_rules(&format!("@rules-pending {digest}\nSaved, and waiting for the owner"));
+        let calls = std::fs::read_to_string(&log).expect("the log");
+        assert!(calls.lines().any(|line| line == format!("policy --accept --ticket-stdin --expect {digest} --json")), "{calls}");
+        assert!(!calls.contains("the password") && !calls.contains("TICKET-1"), "a secret was passed as an argument");
+        assert!(rules_ticket());
+
+        // The broker stops honouring it (fifteen minutes, or the vault was locked): forgotten here too.
+        std::fs::write(folder.join("expired"), "").expect("a file");
+        settle_rules(&format!("@rules-pending {digest}"));
+        assert!(!rules_ticket(), "a refused ticket was kept");
+
+        std::env::remove_var("PASSBOOK_CLI");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn the_window_stays_on_its_own_page() {
         let at = |text: &str| is_own_page(&text.parse().expect("a url"), 17817);
@@ -3087,6 +3243,7 @@ mod ui {
     const INDEX: &[u8] = include_bytes!("../../ui/index.html");
     const AUTHORIZE: &[u8] = include_bytes!("../../ui/authorize.js");
     const WEBLINK: &[u8] = include_bytes!("../../ui/weblink.js");
+    const RULES: &[u8] = include_bytes!("../../ui/rules.js");
     // Every script index.html loads has to be embedded AND routed below. `adddevice.js` shipped in
     // 1.10.28 with neither, so the window asked for it, got "404 not here", and stopped at the first
     // line that used it. tests/test_passbook_app_contract.py now checks both for every script tag.
@@ -3343,6 +3500,7 @@ mod ui {
         let (status, kind, body): (&str, &str, &[u8]) = match path {
             "/authorize.js" => ("200 OK", "text/javascript; charset=utf-8", AUTHORIZE),
             "/weblink.js" => ("200 OK", "text/javascript; charset=utf-8", WEBLINK),
+            "/rules.js" => ("200 OK", "text/javascript; charset=utf-8", RULES),
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
             "/plan.js" => ("200 OK", "text/javascript; charset=utf-8", PLAN),
             "/mark.png" => ("200 OK", "image/png", MARK),
@@ -3996,7 +4154,8 @@ fn main() {
             plan_status, plan_subscribe, plan_cancel, plan_resume, plan_seats, plan_billing,
             backup_list, backup_passphrase, backup_store, backup_restore, backup_remove,
             phone_add, phone_check, phone_confirm, phone_list, phone_remove,
-            team_invite, team_list, team_remove, team_activity
+            team_invite, team_list, team_remove, team_activity,
+            rules_ticket, rules_confirm, rules_discard
         ])
         .run(tauri::generate_context!())
         .expect("PassBook failed to start");

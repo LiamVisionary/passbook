@@ -132,7 +132,10 @@
     "allow-team-invite",
     "allow-team-list",
     "allow-team-remove",
-    "allow-team-activity"
+    "allow-team-activity",
+    "allow-rules-ticket",
+    "allow-rules-confirm",
+    "allow-rules-discard"
   ],
   "local": false
 }

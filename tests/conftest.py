@@ -37,6 +37,10 @@ os.environ["PASSBOOK_STALE"] = "off"
 # test here asks and answers from one process, which is exactly what that check refuses. The tests that
 # are about the check turn it back on before they start their broker.
 os.environ["PASSBOOK_OWNER_CHECK"] = "off"
+# Nor hold a change to the policy until its owner proves who they are (passbook_rules.py). Nearly every test
+# writes the policy file and expects the next request to obey it, which is exactly what that check stops.
+# tests/test_passbook_rules.py turns it back on before it starts its broker.
+os.environ["PASSBOOK_RULES_CHECK"] = "off"
 # Nor behave differently because the suite itself is being run by a coding agent: a caller says when it
 # is one (passbook_access.agent_runtime), and a run started by Claude Code would say so in every test.
 for _sign in ("PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",

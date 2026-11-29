@@ -23,6 +23,8 @@ encryption, or that makes an access invisible in the ledger. Concretely:
 - extracting the data key from a running broker
 - getting the broker to serve a key its policy forbids
 - forging, editing or truncating a row in the access chain without detection
+- changing the rules a signed-in broker enforces, or adding a standing approval, without the vault's
+  password, a passkey or the recovery code
 - a `verified` verdict from `passbook_peer` for code that is not signed
 
 ## What is out of scope, by design

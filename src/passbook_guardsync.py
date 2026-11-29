@@ -26,6 +26,14 @@ two Macs out of step on exactly the keys that matter most. This is how a guarded
 
 This file is the format and the rules, with no I/O: the broker (`passbook_broker`) holds the keys and
 does the reading and writing.
+
+## Every key, since 2026-11-29
+
+Guarded keys came this way and the rest still went by plain sync: in plaintext, over http, to any machine
+on the tailnet that accepted a connection on a collector port, and back from any of them. A review found
+that (Liam, 2026-11-29, choosing between that and this: "Paired only"). So a key with no guard travels in
+the same envelope now, as an item that carries no guard, and nothing leaves a machine any other way. A
+machine that is not paired receives nothing.
 """
 
 from __future__ import annotations
@@ -49,7 +57,9 @@ ENVELOPE_PREFIX = "passbook-guarded:v1:"
 SPEC = 1
 # How a received envelope is taken (plan_apply). Raise it when that changes: content_digest folds it in.
 # 2: an undated guard is taken where nothing was decided (2026-11-28).
-RULES = 2
+# 3: a key sent with no guard is a plain key, and is taken as one (2026-11-29). Every key that leaves a machine
+#    travels in these envelopes now; the plaintext sync that carried the unguarded ones is gone (see below).
+RULES = 3
 # How far ahead of this machine's clock a stamp may be before it is refused as from the future.
 SKEW_SECONDS = 300
 
@@ -282,7 +292,13 @@ def plan_apply(body: Mapping[str, Any], *, local: Mapping[str, str], stamps: Map
         guard_at = float(item.get("guardAt") or 0)
         rule = _rule(item.get("guard"))
         if not rule:
-            kept[key] = "sent without a guard"
+            # A plain key: nothing about its guard is decided by this item. If this machine guards it, it stays
+            # guarded here (a guard cleared at the sender arrives in `cleared`, dated, and is decided there).
+            why = _value_refusal(key, value, stamp, soon=soon, local=local, stamps=stamps, hold_undated=True)
+            if why:
+                kept[key] = why
+            elif local.get(key) != value:
+                values[key] = (value, stamp)
             continue
         # The guard first: a key is never written here unguarded, so whatever decides the value, the guard
         # is decided on its own dates. A newer local change wins, and the same rule again changes nothing.
@@ -297,32 +313,44 @@ def plan_apply(body: Mapping[str, Any], *, local: Mapping[str, str], stamps: Map
         if local_rule != rule and (guard_at > float(guard_changes.get(key, 0)) or undecided_here):
             guard[key] = (rule, guard_at)
         will_be_guarded = bool(local_rule) or key in guard
-        if not isinstance(value, str) or not value or value.startswith(("hive-sealed:", ENVELOPE_PREFIX)):
-            kept[key] = "no usable value"
-            continue
-        if stamp > soon:
-            kept[key] = "value stamped in the future"
-            continue
-        if not will_be_guarded:
-            # Its guard was cleared here after the sender guarded it: here it is a plain key now, and plain
-            # sync carries it. Never written from a guarded envelope as an unguarded value.
+        if not will_be_guarded and isinstance(value, str) and value and stamp <= soon:
+            # Its guard was cleared here after the sender guarded it. Never written from a guarded item as an
+            # unguarded value: the sender sends it as a plain key once the clearing reaches it.
             kept[key] = "unguarded here since"
             continue
-        if key not in local and key in stamps:
-            kept[key] = "removed here"
-            continue
-        if local.get(key) == value:
-            continue  # identical: nothing written, no stamp moved
-        if key in local and stamp <= float(stamps.get(key, 0)):
-            kept[key] = "this machine's copy is as new or newer"
-            continue
-        values[key] = (value, stamp)
+        why = _value_refusal(key, value, stamp, soon=soon, local=local, stamps=stamps)
+        if why:
+            kept[key] = why
+        elif local.get(key) != value:  # identical: nothing written, no stamp moved
+            values[key] = (value, stamp)
     cleared = body.get("cleared") if isinstance(body.get("cleared"), Mapping) else {}
     for key, at in cleared.items():
         key, at = str(key), float(at or 0)
         if key in guards and at <= soon and at > float(guard_changes.get(key, 0)):
             clear[key] = at
     return {"values": values, "guard": guard, "clear": clear, "kept": kept}
+
+
+def _value_refusal(key: str, value: Any, stamp: float, *, soon: float, local: Mapping[str, str],
+                   stamps: Mapping[str, float], hold_undated: bool = False) -> str:
+    """Why this value is not taken here, or "" when it may be. The rules plain sync kept, for every item.
+
+    `hold_undated` is plain sync's "never overwrite blind": a different value here with no recorded age is
+    left alone, not assumed old. A sync pass dates such a key, so it takes part in the next one.
+    """
+    if not isinstance(value, str) or not value or value.startswith(("hive-sealed:", ENVELOPE_PREFIX)):
+        return "no usable value"
+    if stamp > soon:
+        return "value stamped in the future"
+    if key not in local and key in stamps:
+        return "removed here"
+    if key in local and local[key] != value:
+        mine = float(stamps.get(key, 0))
+        if hold_undated and not mine:
+            return "this machine's copy has no recorded age"
+        if stamp <= mine:
+            return "this machine's copy is as new or newer"
+    return ""
 
 
 def content_digest(device_secret: str, peer_fingerprint: str, items: Mapping[str, Any], cleared: Mapping[str, float]) -> str:
@@ -343,10 +371,17 @@ def link_key(name: str) -> bool:
 
 
 def bundle_items(*, guards: Mapping[str, Any], guard_changes: Mapping[str, float], values: Mapping[str, str],
-                 stamps: Mapping[str, float], travels: Mapping[str, bool]) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+                 stamps: Mapping[str, float], travels: Mapping[str, bool],
+                 plain: Iterable[str] = ()) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
     """What this machine sends a paired machine: each guarded key whose reach lets it leave (`travels`),
-    with its value, stamp, guard and guard time; and each guard cleared here, dated."""
+    with its value, stamp, guard and guard time; each key in `plain` (no guard here, and its reach lets it
+    leave) with its value and stamp; and each guard cleared here, dated."""
     items: dict[str, dict[str, Any]] = {}
+    for key in plain:
+        value = values.get(key)
+        if key in guards or not isinstance(value, str) or not value or not link_key(key):
+            continue
+        items[key] = {"value": value, "updatedAt": float(stamps.get(key, 0))}
     for key, guard in guards.items():
         rule = _rule(guard)
         value = values.get(key)

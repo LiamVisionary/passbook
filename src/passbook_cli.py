@@ -565,17 +565,48 @@ COMPANY_HOST_SELF_NOTE = ("this machine runs companies moved to it and keeps onl
                           "you share to it, so it does not sync with your other machines")
 
 
-def _replicate_write(keys, values) -> None:
-    """Send keys this command just wrote to every reachable machine on the tailnet.
+def _verify_record() -> dict:
+    """The access record, checked both ways: that its rows agree with each other (`verify_chain`, which anything
+    can check), and that it still holds every row the signed-in service wrote (`verify_head`, which only that
+    service can, because the key is the vault's). The second is what notices a record that was cut short or
+    rewritten with its hashes redone; with the vault locked it is reported as not checked, never as passed."""
+    import passbook_stamp
 
-    Best effort by design: the write has already happened and is the part that
-    matters. A machine that does not take it is queued for
-    `passbook sync --retry-pending`, and this says so rather than staying quiet.
+    found = passbook_stamp.verify_chain()
+    try:
+        import passbook_broker
+
+        head = passbook_broker._ask({"op": "ledger"}, timeout=10) or {}
+    except Exception:  # noqa: BLE001 — no service is "not checked", as below
+        head = {}
+    state = str(head.get("state") or "unchecked")
+    found["head"] = state
+    if state == "altered":
+        found["ok"] = False
+        found["detail"] = str(head.get("detail") or "The record is not the one PassBook's service wrote.")
+    elif found.get("ok") and state == "ok":
+        found["detail"] = f"{found['detail']} {head.get('detail', '')}".strip()
+    elif found.get("ok") and state == "unchecked" and found.get("rows"):
+        found["detail"] = (f"{found['detail']} Sign in to also check that no row was cut from it: "
+                           "that check needs the vault.")
+    return found
+
+
+def _replicate_write(keys, values) -> None:
+    """Have keys this command just wrote sealed for the machines paired with this one, now.
+
+    The broker seals them (passbook_guardsync) and each paired machine takes them at its next sync pass.
+    Nothing is sent from here. Until 2026-11-29 this posted the new value, in plaintext over http, to
+    every machine on the tailnet that accepted a connection on a collector port.
+
+    Best effort by design: the write has already happened and is the part that matters. With the vault
+    shut or nothing paired there is nothing to seal, and the next pass with the vault open does it.
     """
-    chosen = {k: values[k] for k in keys if k in values}
-    if not chosen:
+    names = sorted(k for k in keys if k in values)
+    if not names:
         return
     try:
+        import passbook_broker
         import passbook_fleet
         import passbook_sync
     except ImportError:
@@ -585,40 +616,24 @@ def _replicate_write(keys, values) -> None:
     if passbook_fleet.company_host_mode():
         print(f"kept on this machine: {COMPANY_HOST_SELF_NOTE}")
         return
+    if passbook_fleet.fleet_disabled():
+        return
     try:
-        # Company hosts are left out here: they keep only the keys you share to
-        # them, and a value they discard on arrival has still been sent.
-        # Not this machine: its own Hivemind Link node answers like a peer, and
-        # on 2026-11-16 an add here queued a retry to itself (see _other_machines).
-        peers = _other_machines(passbook_fleet.reachable())
-        company_hosts = passbook_fleet.company_hosts_seen()
-    except Exception:  # noqa: BLE001 — no tailnet is not a failed write
+        passbook_sync.mark_paired_only()
+        answer = passbook_broker._ask({"op": "guardsync", "step": "seal"}, timeout=60) or {}
+    except Exception:  # noqa: BLE001 — no broker is not a failed write
         return
-    for host in company_hosts:
-        print(f"not sent to {host}: it keeps only the keys you share to it")
-    if not peers:
-        # Said, not swallowed: on 2026-11-16 a key added on a Mac whose Tailscale
-        # this process could not find went to no other machine, and nothing said so.
-        if passbook_fleet.fleet_disabled():
-            return
-        seen, _why = passbook_fleet.available()
-        where = ("Tailscale is not installed or not found on this machine" if not seen
-                 else "no other machine on the tailnet has a HivemindOS collector answering")
-        print(f"not sent to any other machine: {where}. "
-              "Run  passbook sync --status  to see your machines.", file=sys.stderr)
+    reached = int(answer.get("sealedFor") or 0)
+    if not reached:
         return
-    policy = _access().read_policy() if _access() is not None else None
-    outcome = passbook_sync.replicate(chosen, peers, policy=policy)
-    passbook_sync.note_exchange("sent", outcome.get("sent") or [])
-    for host in outcome.get("companyHosts") or []:
-        print(f"not sent to {host}: it keeps only the keys you share to it")
-    if outcome["sent"]:
-        print(f"sent to {len(outcome['sent'])} machine(s): {', '.join(outcome['sent'])}")
-    for host, why in sorted(outcome["failed"].items()):
-        print(f"  not sent to {host} ({why}); queued for  passbook sync --retry-pending --apply",
-              file=sys.stderr)
-    if outcome["withheld"]:
-        print(f"kept on this machine by its reach: {', '.join(sorted(outcome['withheld']))}")
+    travelling = set(answer.get("keys") or [])
+    going = [name for name in names if name in travelling]
+    if going:
+        print(f"sealed for {reached} paired machine{'' if reached == 1 else 's'}: "
+              f"each takes {'it' if len(going) == 1 else 'them'} at its next sync")
+    staying = [name for name in names if name not in travelling]
+    if staying:
+        print(f"kept on this machine by its reach: {', '.join(staying)}")
 
 
 def _service_lines(items) -> list[str]:
@@ -3988,7 +4003,7 @@ def cmd_access(args: argparse.Namespace) -> int:
         import passbook_stamp
     except ImportError:
         return _fail("Access stamping is not installed on this machine.")
-    verification = passbook_stamp.verify_chain()
+    verification = _verify_record()
     if args.verify:
         print(verification["detail"])
         return 0 if verification["ok"] else 1
@@ -4724,45 +4739,67 @@ def cmd_oauth_connect(args: argparse.Namespace) -> int:
 _CALLBACK_PATH = "/auth/callback"
 
 
+class _CallbackListeners:
+    """The sign-in callback, listening on both loopback addresses and nowhere else."""
+
+    def __init__(self, servers: list, captured: dict) -> None:
+        self._servers = servers
+        self.captured = captured
+        self.server_address = servers[0].server_address
+
+    def serve_forever(self) -> None:
+        import threading
+
+        others = [threading.Thread(target=server.serve_forever, daemon=True) for server in self._servers[1:]]
+        for thread in others:
+            thread.start()
+        self._servers[0].serve_forever()
+
+    def shutdown(self) -> None:
+        for server in self._servers:
+            server.shutdown()
+
+    def server_close(self) -> None:
+        for server in self._servers:
+            server.server_close()
+
+
 def _callback_server(port: int):
-    """A loopback listener that answers on IPv4 *and* IPv6.
+    """A listener on 127.0.0.1 and on ::1, the two addresses `localhost` means.
 
     `localhost` resolves to ::1 first on macOS, so a server bound only to
     127.0.0.1 is never reached and the login hangs on a page that never loads.
-    Binding a dual-stack socket and then refusing anything that is not loopback
-    keeps the reach identical while actually working.
+    This used to answer that by binding every interface (`::`, dual stack) and
+    refusing callers that were not loopback. The refusal held, but a sign-in
+    was then a port open to the whole network for as long as it waited, and the
+    only thing between the network and the authorization code was one
+    comparison. Each loopback address is bound by name now, so nothing off this
+    machine can connect at all.
+
+    Both or neither: a port another process holds on either address is refused.
+    The browser picks the address, and the one it picks must be ours, or the
+    authorization code goes to whatever that other process is.
     """
     import http.server
     import socket
 
-    class Server(http.server.ThreadingHTTPServer):
-        address_family = socket.AF_INET6 if socket.has_ipv6 else socket.AF_INET
-        allow_reuse_address = True
-        captured: dict = {}
-
-        def server_bind(self):
-            if self.address_family == socket.AF_INET6:
-                try:
-                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-                except OSError:
-                    pass
-            super().server_bind()
+    captured: dict = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_args):  # noqa: D102 — no request logging, ever
             pass
 
         def do_GET(self):  # noqa: N802
-            client = self.client_address[0]
-            if client not in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}:
-                self.send_error(403, "loopback only")
-                return
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path != _CALLBACK_PATH:
                 self.send_error(404)
                 return
             query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
-            self.server.captured.update(query)
+            # Only a provider's answer is kept: it names the `state` this login sent, with a code or an
+            # error. Anything else that finds the port (a page in a browser, a scanner) is answered and
+            # forgotten, so it cannot end a login that is still waiting.
+            if query.get("state") and (query.get("code") or query.get("error")):
+                captured.setdefault("answers", []).append(query)
             body = (b"<!doctype html><meta charset=utf-8>"
                     b"<title>PassBook</title>"
                     b"<body style='font:15px system-ui;padding:3rem'>"
@@ -4773,53 +4810,73 @@ def _callback_server(port: int):
             self.end_headers()
             self.wfile.write(body)
 
-    # A dual-stack bind on :: succeeds even when another process already owns
-    # the IPv4 loopback for this port — they are different addresses. The login
-    # would then appear to start, and a browser that resolved `localhost` to
-    # 127.0.0.1 would hand the authorization code to whatever that other process
-    # is. Refusing beats half-listening.
-    if port:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    class Four(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET
+        allow_reuse_address = True
+
+    class Six(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+        allow_reuse_address = True
+
+    def held(address: str, family: int, number: int) -> bool:
+        probe = socket.socket(family, socket.SOCK_STREAM)
         try:
             probe.settimeout(1.0)
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                raise OSError(f"port {port} is already served on 127.0.0.1 by another process")
+            return probe.connect_ex((address, number)) == 0
+        except OSError:
+            return False
         finally:
             probe.close()
 
-    host = "::" if (socket.has_ipv6 and Server.address_family == socket.AF_INET6) else "0.0.0.0"
-    server = Server((host, port), Handler)
-    return server, server.server_address[1]
+    if port:
+        for address, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+            if held(address, family, port):
+                raise OSError(f"port {port} is already served on {address} by another process")
+
+    four = Four(("127.0.0.1", port), Handler)
+    servers = [four]
+    try:
+        servers.append(Six(("::1", four.server_address[1]), Handler))
+    except OSError as error:
+        import errno
+
+        # No IPv6 loopback on this machine: then nothing else can hold it either, and 127.0.0.1 is the
+        # whole of `localhost`. A port somebody already has on ::1 is a different matter.
+        if getattr(error, "errno", None) == errno.EADDRINUSE:
+            four.server_close()
+            raise OSError(f"port {four.server_address[1]} is already served on ::1 by another process") from None
+    return _CallbackListeners(servers, captured), four.server_address[1]
 
 
 def _await_callback(server, *, expect_state: str, timeout: float) -> dict:
+    import secrets
     import threading
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     deadline = time.monotonic() + timeout
+    found: dict = {}
     try:
-        while time.monotonic() < deadline:
-            if server.captured:
-                break
-            time.sleep(0.2)
+        while time.monotonic() < deadline and not found:
+            # The state is the only thing tying a callback to the request we made. One that names another
+            # state belongs to a different login (or to nobody), so it is passed over and the wait goes on.
+            for answer in list(server.captured.get("answers") or []):
+                if secrets.compare_digest(str(answer.get("state") or ""), expect_state):
+                    found = answer
+                    break
+            if not found:
+                time.sleep(0.2)
     except KeyboardInterrupt:
         return {"error": "Cancelled."}
     finally:
         server.shutdown()
         server.server_close()
 
-    captured = dict(server.captured)
-    if not captured:
+    if not found:
         return {"error": f"Nothing arrived within {int(timeout)}s."}
-    if captured.get("error"):
-        return {"error": f"{captured['error']}: {captured.get('error_description', '')}".strip(": ")}
-    if captured.get("state") != expect_state:
-        # The state is the only thing tying this callback to the request we
-        # made. A mismatch means it belongs to a different login, so it is not
-        # ours to use.
-        return {"error": "The callback did not match this login. Nothing was stored."}
-    return {"code": captured.get("code", "")}
+    if found.get("error"):
+        return {"error": f"{found['error']}: {found.get('error_description', '')}".strip(": ")}
+    return {"code": found.get("code", "")}
 
 
 def cmd_oauth_refresh(args: argparse.Namespace) -> int:
@@ -5995,45 +6052,6 @@ def cmd_forget(args: argparse.Namespace) -> int:
     return 0
 
 
-def _apply_pull(plan: dict, raw: dict, store: Path) -> tuple[list[str], str]:
-    """Write what `plan_pull` chose. Returns the keys written, and why nothing
-    was when the store is sealed and the incoming values could not be."""
-    import passbook_sync
-    import passbook_vault
-
-    # Writing back. If the store is sealed the incoming values must be sealed
-    # too, and if they cannot be, NOTHING is written — a peer's value landing
-    # as plaintext beside encrypted ones is the outcome this whole path exists
-    # to prevent, and there is deliberately no fallback that does it anyway.
-    store_sealed = any(passbook_vault.is_sealed(v) for v in raw.values())
-    # Where keys are pushed and noted is one record per store key, and the newer copy used to replace this
-    # one whole, dropping what was recorded here since (passbook_services.merge). Merged instead.
-    import passbook_services as services
-
-    for name in services.METADATA_KEYS:
-        incoming = plan["apply"].get(name)
-        if isinstance(incoming, str) and isinstance(raw.get(name), str) \
-                and not passbook_vault.is_sealed(incoming) and not passbook_vault.is_sealed(raw[name]):
-            plan["apply"][name] = services.merge_text(name, raw[name], incoming)
-    if store_sealed:
-        import passbook_broker
-
-        answer = passbook_broker.seal_values(plan["apply"], app="passbook-sync",
-                                             workspace_id=passbook.workspace())
-        if not answer.get("ok"):
-            return [], str(answer.get("error") or "could not seal")
-        written = answer.get("written") or sorted(plan["apply"])
-    else:
-        result = passbook.set_values(plan["apply"], overwrite=True, exact=True)
-        written = sorted({*result.get("added", []), *result.get("updated", [])})
-
-    # Stamp what arrived so the next pass compares ages correctly. Without this
-    # the key looks older than every peer's copy and the write undoes itself.
-    if written:
-        passbook_sync.touch_meta(store, written)
-    return written, ""
-
-
 def _other_machines(peers: list[dict]) -> list[dict]:
     """`peers` without this machine.
 
@@ -6133,11 +6151,18 @@ def _sync_status(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    """What replication would do, or does, between this machine and its peers.
+    """Exchange keys with the machines paired with this one. Dry unless `--apply`.
 
-    Dry by default. This replaces a path that has been running unattended for
-    months; a verb that shows its working before it acts is the difference
-    between adopting it and finding out afterwards.
+    Every key that leaves this machine is sealed to a machine its owner paired, inside the broker
+    (passbook_guardsync), and a key is taken only from an envelope a paired machine signed. This command
+    carries the envelopes: it reads what each machine's collector holds for this one, hands that to the
+    broker, and has the broker seal this machine's keys for the others to collect.
+
+    Until 2026-11-29 it also did the opposite for every key without a guard: read each machine's keys in
+    plaintext over http from anything on the tailnet that answered a collector port, wrote the newer ones
+    here, and posted this machine's to them. Nothing checked who was answering. That is gone, with the
+    flags that steered it (`--repair`, `--push-missing`, `--retry-pending`, `--conflict`), which are still
+    accepted so a collector that passes them is answered.
     """
     try:
         import passbook_fleet
@@ -6146,40 +6171,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
         return _fail("Fleet sync is not installed on this machine.",
                      "Run:  passbook install")
 
-    # A company host neither pulls the store nor sends its keys anywhere. Its
+    def answer(**said) -> int:
+        """The JSON a collector and the window read. Every field they ever read is there, so an answer is
+        never mistaken for a failure: a collector that gets none falls back to its own older sync."""
+        shape = {"peers": [], "companyHosts": [], "unreachable": [], "wouldPull": [], "pulled": [],
+                 "skippedUnknownAge": [], "skippedSealedShut": [], "refusedSealedFromPeer": [],
+                 "withheldByReach": [], "stampedMissingMeta": [], "wouldSeed": {}, "wouldRetry": {},
+                 "sent": {}, "stillOwed": {}, "pairedOnly": True}
+        print(json.dumps({**shape, **said}, indent=2))
+        return 0
+
+    # A company host neither takes the store nor sends its keys anywhere. Its
     # HivemindOS maintenance already skips this; a person running it by hand
     # would otherwise have pulled every peer's store onto a rented box.
     if passbook_fleet.company_host_mode():
         if args.json:
-            print(json.dumps({"companyHost": True, "peers": [], "companyHosts": [],
-                              "unreachable": [], "wouldPull": [], "pulled": [],
-                              "wouldSeed": {}, "wouldRetry": {}, "sent": {},
-                              "note": COMPANY_HOST_SELF_NOTE}, indent=2))
-        else:
-            print(f"Nothing to sync: {COMPANY_HOST_SELF_NOTE}.")
+            return answer(companyHost=True, note=COMPANY_HOST_SELF_NOTE)
+        print(f"Nothing to sync: {COMPANY_HOST_SELF_NOTE}.")
         return 0
 
-    # Where every key is, in names and counts. Before the grant below because it opens nothing: it reads
-    # which names this machine holds and which names each other machine says it has.
+    # Where every key is, in names and counts. It opens nothing: it reads which names this machine holds
+    # and which names each other machine says it has.
     if getattr(args, "status", False):
         return _sync_status(args)
 
-    # Sealed reads answer only a caller the broker started, and replication has
-    # to hold plaintext to do its job. So start over as one, rather than asking
-    # for an exemption that anything could claim.
-    delegated = _rerun_under_grant("passbook-sync", "replicate to tailnet peers")
-    if delegated is not None:
-        return delegated
+    passbook_sync.mark_paired_only()
 
-    # One pass that does the lot, for a periodic job. Still dry unless --apply:
-    # a maintenance loop that wrote by default would be the one verb in here
-    # that changes a fleet without being asked twice.
-    if args.maintenance:
-        args.backfill_meta = True
-        args.retry_pending = True
-        args.push_missing = True
-
-    # Company hosts are not peers here: never asked for the store, never sent a
+    # Company hosts are not peers here: never asked for anything, never sent a
     # value, and not "unreachable" either. They keep only keys shared to them.
     peers = _other_machines(passbook_fleet.reachable())
     company_hosts = passbook_fleet.company_hosts_seen()
@@ -6194,293 +6212,88 @@ def cmd_sync(args: argparse.Namespace) -> int:
             return _fail(f"No peer here matches {args.from_peer}.",
                          "See who is reachable:  passbook sync --json")
 
-    # A key queued for a machine before it became a company host must not be
-    # retried (that sends the value) nor listed as owed for ever.
-    if args.apply:
-        for host in company_hosts:
-            passbook_sync.forget_host(host)
-
-    if not peers:
-        if args.apply:
-            _stale_tick(False)
-        ok, detail = passbook_fleet.available()
-        if not ok and not company_hosts:
-            return _fail(f"No tailnet here: {detail}")
-        if args.json:
-            # The same shape as a pass that found peers, so whoever asked for JSON gets JSON: the window's
-            # Sync now read the sentence below as an unreadable answer on a machine with no other devices.
-            print(json.dumps({"peers": [], "companyHosts": company_hosts, "unreachable": [], "wouldPull": [],
-                              "pulled": [], "wouldSeed": {}, "wouldRetry": {}, "sent": {},
-                              "note": "No other machine on this network is running a collector."}, indent=2))
-            return 0
-        for host in company_hosts:
-            print(f"skipped {host}: it keeps only the keys you share to it")
-        print("No peers on this tailnet are running a collector.")
-        return 0
+    # Keys the old sync still owed a machine were owed in plaintext. They are not sent, so they are not owed.
+    if args.apply and passbook_sync.read_pending():
+        passbook_sync.write_pending({})
 
     store = passbook.env_path()
-    raw = passbook._read_raw(store) if hasattr(passbook, "_read_raw") else \
-        passbook.parse_env_text(store.read_text(encoding="utf-8"))
-    local_meta = passbook_sync.read_meta(store)
-
-    # First, because a key with no timestamp is invisible to every step below:
-    # `plan_pull` reads its age as 0.0 and will not overwrite it, and `serve`
-    # offers it as `updatedAt: 0` so no peer adopts it either. Stamping it here
-    # means it takes part in this same pass rather than the next one.
+    # A key with no timestamp is held where it is: a value from a paired machine never replaces one this
+    # machine cannot date. Dating it here lets it take part in the next pass.
     stamped: list[str] = []
-    if args.backfill_meta:
-        stamped = passbook_sync.plan_backfill(passbook.key_names(), local_meta)
+    if args.backfill_meta or args.maintenance:
+        stamped = passbook_sync.plan_backfill(passbook.key_names(), passbook_sync.read_meta(store))
         if stamped and args.apply:
             passbook_sync.touch_meta(store, stamped)
-            local_meta = passbook_sync.read_meta(store)
 
-    # Open what this machine can, so comparison is between secrets rather than
-    # representations. A value that will not open is marked, never guessed at.
-    import passbook_vault
+    payloads: list[tuple[str, dict]] = []
+    unreachable: list[str] = []
+    if peers:
+        from concurrent.futures import ThreadPoolExecutor
 
-    sealed = [k for k, v in raw.items() if passbook_vault.is_sealed(v)]
-    opened = {}
-    if sealed:
-        opened = passbook.request(sealed, app="passbook-sync",
-                                  reason="compare against a peer") or {}
-    local = {k: (opened.get(k) or passbook_sync.UNOPENED)
-             if passbook_vault.is_sealed(v) else v for k, v in raw.items()}
+        def ask(peer: dict):
+            got = passbook_sync.fetch(peer["host"], peer["port"], address=peer["address"])
+            # A collector older than this still answers with its machine's keys in plaintext. They are
+            # dropped here unread: only what it holds sealed for this machine is kept.
+            return None if got is None else {**got, "values": dict.fromkeys(got.get("values") or {}, "")}
 
-    payloads = []
-    unreachable = []
-    for peer in peers:
-        got = passbook_sync.fetch(peer["host"], peer["port"], address=peer["address"])
-        if got is None:
-            unreachable.append(peer["host"])
-        else:
-            payloads.append((peer["host"], got))
+        with ThreadPoolExecutor(max_workers=min(8, len(peers))) as pool:
+            for peer, got in zip(peers, pool.map(ask, peers)):
+                if got is None:
+                    unreachable.append(peer["host"])
+                else:
+                    payloads.append((peer["host"], got))
 
-    plan = passbook_sync.plan_pull(local, local_meta, payloads, conflict=args.conflict)
-    allowed, withheld = passbook_sync.sendable({k: "" for k in raw})
-
-    # A peer holding OUR ciphertext cannot open it, now or ever: the data key
-    # never leaves this machine. Push-missing cannot fix that — the peer has
-    # the key, so nothing is missing — so repair is its own verb and overwrites.
-    repairs: dict[str, dict] = {}
-    if args.repair:
-        openable = {k: v for k, v in local.items()
-                    if isinstance(v, str) and not passbook_vault.is_sealed(v)}
-        for host, got in payloads:
-            fix = passbook_sync.plan_repair(got, openable)
-            if fix["broken"]:
-                repairs[host] = fix
-
-    # Seeding a peer with what it is entirely missing. Distinct from a pull
-    # (which is about newer values) and from a repair (which overwrites): this
-    # only ever fills a gap, so it can never lose anything.
-    seeding: dict[str, dict[str, str]] = {}
-    if args.push_missing:
-        policy = _access().read_policy() if _access() is not None else {}
-        openable = {k: v for k, v in local.items()
-                    if isinstance(v, str) and not passbook_vault.is_sealed(v)}
-        for host, got in payloads:
-            fill = passbook_sync.plan_push(openable, local_meta, got, policy=policy)
-            if fill["send"]:
-                seeding[host] = fill["send"]
-
-    # Debts from a previous run: a push can fail because a peer was asleep or a
-    # collector was restarting, and without a record that key is simply absent
-    # there until somebody happens to change it again.
-    owed = passbook_sync.read_pending()
-    retry = passbook_sync.plan_retry(owed, [p["host"] for p in peers
-                                            if p["host"] not in unreachable]) \
-        if args.retry_pending else {}
-
-    sent: dict[str, int] = {}
-    if args.apply and (seeding or retry):
-        for host in sorted({*seeding, *retry}):
-            peer = next((p for p in peers if p["host"] == host), None)
-            if peer is None:
-                continue
-            payload = dict(seeding.get(host) or {})
-            for key in retry.get(host, []):
-                value = local.get(key)
-                if isinstance(value, str) and not passbook_vault.is_sealed(value):
-                    payload[key] = value
-            if not payload:
-                continue
-            ok, why = passbook_sync.push(host, peer["port"], payload, address=peer["address"])
-            if ok:
-                sent[host] = len(payload)
-                passbook_sync.note_delivered(sorted(payload), host)
-                passbook_sync.note_exchange("sent", [host])
-            elif why == passbook_sync.COMPANY_HOST_REFUSAL:
-                # Became a company host since discovery: never a target, owed nothing.
-                passbook_sync.forget_host(host)
-                print(f"  not sent to {host}: it keeps only the keys you share to it",
-                      file=sys.stderr)
-            else:
-                # Written down rather than logged and forgotten: the whole point
-                # of the queue is that an absence survives the outage that made it.
-                passbook_sync.note_undelivered(sorted(payload), [host])
-                print(f"  could not send to {host}: {why}", file=sys.stderr)
-        # A peer we could not even reach still owes what this pass would have
-        # given it, so record that too rather than letting it fall off.
-        if seeding and unreachable:
-            passbook_sync.note_undelivered(
-                sorted({k for keys in seeding.values() for k in keys}), unreachable)
-
-    # Record the machines that receive this store, so the Machines page stops
-    # saying "no linked machines" while four of them hold it. Recorded as
-    # `tailnet` rather than as grants: no fingerprint was compared, and the
-    # page must not imply one was.
-    adopted = []
-    if not args.no_adopt:
-        try:
-            import passbook_link
-
-            for peer in peers:
-                if peer["host"] in unreachable:
-                    continue
-                passbook_link.adopt(peer["host"], keys=sorted(allowed), node=peer["port"])
-                adopted.append(peer["host"])
-        except Exception as error:  # noqa: BLE001 — never fail a dry run on bookkeeping
-            notice = f"could not record the machines: {error}"
-            print(notice, file=sys.stderr)
-
-    # Pull before reporting, in both modes. The JSON answer used to return ahead
-    # of this, so `sync --json --apply` — how every collector's maintenance runs
-    # it — reported a pull and wrote nothing, and the same keys came back as
-    # "would pull" on every pass from 2026-08-26 until 2026-10-01.
-    pulled: list[str] = []
-    pull_error = ""
-    if args.apply and plan["apply"]:
-        pulled, pull_error = _apply_pull(plan, raw, store)
-        if pulled:
-            # Each planned pull is (value, age, the machine it comes from).
-            came_from = {str(plan["apply"][key][2]) for key in pulled
-                         if isinstance(plan["apply"].get(key), tuple) and len(plan["apply"][key]) > 2} - {""}
-            passbook_sync.note_exchange("pulled", came_from or [host for host, _ in payloads])
+    # With paired machines, inside the broker: take what each sealed for this one, seal this machine's for each.
+    sealed_sync = _guardsync_pass(payloads, apply=args.apply)
+    took = sorted(set(sealed_sync.get("written") or []))
     if args.apply:
-        # This pass runs every ten minutes on every machine: a pull that changed a value is looked for at once,
+        if took:
+            passbook_sync.note_exchange("pulled", [host for host, _ in payloads])
+        # This pass runs every ten minutes on every machine: a value that changed is looked for at once,
         # and the whole home folder once a day (passbook_stale.py).
-        _stale_tick(bool(pulled))
-    # Guarded keys with paired machines: sealed to each, carrying their guard (passbook_guardsync).
-    guarded_sync = _guardsync_pass(payloads, apply=args.apply)
+        _stale_tick(bool(took))
 
+    paired = int(sealed_sync.get("paired") or 0)
+    note = ""
+    if not peers and not company_hosts:
+        seen, why = passbook_fleet.available()
+        note = "No other machine on this network is running a collector." if seen else f"No tailnet here: {why}"
+    elif not paired:
+        note = sealed_sync.get("note") or ("No machine is paired with this one, so no key leaves it and none "
+                                           "arrives. Pair on the Devices page, or:  passbook pair")
     if args.json:
-        print(json.dumps({
-            "peers": [p["host"] for p in peers],
-            "companyHosts": company_hosts,
-            "unreachable": unreachable,
-            "wouldPull": sorted(plan["apply"]),
-            "pulled": pulled,
-            **({"pullHeldBack": pull_error} if pull_error else {}),
-            "skippedUnknownAge": plan["skippedUnknownAge"],
-            "skippedSealedShut": plan["skippedSealedShut"],
-            "refusedSealedFromPeer": plan["refusedSealedFromPeer"],
-            "mayReplicate": len(allowed),
-            "withheldByReach": sorted(withheld),
-            "adopted": adopted,
-            "repairs": {host: {"broken": len(fix["broken"]),
-                               "repairable": len(fix["repair"]),
-                               "cannotOpen": len(fix["cannotOpen"])}
-                        for host, fix in repairs.items()},
-            "conflict": plan["conflict"],
-            "disagreed": plan["disagreed"],
-            "heldByConflictPolicy": plan["heldByConflictPolicy"],
-            "stampedMissingMeta": stamped,
-            "wouldSeed": {host: sorted(keys) for host, keys in seeding.items()},
-            "wouldRetry": retry,
-            "sent": sent,
-            "stillOwed": {k: v["owed"] for k, v in passbook_sync.read_pending().items()},
-            **({"guardedSync": guarded_sync} if guarded_sync else {}),
-        }, indent=2))
-        return 0
+        return answer(peers=[p["host"] for p in peers], companyHosts=company_hosts, unreachable=unreachable,
+                      wouldPull=[] if args.apply else took, pulled=took if args.apply else [],
+                      stampedMissingMeta=stamped, **({"guardedSync": sealed_sync} if sealed_sync else {}),
+                      **({"note": note} if note else {}))
 
-    if guarded_sync:
-        print(f"guarded keys with {guarded_sync.get('paired', 0)} paired machine(s): "
-              f"sealed for {guarded_sync.get('sealedFor', 0)}, took {len(guarded_sync.get('written') or [])}, "
-              f"guarded {len(guarded_sync.get('guarded') or [])}"
-              + (f"; refused {len(guarded_sync['refused'])}" if guarded_sync.get("refused") else "")
-              + (f"; {guarded_sync['error']}" if guarded_sync.get("error") else ""))
-    print(f"peers with a collector: {len(peers)}")
-    for peer in peers:
-        mark = "unreachable" if peer["host"] in unreachable else "ok"
-        print(f"  {peer['host']}  ({mark})")
     for host in company_hosts:
-        print(f"  {host}  (skipped: keeps only the keys you share to it)")
-    print()
-    print(f"would pull: {len(plan['apply'])} key(s)")
-    for key in sorted(plan["apply"])[:20]:
-        print(f"  + {key}  (from {plan['sources'][key]})")
-    for label, names in (("held back, local age unknown", plan["skippedUnknownAge"]),
-                         ("held back, sealed and the vault is shut", plan["skippedSealedShut"]),
-                         ("refused, peer served ciphertext", plan["refusedSealedFromPeer"])):
+        print(f"skipped {host}: it keeps only the keys you share to it")
+    if not peers:
+        print(note or "No peers on this tailnet are running a collector.")
+        return 0
+    print(f"machines with a collector: {len(peers)}")
+    for peer in peers:
+        print(f"  {peer['host']}  ({'unreachable' if peer['host'] in unreachable else 'ok'})")
+    if not paired:
+        print(f"\n{note}")
+        return 0
+    print(f"\npaired machines: {paired}")
+    print(f"{'took' if args.apply else 'would take'}: {len(took)} key(s)")
+    for key in took[:20]:
+        print(f"  + {key}")
+    for label, names in (("guards taken", sealed_sync.get("guarded")), ("guards cleared", sealed_sync.get("cleared")),
+                         ("envelopes refused", sealed_sync.get("refused"))):
         if names:
-            print(f"\n{label}: {len(names)}")
-            for key in sorted(names)[:10]:
-                print(f"  - {key}")
-    if args.repair:
-        if not repairs:
-            print("\nNo peer is holding unopenable ciphertext.")
-        for host, fix in sorted(repairs.items()):
-            print(f"\n{host}: {len(fix['broken'])} key(s) held as ciphertext it cannot open")
-            print(f"  repairable from here : {len(fix['repair'])}")
-            if fix["cannotOpen"]:
-                print(f"  this machine cannot open either: {len(fix['cannotOpen'])}")
-            if fix["withheldByPolicy"]:
-                print(f"  withheld by reach    : {len(fix['withheldByPolicy'])}")
-            if not args.apply:
-                continue
-            peer = next(p for p in peers if p["host"] == host)
-            ok, why = passbook_sync.push(host, peer["port"], fix["repair"],
-                                         address=peer["address"])
-            if ok:
-                print(f"  repaired {len(fix['repair'])} key(s) on {host}")
-            else:
-                print(f"  could not repair {host}: {why}", file=sys.stderr)
-        if repairs and not args.apply:
-            print("\nNothing was sent. Add --apply to repair.")
-
-    if args.backfill_meta:
-        print(f"\nkeys with no timestamp: {len(stamped)}"
-              + ("" if args.apply or not stamped else "  (add --apply to stamp them)"))
-        for key in stamped[:10]:
-            print(f"  ~ {key}")
-    if plan["heldByConflictPolicy"]:
-        print(f"\nheld back by --conflict {plan['conflict']}: "
-              f"{len(plan['heldByConflictPolicy'])}")
-        for key in plan["heldByConflictPolicy"][:10]:
-            print(f"  = {key}")
-    if plan["conflict"] == "fail" and plan["disagreed"]:
-        print(f"\n{len(plan['disagreed'])} key(s) differ and --conflict fail was asked for; "
-              "nothing will be pulled.")
-        for key in plan["disagreed"][:10]:
-            print(f"  ! {key}")
-    if args.push_missing:
-        total = sum(len(keys) for keys in seeding.values())
-        print(f"\nwould seed peers with: {total} key(s) they lack")
-        for host, keys in sorted(seeding.items()):
-            print(f"  -> {host}: {len(keys)}")
-    if args.retry_pending:
-        print(f"\nowed from earlier runs: {sum(len(v) for v in retry.values())} key(s)")
-        for host, keys in sorted(retry.items()):
-            print(f"  -> {host}: {len(keys)}")
-    if sent:
-        for host, count in sorted(sent.items()):
-            print(f"  sent {count} key(s) to {host}")
-
-    if adopted:
-        print(f"\nrecorded on the Machines page: {len(adopted)} machine(s)")
-    print(f"\nreach: {len(allowed)} key(s) may replicate, {len(withheld)} withheld")
-    for key, why in sorted(withheld.items())[:10]:
-        print(f"  - {key}: {why}")
-    if not args.apply:
-        print("\nNothing was changed. Add --apply to pull what is listed above.")
-        return 0
-
-    if not plan["apply"]:
-        return 0
-    if pull_error:
-        return _fail(f"Held back {len(plan['apply'])} key(s): {pull_error}",
-                     "Sign in so they can be written encrypted:  passbook signin")
-    print(f"\nPulled {len(pulled)} key(s).")
+            print(f"{label}: {len(names)}")
+    if sealed_sync.get("error"):
+        print(sealed_sync["error"], file=sys.stderr)
+    if args.apply:
+        print(f"sealed this machine's keys for {sealed_sync.get('sealedFor', 0)} paired machine(s)")
+    else:
+        if stamped:
+            print(f"keys with no timestamp: {len(stamped)}  (add --apply to stamp them)")
+        print("\nNothing was changed. Add --apply to take what is listed above.")
     return 0
 
 
@@ -6612,28 +6425,16 @@ def _signin_bootstrap(module, args: argparse.Namespace, *, root: Path,
             _fail("This workspace has encrypted credentials but its vault file is missing.",
                   "Restore this workspace's vault file before signing in.")
             return None
-        import passbook_fleet
-        import passbook_sync
-        from concurrent.futures import ThreadPoolExecutor
-
-        print("Connecting to your other machines to finish PassBook setup…", flush=True)
-        peers = passbook_fleet.reachable()
-        def fetch(peer):
-            return (peer["host"], passbook_sync.fetch(peer["host"], peer["port"],
-                    address=peer["address"], timeout=5.0) or {})
-        with ThreadPoolExecutor(max_workers=min(8, len(peers)) or 1) as pool:
-            plan = passbook_sync.plan_bootstrap(sealed, pool.map(fetch, peers))
-        if plan["missing"] or plan["conflicts"]:
-            detail = []
-            if plan["missing"]:
-                detail.append("Not available from connected machines: " + ", ".join(plan["missing"]))
-            if plan["conflicts"]:
-                detail.append("Connected machines disagree: " + ", ".join(plan["conflicts"]))
-            _fail("This Mac has encrypted credentials but no local vault. Nothing was changed.",
-                  "Keep a connected Mac with working credentials online and signed in, "
-                  "then run passbook signin here again.\n" + "\n".join(detail))
-            return None
-        recovered = plan["values"]
+        # These used to be fetched from the other machines on the tailnet: whatever answered a collector
+        # port was asked for the values, in plaintext, and they were sealed under the new vault. Anything
+        # on the tailnet could answer, so a new vault could be started on values somebody else chose. A
+        # machine with no vault cannot open what a paired machine seals for it either (its device keys were
+        # sealed under the vault that is gone), so there is nothing to recover from here.
+        _fail("This computer has encrypted credentials but no vault to open them. Nothing was changed.",
+              "Put this workspace's vault file back, or restore a backup:  passbook backup restore\n"
+              "Encrypted and unopenable: " + ", ".join(sorted(sealed)[:12])
+              + (f" and {len(sealed) - 12} more" if len(sealed) > 12 else ""))
+        return None
 
     # Start the service only once recovery is possible, and check it before
     # asking for a password or saving anything to the real store.
@@ -7598,7 +7399,7 @@ def machine_state(*, verify: bool = False) -> dict:
                            "detail": "The chain has not been checked in this call.",
                            "rows": _record_rows(passbook_stamp)}
         if verify:
-            verification = passbook_stamp.verify_chain()
+            verification = _verify_record()
             state["record"]["intact"] = verification["ok"]
             state["record"]["detail"] = verification["detail"]
         # Summarised here rather than fetched per key: a list of several hundred
@@ -7679,7 +7480,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         if row["reason"]:
             print(f"    {row['reason']}")
         print(f"    proof {row['proof']}")
-    verification = passbook_stamp.verify_chain()
+    verification = _verify_record()
     print(f"\n{verification['detail']}")
     return 0 if verification["ok"] else 1
 
@@ -7920,18 +7721,24 @@ def _pairing_rows(said: dict, payloads: list) -> dict:
 
 
 def _guardsync_pass(payloads: list, *, apply: bool) -> dict:
-    """Guarded keys with paired machines, inside the broker (passbook_guardsync): seal this machine's for each paired
+    """Keys with paired machines, inside the broker (passbook_guardsync): seal this machine's for each paired
     machine (the collector serves them as `guardedFor`), and take what a peer sealed for this one. Never a value
-    here: names and counts only. Quiet when nothing is paired, or the broker is not running."""
+    here: names and counts only. `note` says why nothing could be done (no broker, a shut vault)."""
     import passbook_broker
 
     try:
-        peers = passbook_broker._ask({"op": "guardsync", "step": "peers"}, timeout=30) or {}
+        peers = passbook_broker._ask({"op": "guardsync", "step": "peers"}, timeout=30)
     except Exception:  # noqa: BLE001 — sync never fails on this
-        return {}
-    mine = str(peers.get("fingerprint") or "")
-    if not peers.get("ok") or not mine or not peers.get("peers"):
-        return {}
+        peers = None
+    if not peers:
+        return {"paired": 0, "note": "PassBook's background service is not running, so nothing was exchanged. "
+                                     "Sign in:  passbook signin"}
+    if not peers.get("ok") or not peers.get("fingerprint"):
+        return {"paired": 0, **({"note": str(peers.get("note") or peers.get("error"))}
+                                if peers.get("note") or peers.get("error") else {})}
+    mine = str(peers["fingerprint"])
+    if not peers.get("peers"):
+        return {"paired": 0}
     envelopes = []
     for _host, got in payloads:
         sealed = got.get("guardedFor") if isinstance(got, dict) else None
@@ -9542,10 +9349,10 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--if-absent", dest="if_absent", action="store_true",
                      help="only add keys that are not already set; never prompts")
     add.add_argument("--sync", action="store_true",
-                     help="also send piped (--stdin/--from-env) keys to the other machines "
-                          "now; typed keys are sent by default")
+                     help="also seal piped (--stdin/--from-env) keys for the paired machines "
+                          "now; typed keys are sealed for them by default")
     add.add_argument("--no-sync", dest="no_sync", action="store_true",
-                     help="keep this change on this machine; peers pick it up on their next pull")
+                     help="do not seal this change for the paired machines now; the next sync pass does")
     add.add_argument("--app", default="", help="who is asking; recorded")
     add.set_defaults(func=cmd_add)
 
@@ -9925,7 +9732,7 @@ def build_parser() -> argparse.ArgumentParser:
     rotate_cmd.add_argument("--no-push", dest="no_push", action="store_true",
                             help="change the store only; push later with services update")
     rotate_cmd.add_argument("--no-sync", dest="no_sync", action="store_true",
-                            help="do not send the new value to the other machines now")
+                            help="do not seal the new value for the paired machines now")
     rotate_cmd.add_argument("--only", default="",
                             help="push to these services only: numbers or names, e.g. 1,3")
     rotate_cmd.add_argument("--app", default="", help="who is asking; recorded")
@@ -10209,35 +10016,30 @@ def build_parser() -> argparse.ArgumentParser:
     forget_cmd.add_argument("host")
     forget_cmd.set_defaults(func=cmd_forget)
 
-    sync_cmd = subs.add_parser("sync", help="what replication would move between this machine and its peers")
+    sync_cmd = subs.add_parser("sync", help="exchange keys with the machines paired with this one, sealed to each")
     sync_cmd.add_argument("--apply", action="store_true",
-                          help="actually pull what the plan lists (default is a dry run)")
-    sync_cmd.add_argument("--repair", action="store_true",
-                          help="find peers holding ciphertext they cannot open, and offer to replace it")
-    sync_cmd.add_argument("--no-adopt", dest="no_adopt", action="store_true",
-                          help="do not record the peers on the Machines page")
+                          help="take what paired machines sealed for this one, and seal this machine's keys "
+                               "for them (default is a dry run)")
     sync_cmd.add_argument("--from", dest="from_peer", default="", metavar="HOST",
-                          help="only this peer, rather than every one on the tailnet")
-    sync_cmd.add_argument("--conflict", default="newest",
-                          choices=["newest", "local-wins", "remote-wins", "fail"],
-                          help="what to do when both sides hold a value and they differ")
+                          help="only this machine, rather than every one on the network")
     sync_cmd.add_argument("--backfill-meta", dest="backfill_meta", action="store_true",
-                          help="stamp keys carrying no timestamp, which are frozen out "
-                               "of sync in both directions until they have one")
+                          help="date keys carrying no timestamp: a paired machine's value never replaces "
+                               "one this machine cannot date")
     sync_cmd.add_argument("--status", action="store_true",
                           help="which machines have which keys, and when keys last moved; "
                                "names and counts only, nothing is opened or changed")
     sync_cmd.add_argument("--progress", action="store_true",
                           help="with --status: say on stderr, one JSON line each, which machines are "
                                "being asked and when each answers")
-    sync_cmd.add_argument("--push-missing", dest="push_missing", action="store_true",
-                          help="seed peers with keys they are entirely missing; never "
-                               "overwrites a value a peer already holds")
-    sync_cmd.add_argument("--retry-pending", dest="retry_pending", action="store_true",
-                          help="resend keys that did not reach every peer last time")
     sync_cmd.add_argument("--maintenance", action="store_true",
-                          help="backfill, retry, pull and push-missing in one pass, "
-                               "then report; for a periodic job")
+                          help="date undated keys and exchange in one pass; for a periodic job")
+    # How the plaintext sync was steered, before keys travelled only sealed to paired machines (2026-11-29).
+    # Accepted and ignored: a collector installed before then still passes them.
+    sync_cmd.add_argument("--repair", action="store_true", help=argparse.SUPPRESS)
+    sync_cmd.add_argument("--no-adopt", dest="no_adopt", action="store_true", help=argparse.SUPPRESS)
+    sync_cmd.add_argument("--conflict", default="newest", help=argparse.SUPPRESS)
+    sync_cmd.add_argument("--push-missing", dest="push_missing", action="store_true", help=argparse.SUPPRESS)
+    sync_cmd.add_argument("--retry-pending", dest="retry_pending", action="store_true", help=argparse.SUPPRESS)
     sync_cmd.add_argument("--json", action="store_true")
     sync_cmd.set_defaults(func=cmd_sync)
 
@@ -10464,7 +10266,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard_cmd.add_argument("--clear", action="store_true", help="unguard this key")
     guard_cmd.set_defaults(func=cmd_guard)
 
-    pair_cmd = subs.add_parser("pair", help="pair with another of your machines, so guarded keys travel sealed and stay guarded")
+    pair_cmd = subs.add_parser("pair", help="pair with another of your machines: keys travel only between paired machines, sealed to each")
     pair_cmd.add_argument("action", choices=["code", "add", "list", "remove"])
     pair_cmd.add_argument("code", nargs="?", default="", metavar="CODE")
     pair_cmd.add_argument("--fingerprint", default="", help="the other machine's fingerprint, as it shows it")

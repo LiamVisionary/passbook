@@ -805,48 +805,41 @@ arrives with no window open. The token is read like any other key (recorded as
 
 ## Fleet replication
 
-Machines on the same tailnet keep one store between them. Dry by default: it
-shows its working before it moves anything.
+Your machines keep one store between them, and a key leaves a machine only **sealed to a machine you paired**.
+Pair two machines once, on the Devices page (one press on each, and the same four words on both screens) or with
+`passbook pair`. From then on every key whose reach lets it leave travels between them, inside an envelope
+encrypted to the other machine's key and signed by this one's. A guarded key arrives guarded.
 
 ```bash
-passbook sync                    # what would move, and where from
-passbook sync --apply            # actually pull it
-passbook sync --maintenance      # backfill, retry, pull and seed in one pass
+passbook sync                    # what would arrive from your paired machines
+passbook sync --apply            # take it, and seal this machine's keys for them
+passbook sync --status           # which machine has which keys (names and counts)
 ```
 
-**Newest wins, per key** — but not always what you want, so:
+A machine that is not paired receives nothing and nothing is taken from it. Being on the same tailnet, or
+answering on the same port, is not pairing.
 
-| | |
-|---|---|
-| `--conflict local-wins` | never overwrite a value this machine has, while you work out why a peer disagrees |
-| `--conflict remote-wins` | take the peer's copy, for a deliberate one-way seed |
-| `--conflict fail` | change nothing and name every disagreement |
-| `--from HOST` | one named peer instead of all of them |
-| `--backfill-meta` | stamp keys carrying no timestamp |
-| `--push-missing` | seed a peer with keys it genuinely lacks |
-| `--retry-pending` | resend what did not arrive last time |
+**What carries the envelopes is not trusted.** Each machine's collector serves the envelopes sealed for its
+paired machines, and the names of the keys it holds. Anything on the network may read that and learns which
+machines talk and what the keys are called.
 
-No conflict policy overrides the two refusals. A peer's `hive-sealed:` blob is
-encrypted under *that* machine's key and is refused whatever you ask for, and a
-local value the vault will not open is never overwritten — neither is a
-conflict, they are cases with nothing to compare.
+**The rules a key is taken by.** The newer value wins, by the sender's own stamp. An identical value is never
+rewritten. A value here with no recorded age is left alone, not assumed old; a pass dates it so it takes part in
+the next one (`--backfill-meta`, part of `--maintenance`). A key removed here is not brought back. A stamp from
+the future is refused. An old envelope offered again is refused.
 
-**A key with no timestamp is stranded in both directions.** `plan_pull` reads
-its age as zero and will not overwrite it; serving it offers `updatedAt: 0` so
-no peer adopts it either. It sits on whichever machine wrote it and diverges
-the moment anyone edits it elsewhere. `--backfill-meta` stamps those, and runs
-first so they take part in the same pass.
+**It needs the vault.** The keys that open an envelope are sealed under the vault, so a machine exchanges keys
+while it is signed in. Locked, it keeps serving the last envelopes it sealed and takes nothing.
 
-**Seeding refuses to guess.** A key missing from a peer's payload is not
-necessarily one the peer lacks: a machine whose vault is shut serves exactly
-what it can read and leaves the rest out. So a peer has to *say* it withheld
-nothing before anything is sent to it; one that cannot say is sent nothing. An
-absent key is a gap the next pass fills. An overwrite is not undoable.
+**A new key reaches the others at their next pass**, which each machine runs every ten minutes, or at once with
+**Sync now** on the Devices page.
 
-That is not hypothetical. This machine's own collector was serving 18 of 305
-keys to the fleet — it had lost its credentials and nobody could tell from the
-outside — and a blind push would have re-sent the other 286 over keys the peers
-already had.
+Until 1.10.37 every key without a guard travelled another way: in plaintext, over http, to any machine on the
+tailnet that accepted a connection on a collector port, and back from any of them, with the offered timestamp
+believed. One device on the tailnet could read every such key and plant its own. That path is gone, with the
+flags that steered it (`--conflict`, `--push-missing`, `--retry-pending`, `--repair`), which are still accepted
+and do nothing. On a machine that runs HivemindOS, its collector stops serving and accepting plaintext once
+PassBook 1.10.37 has run there. **Every machine has to be updated for the old path to be closed on it.**
 
 ---
 

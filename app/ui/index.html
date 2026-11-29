@@ -3143,7 +3143,6 @@ Use the copy button to put it on the clipboard."
     const all = report?.keys || [];
     const names = all.length > 3 ? `${all.slice(0, 2).join(", ")} and ${all.length - 2} more` : all.join(", ");
     const are = all.length > 1 ? "are" : "is";
-    const missed = [...problem.matchAll(/not sent to (\S+) \(([^)]*)\)/g)];
     const services = out.match(/^(\S+) is also on (\d+) service/m);
     if (services) {
       // Changing a value here does not reach a Worker or a CI secret that holds a copy of it.
@@ -3151,19 +3150,18 @@ Use the copy button to put it on the clipboard."
       saySending(""); paint();
       return;
     }
-    if (missed.length) {
-      return saySending(`${names || "It"} ${are} saved on this device. Not on ${missed.map((m) => m[1]).join(", ")} yet (${missed[0][2]}); PassBook will keep trying.`, { bad: true });
+    const stays = out.match(/^kept on this machine by its reach: (.+)$/m);
+    if (stays) {
+      return saySending(`${stays[1]} ${stays[1].includes(",") ? "stay" : "stays"} on this device: its reach does not let it travel.`);
     }
-    if (/not sent to any other machine/.test(problem)) {
-      return saySending(`${names || "It"} ${are} saved on this device. No other device could be reached, so nothing has been sent yet.`, { bad: true });
-    }
-    // It was written here, and then the sending ended badly in some way this does not have words for.
+    // It was written here, and then sealing it for the paired devices ended badly in some way this has no words for.
     if (report?.ok === false) {
-      return saySending(`${names || "It"} ${are} saved on this device, but the sending to your other devices did not finish. They will pick it up the next time they exchange keys.`, { bad: true });
+      return saySending(`${names || "It"} ${are} saved on this device, but sealing it for your paired devices did not finish. They will take it the next time they exchange keys.`, { bad: true });
     }
-    const sent = out.match(/^sent to (\d+) machine/m);
+    // Nothing is sent from here any more: the key is sealed for each paired device, which takes it at its next pass.
+    const sealed = out.match(/^sealed for (\d+) paired machine/m);
     if (!waited) return saySending("");
-    saySending(sent ? `Sent to ${sent[1] === "1" ? "your other device" : `your ${sent[1]} other devices`}.` : "Saved on this device.");
+    saySending(sealed ? `Sealed for ${sealed[1] === "1" ? "your paired device" : `your ${sealed[1]} paired devices`}. ${sealed[1] === "1" ? "It takes" : "They take"} it at the next sync.` : "Saved on this device.");
     sending.timer = setTimeout(() => saySending(""), 4000);
   }
 
@@ -4127,10 +4125,12 @@ Use the copy button to put it on the clipboard."
   /** Seconds since the epoch as "5m ago", or what to say when it never happened. */
   const sinceEpoch = (when, never) => (when ? ago(new Date(when * 1000).toISOString()) : never);
 
-  // ── pairing devices, for guarded keys ──────────────────────────────────
+  // ── pairing devices ────────────────────────────────────────────────────
   //
-  // A guarded key never travels as a plain key. Between two paired devices it goes sealed to the other device's
-  // own key and arrives guarded the same way (passbook_guardsync). Pairing was two commands on each device with a
+  // No key travels as plaintext, and none travels to a device that is not paired (2026-11-29: before that, a key
+  // with no guard went in plaintext to any machine on the network that answered a collector port). Between two
+  // paired devices every key goes sealed to the other device's own key, and a guarded one arrives guarded the
+  // same way (passbook_guardsync). Pairing was two commands on each device with a
   // code and a fingerprint typed across; Liam, 2026-11-28: "most users wont want to use command line". So each
   // device's card comes with the sync check, Pair is one press, and both screens show the same four words, which
   // is how a person knows the other end is theirs. The other device then shows "asks to pair" with those words.
@@ -4152,19 +4152,19 @@ Use the copy button to put it on the clipboard."
   function pairBlock(r) {
     const p = r.pairing, me = syncView.data?.pairing;
     if (!r.reachable || !me?.ready || p?.self) return "";
-    if (!p) return `<div class="note flat">Its PassBook cannot pair yet. Update PassBook on ${esc(deviceName(r.host))} to send guarded keys between the two.</div>`;
+    if (!p) return `<div class="note flat">Its PassBook cannot pair yet. Update PassBook on ${esc(deviceName(r.host))}: keys only travel between paired devices.</div>`;
     const there = esc(deviceName(r.host)), host = esc(r.host);
     if (p.pairedHere && p.pairedThere) return `<div class="pairline"><span class="tag on">Paired</span>
-      <span class="note flat">Guarded keys go to it sealed, and stay guarded there.</span>
+      <span class="note flat">Keys travel between the two, sealed to each device. A guarded key stays guarded there.</span>
       <button class="act" data-pair-remove="${host}" ${pairView.busy ? "disabled" : ""}>Unpair</button></div>`;
     if (p.pairedHere) return `<div class="pairask"><strong>Waiting for ${there} to confirm</strong>
       <div class="note flat">Open PassBook on ${there} and go to Devices. It asks to pair and shows these same words:</div>${pairWords(p)}</div>`;
     if (pairView.host !== r.host) return p.asksMe
       ? `<div class="pairask"><strong>${there} asks to pair with this device</strong>
-          <div class="note flat">Paired, guarded keys travel between the two sealed, and stay guarded on both. ${there} shows these words:</div>
+          <div class="note flat">Paired, keys travel between the two sealed to each device, and a guarded key stays guarded on both. ${there} shows these words:</div>
           ${pairWords(p)}
           <div class="pairline"><button class="act primary" data-pair-open="${host}">Confirm</button></div></div>`
-      : `<div class="pairask"><div class="pairline" style="margin-top:0"><span class="note flat">Not paired. Guarded keys stay on this device until it is paired with ${there}.</span>
+      : `<div class="pairask"><div class="pairline" style="margin-top:0"><span class="note flat">Not paired. No key travels between this device and ${there} until they are.</span>
           <button class="act" data-pair-open="${host}">Pair</button></div>
           <div class="note flat">The two of you show these words for each other:</div>${pairWords(p)}</div>`;
     const passkey = rootPasskey();
@@ -4183,7 +4183,7 @@ Use the copy button to put it on the clipboard."
     </div>`;
   }
 
-  /** Pair with the device on row `host`, by password or passkey; then send its guarded keys at once. */
+  /** Pair with the device on row `host`, by password or passkey; then seal this device's keys for it at once. */
   async function pairWith(host, how) {
     const r = (syncView.data?.devices || []).find((row) => row.host === host), p = r?.pairing;
     if (!p) return;
@@ -4209,7 +4209,7 @@ Use the copy button to put it on the clipboard."
       }
       pairView = { host: "", busy: false, error: "" };
       syncView.said = `Paired with ${deviceName(host)}.${p.pairedThere ? "" : " Confirm on it too."}`;
-      // Seal its guarded keys for it now rather than at the next ten-minute pass.
+      // Seal this device's keys for it now rather than at the next ten-minute pass.
       try { syncView.data = await invoke("sync_now"); } catch { await loadSync(true); }
     } catch (e) {
       pairView = { host, busy: false, error: how === "passkey" ? passkeyReason(e, started, "Confirming with Touch ID") : balanceError(e) };
@@ -4223,7 +4223,7 @@ Use the copy button to put it on the clipboard."
     pairView = { host: "", busy: true, error: "" }; paint();
     try {
       await invoke("pair_remove", { fingerprint: p.fingerprint });
-      syncView.said = `Unpaired from ${deviceName(host)}. Guarded keys it already has stay there; rotate any that matter.`;
+      syncView.said = `Unpaired from ${deviceName(host)}. Keys it already has stay there; rotate any that matter.`;
     } catch (e) { syncView.error = balanceError(e); }
     pairView = { host: "", busy: false, error: "" };
     await loadSync(true); paint();
@@ -4251,7 +4251,10 @@ Use the copy button to put it on the clipboard."
         ...(r.heldBack.length ? [`holds ${r.heldBack.length} it cannot hand over yet`] : []),
         ...((r.guardedThere || []).length ? [`keeps ${r.guardedThere.length} guarded`] : []),
       ];
-      const tag = !r.reachable ? ["off", "Not answering"] : r.missingThere.length || r.missingHere.length || r.heldBack.length ? ["", "Catching up"] : ["on", "In step"];
+      // A device that is not paired both ways receives nothing, so it is not "catching up": nothing is on its way.
+      const paired = !!(r.pairing && r.pairing.pairedHere && r.pairing.pairedThere);
+      const tag = !r.reachable ? ["off", "Not answering"] : !paired && !r.pairing?.self ? ["", "Not paired"]
+        : r.missingThere.length || r.missingHere.length || r.heldBack.length ? ["", "Catching up"] : ["on", "In step"];
       const detail = r.missingThere.length || r.missingHere.length || r.heldBack.length || (r.guardedThere || []).length;
       return `<div class="row top">
         <span class="statustile ${!r.reachable ? "warn" : detail ? "plain" : "good"} sm">${icon("monitor")}</span>
@@ -4278,7 +4281,7 @@ Use the copy button to put it on the clipboard."
             ? `<span data-syncnote="Keys exchanged. ">Keys exchanged. ${esc(syncProgressNote())}</span>`
             : v.busy && v.progress ? `<span data-syncnote="Checking again: ">Checking again: ${esc(syncProgressNote())}</span>`
             : esc(v.working ? "Exchanging keys with the other devices\u2026"
-              : v.said || `Checked ${sinceEpoch(d.checkedAt, "just now")}. Devices exchange keys by themselves every ten minutes.`)}</div></div>
+              : v.said || `Checked ${sinceEpoch(d.checkedAt, "just now")}. Paired devices exchange keys by themselves every ten minutes.`)}</div></div>
         <button class="act" data-sync-check="1" ${v.busy || v.working ? "disabled" : ""}>${v.busy ? "Checking…" : "Check again"}</button>
         <button class="act primary" data-sync-now="1" ${v.busy || v.working ? "disabled" : ""}>${v.working ? "Syncing…" : "Sync now"}</button>
       </div>

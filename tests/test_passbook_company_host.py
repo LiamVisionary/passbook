@@ -152,30 +152,21 @@ def test_a_new_key_is_not_sent_to_a_company_host(tmp_path, monkeypatch, collecto
     assert _cli(tmp_path, monkeypatch, "add", "WALLET_PRIVATE_KEY=0xsecret") == 0
 
     assert server.posts() == [], "a value went to a computer that keeps only shared keys"
-    assert server.gets("/health"), "the peer's /health was never read"
     # Nothing queued for it either: it is not asleep, it is not a target.
     assert sync.read_pending(tmp_path) == {}
     assert "0xsecret" not in capsys.readouterr().out
 
 
-def test_an_ordinary_peer_still_gets_the_new_key(tmp_path, monkeypatch, collector):
-    server = collector(ORDINARY_HEALTH)
+@pytest.mark.parametrize("health", [ORDINARY_HEALTH, None])
+def test_no_machine_is_posted_a_new_key_in_plaintext(tmp_path, monkeypatch, collector, health):
+    """Not a company host, not an ordinary collector, not something that merely holds the port open (2026-11-29):
+    a new key is sealed for the machines paired with this one, by the broker, and posted to nobody."""
+    server = collector(health)
+    monkeypatch.delenv("PASSBOOK_FLEET", raising=False)
 
     assert _cli(tmp_path, monkeypatch, "add", "SHARED_TOKEN=fresh") == 0
 
-    posts = server.posts()
-    assert [path for path, _ in posts] == ["/env"]
-    assert json.loads(posts[0][1])["entries"] == {"SHARED_TOKEN": "fresh"}
-
-
-def test_a_peer_whose_health_does_not_answer_is_treated_as_before(tmp_path, monkeypatch, collector):
-    """An older collector, or one whose /health is not there: replication keeps
-    working as it did. Only a peer that SAYS it is a company host is skipped."""
-    server = collector(None)
-
-    assert _cli(tmp_path, monkeypatch, "add", "SHARED_TOKEN=fresh") == 0
-
-    assert [path for path, _ in server.posts()] == ["/env"]
+    assert server.posts() == [] and server.requests == [], "the tailnet was not asked or told anything"
 
 
 def test_push_itself_refuses_a_company_host(collector):
@@ -246,11 +237,11 @@ def test_sync_json_names_company_hosts_beside_the_peers_it_used(tmp_path, monkey
         fleet._STATUS_CACHE = None
         fleet._COMPANY_HOSTS_SEEN = []
 
-    assert fetched == ["laptop"] and pushed == ["laptop"]
+    assert fetched == ["laptop"] and pushed == [], "nothing is posted in plaintext, to an ordinary machine either"
     assert answer["peers"] == ["laptop"]
     assert answer["companyHosts"] == ["rented"]
     assert answer["unreachable"] == []
-    assert answer["wouldSeed"] == {"laptop": ["MINE"]}
+    assert answer["wouldSeed"] == {}
     # The old debt to the company host is gone rather than retried.
     assert answer["stillOwed"] == {}
 
@@ -268,8 +259,9 @@ def test_an_old_debt_to_a_company_host_is_dropped_not_kept_for_ever(
     assert sync.read_pending(tmp_path)["OWED"]["owed"] == ["laptop", "rented"], \
         "a dry run changes nothing"
 
+    # What the old sync owed any machine it owed in plaintext: none of it is sent, so none of it is owed.
     assert _cli(tmp_path, monkeypatch, "sync", "--apply", "--retry-pending") == 0
-    assert sync.read_pending(tmp_path)["OWED"]["owed"] == ["laptop"]
+    assert sync.read_pending(tmp_path) == {}
     assert server.posts() == []
 
 

@@ -817,12 +817,49 @@ DEFAULT_SESSION_SECONDS = SESSION_FOREVER
 FOREVER_WORDS = frozenset({"always", "forever", "never", "none", "0", "no-expiry"})
 
 
+def _ledger_key(dek: bytes) -> bytes:
+    """The key this service vouches for the access record with (passbook_stamp, "a head only the signed-in
+    service can write"). Derived from the vault's data key, so it exists only here and only while signed in."""
+    import hashlib
+    import hmac as _hmac
+
+    return _hmac.new(bytes(dek), b"passbook/v2/ledger-head", hashlib.sha256).digest()
+
+
+def _vouch_for_the_record(dek: bytes | None, root: Path | None) -> None:
+    """Start, or stop, vouching for the access record as the machine store's vault opens and shuts.
+
+    Before it starts, the head left by the last sign-in is checked against the record as it is now: that is
+    the one moment a record cut or rewritten while nobody was signed in can be seen, because the next row this
+    service writes replaces the head. What is found is written into the record itself.
+    """
+    try:
+        import hashlib
+        import hmac as _hmac
+        import passbook_stamp
+
+        if dek is None:
+            passbook_stamp.set_head_signer(None)
+            return
+        key = _ledger_key(dek)
+        passbook_stamp.set_head_signer(
+            lambda proof_hash: _hmac.new(key, str(proof_hash).encode("utf-8"), hashlib.sha256).hexdigest())
+        found = passbook_stamp.verify_head(root=root)
+        if found.get("state") == "altered":
+            _record("denied", ["*"], app="passbook-record", granted=False,
+                    reason=f"the access record failed its check at sign-in: {found['detail']}"[:200], root=root)
+    except Exception:  # noqa: BLE001 — a sign-in never fails over the record's bookkeeping
+        pass
+
+
 def _forget_dek(workspace: str = "") -> bool:
     """Drop one workspace's key, or every one. True if anything was held.
 
     Overwrites the bytes we are allowed to overwrite before dropping them.
     """
     names = [workspace] if workspace else list(_VAULT_STATE)
+    if passbook.ROOT_WORKSPACE_ID in names and passbook.ROOT_WORKSPACE_ID in _VAULT_STATE:
+        _vouch_for_the_record(None, None)
     dropped = False
     for name in names:
         session = _VAULT_STATE.pop(name, None)
@@ -1080,6 +1117,8 @@ def _signin(payload: Mapping[str, Any], root: Path | None,
             # somebody signed in again.
             "asked": seconds,
         }
+    if workspace == passbook.ROOT_WORKSPACE_ID:
+        _vouch_for_the_record(dek, root)
     _refresh_standing(workspace, root)
     span = access.describe_duration(seconds) if seconds else "until it is locked"
     _record("signin", ["*"], app=str(payload.get("app") or "passbook"), granted=True,
@@ -2244,6 +2283,51 @@ def _gs_guarded_here(root: Path | None) -> tuple[dict[str, Any], dict[str, float
     return guards, changes, travels
 
 
+def _gs_plain_here(root: Path | None, guards: Mapping[str, Any]) -> list[str]:
+    """The keys in this machine's store that have no guard and whose reach lets them leave.
+
+    They travel in the same sealed envelope as the guarded ones, as items with no guard, and by no other road:
+    until 2026-11-29 they went in plaintext to any machine on the tailnet that answered a collector port.
+    """
+    import passbook_guardsync as gs
+    import passbook_sync
+
+    policy = read_policy(root)
+    _source, store = _gs_place(root)
+    plain = []
+    for key in sorted(passbook._key_names_on_disk(store)):
+        if key in guards or passbook_sync.is_local_only(key) or not gs.link_key(key):
+            continue
+        if access.scope_for(key, policy).get("scope", access.DEFAULT_SCOPE) == "tailnet":
+            plain.append(key)
+    return plain
+
+
+def _gs_write_plain(values: Mapping[str, str], local: Mapping[str, str], root: Path | None) -> None:
+    """Take plain keys from a paired machine: sealed at rest like any value written here.
+
+    PassBook's own records of where keys are pushed and noted are the exception twice over: they are never
+    sealed (the command line that keeps them cannot sign in), and a newer copy is merged with this machine's,
+    never swapped for it, so a target attached here since is not dropped (passbook_services.merge).
+    """
+    import passbook_services as services
+    import passbook_vault
+
+    readable, sealed = {}, {}
+    for name, value in values.items():
+        if name in services.METADATA_KEYS or name in passbook_vault.NEVER_SEALED:
+            merged = services.merge_text(name, local.get(name), value) if name in services.METADATA_KEYS else value
+            readable[name] = merged if isinstance(merged, str) and merged else value
+        else:
+            sealed[name] = value
+    if readable:
+        source, _ = _gs_place(root)
+        passbook.set_values(readable, overwrite=True, exact=True,
+                            workspace_id=passbook.ROOT_WORKSPACE_ID, environ=source)
+    if sealed:
+        _gs_write_sealed(sealed, root)
+
+
 def _guardsync(payload: Mapping[str, Any], root: Path | None,
                caller: Mapping[str, Any] | None) -> dict[str, Any]:
     import passbook_guardsync as gs
@@ -2293,9 +2377,10 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             # The other machine is asked to pair back: its window shows the request with the same words.
             _gs_publish(root, device, peers, ask=code["fingerprint"])
             guards, _changes, travels = _gs_guarded_here(root)
-            sending = sorted(key for key in guards if travels.get(key))
+            sending = sorted({*(key for key in guards if travels.get(key)), *_gs_plain_here(root, guards)})
             _record("link", sending or ["*"], app="passbook-guardsync", granted=True,
-                    reason=f"paired {code['fingerprint']} ({code['name'] or 'unnamed'}) for guarded keys", root=root)
+                    reason=f"paired {code['fingerprint']} ({code['name'] or 'unnamed'}): keys travel to it sealed",
+                    root=root)
             return {"ok": True, "fingerprint": code["fingerprint"], "name": code["name"], "sending": sending}
 
         if step == "peers":
@@ -2326,11 +2411,12 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             if device is None or not peers:
                 return {"ok": True, "sealedFor": 0, **({"note": why} if why else {})}
             guards, changes, travels = _gs_guarded_here(root)
-            wanted = sorted(key for key in guards if travels.get(key))
+            plain = _gs_plain_here(root, guards)
+            wanted = sorted({*(key for key in guards if travels.get(key)), *plain})
             values = _resolve_values(wanted, workspace=passbook.ROOT_WORKSPACE_ID, root=root, app="passbook-guardsync")
             _source, store = _gs_place(root)
             items, cleared = gs.bundle_items(guards=guards, guard_changes=changes, values=values,
-                                             stamps=passbook_sync.read_meta(store), travels=travels)
+                                             stamps=passbook_sync.read_meta(store), travels=travels, plain=plain)
             secret = _resolve_values([gs.DEVICE_KEY], workspace=passbook.ROOT_WORKSPACE_ID, root=root,
                                      app="passbook-guardsync", guardsync=True).get(gs.DEVICE_KEY, "")
             before = _gs_read_outbox(root)
@@ -2386,7 +2472,7 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
                 if plan["guard"] or plan["clear"]:
                     access.write_policy(policy, root)
                 if plan["values"]:
-                    _gs_write_sealed({key: value for key, (value, _at) in plan["values"].items()}, root)
+                    _gs_write_plain({key: value for key, (value, _at) in plan["values"].items()}, local, root)
                     for key, (_value, at) in plan["values"].items():
                         passbook_sync.touch_meta(store, [key], when=at)
                 peers = [{**row, "lastIssued": peer["issued"], "lastRules": gs.RULES} if row["did"] == peer["did"] else row
@@ -2553,6 +2639,13 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _spawn(payload, root, caller)
     if operation == "proxy":
         return _proxy(payload, root, caller)
+    if operation == "ledger":
+        # Is the access record still the one this service wrote? Names nothing; needs the key held here.
+        import passbook_stamp
+
+        found = passbook_stamp.verify_head(root=root)
+        return {"ok": True, "state": found.get("state", ""), "detail": found.get("detail", ""),
+                "intact": bool(found.get("ok"))}
     if operation == "grants":
         return {"ok": True, "grants": live_grants(), "reads": reads_mode(read_policy(root)),
                 "hardened": dict(_HARDENED)}
@@ -2810,6 +2903,13 @@ def serve(*, root: Path | None = None, ready: threading.Event | None = None,
         _HARDENED = {"ok": False, "how": "not installed",
                      "why": "process hardening is not installed on this machine"}
 
+    try:
+        # For this machine's collector: keys here travel sealed to paired machines only (passbook_sync).
+        import passbook_sync
+
+        passbook_sync.mark_paired_only(store_root(root))
+    except Exception:  # noqa: BLE001 — the door opens whether or not the note was written
+        pass
     server = _listen(root)
 
     pid_path(root).write_text(str(os.getpid()), encoding="utf-8")

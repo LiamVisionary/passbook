@@ -223,13 +223,16 @@ def test_two_machines_pair_and_a_guarded_key_arrives_sealed_and_guarded(two):
     access.set_guard("DEPLOY_TOKEN", policy, commands=["wrangler *"], now=time.time() - 10)
     access.write_policy(policy)
     sealed = ask("a", step="seal")
-    assert sealed["ok"] and sealed["sealedFor"] == 1 and sealed["keys"] == ["DEPLOY_TOKEN"]
+    # PLAIN has no guard: it travels in the same envelope, as a plain key (2026-11-29).
+    assert sealed["ok"] and sealed["sealedFor"] == 1 and sealed["keys"] == ["DEPLOY_TOKEN", "PLAIN"]
     outbox = json.loads((home_a / gs.OUTBOX_FILENAME).read_text())["for"]
     envelope = outbox[code_b["fingerprint"]]
     assert "deploy-secret" not in json.dumps(outbox)
 
     took = ask("b", step="receive", envelopes=[envelope])
     assert took["ok"] and took["written"] == ["DEPLOY_TOKEN"] and took["guarded"] == ["DEPLOY_TOKEN"]
+    # B has its own PLAIN and no record of when it was written, so A's copy does not replace it.
+    assert took["kept"]["PLAIN"] == "this machine's copy has no recorded age"
     home_b = at("b")
     raw_b = passbook.parse_env_text((home_b / ".env").read_text())
     assert vault.is_sealed(raw_b["DEPLOY_TOKEN"]), "sealed at rest on the machine it reached"
@@ -271,6 +274,95 @@ def test_two_machines_pair_and_a_guarded_key_arrives_sealed_and_guarded(two):
 
 
 @broker_marker()
+@broker_marker()
+def test_a_key_with_no_guard_travels_sealed_to_a_paired_machine_and_to_nothing_else(two):
+    """Every key that leaves, not only the guarded ones (2026-11-29). A key with no guard used to be posted in
+    plaintext, over http, to any machine on the tailnet that answered a collector port, and read back from any
+    of them. It is an item in the paired machine's envelope now: sealed in transit, sealed at rest where it
+    lands, with no guard put on it, and taken by the rules plain sync kept."""
+    import passbook
+    import passbook_access as access
+    import passbook_broker
+    import passbook_sync
+    import passbook_vault as vault
+
+    at, ask = two
+    code_a, code_b = ask("a", step="code", name="a"), ask("b", step="code", name="b")
+    assert ask("a", step="pair", code=code_b["code"], fingerprint=code_b["fingerprint"], password=PASSWORD)["ok"]
+    assert ask("b", step="pair", code=code_a["code"], fingerprint=code_a["fingerprint"], password=PASSWORD)["ok"]
+
+    home_a = at("a")
+    assert passbook_broker.seal_values({"API_TOKEN": "token-from-a", "STAYS_HOME": "never-leaves"}).get("ok")
+    passbook_sync.touch_meta(home_a / ".env", ["API_TOKEN", "STAYS_HOME"], when=time.time() - 60)
+    policy = access.read_policy()
+    access.set_scope("STAYS_HOME", "machine", policy)
+    access.write_policy(policy)
+    sealed = ask("a", step="seal")
+    assert "API_TOKEN" in sealed["keys"] and "STAYS_HOME" not in sealed["keys"], "a key's reach still decides"
+    outbox = json.loads((home_a / gs.OUTBOX_FILENAME).read_text())
+    assert "token-from-a" not in json.dumps(outbox), "what a collector serves is ciphertext"
+    envelope = outbox["for"][code_b["fingerprint"]]
+
+    took = ask("b", step="receive", envelopes=[envelope])
+    assert took["ok"] and "API_TOKEN" in took["written"] and took["guarded"] == []
+    home_b = at("b")
+    raw_b = passbook.parse_env_text((home_b / ".env").read_text())
+    assert vault.is_sealed(raw_b["API_TOKEN"]), "sealed at rest on the machine it reached"
+    assert "STAYS_HOME" not in raw_b
+    assert "API_TOKEN" not in access.read_guards(access.read_policy()), "no guard is invented for it"
+    assert (passbook_broker.request_through_broker(["API_TOKEN"], app="test") or {}).get("API_TOKEN") == "token-from-a"
+
+    # A machine that is not paired gets nothing it can open, and what it sends is not taken.
+    stranger, stranger_code = _machine("stranger")
+    with pytest.raises(gs.GuardSyncError):
+        gs.open_bundle(envelope, stranger, [{"did": code_a["code"], "seal": "", "fingerprint": "", "lastIssued": 0}])
+    forged = gs.seal_bundle(stranger, {"did": gs.read_pairing_code(code_b["code"])["did"],
+                                       "seal": gs.link._b64(gs.read_pairing_code(code_b["code"])["seal_public"])},
+                            {"API_TOKEN": {"value": "planted", "updatedAt": time.time()}}, {}, issued=time.time())
+    refused = ask("b", step="receive", envelopes=[forged])
+    assert refused["refused"] == ["from a machine not paired here"] and refused["written"] == []
+    assert (passbook_broker.request_through_broker(["API_TOKEN"], app="test") or {}).get("API_TOKEN") == "token-from-a"
+
+
+def test_a_plain_key_is_taken_by_the_rules_plain_sync_kept():
+    now = 10_000.0
+    body = {"items": {
+        "FRESH": {"value": "new", "updatedAt": 900.0},
+        "SAME": {"value": "same", "updatedAt": 900.0},
+        "OLDER": {"value": "theirs", "updatedAt": 100.0},
+        "NEWER": {"value": "theirs", "updatedAt": 900.0},
+        "UNDATED_HERE": {"value": "theirs", "updatedAt": 900.0},
+        "REMOVED_HERE": {"value": "theirs", "updatedAt": 900.0},
+        "FROM_THE_FUTURE": {"value": "theirs", "updatedAt": now + 10 * gs.SKEW_SECONDS},
+        "A_BLOB": {"value": "hive-sealed:v2:abc", "updatedAt": 900.0},
+        "GUARDED_HERE": {"value": "theirs", "updatedAt": 900.0},
+    }}
+    plan = gs.plan_apply(
+        body, now=now,
+        local={"SAME": "same", "OLDER": "mine", "NEWER": "mine", "UNDATED_HERE": "mine", "GUARDED_HERE": "mine"},
+        stamps={"SAME": 500.0, "OLDER": 500.0, "NEWER": 500.0, "REMOVED_HERE": 500.0, "GUARDED_HERE": 500.0},
+        guards={"GUARDED_HERE": {"commands": ["wrangler *"]}}, guard_changes={"GUARDED_HERE": 400.0})
+    assert plan["values"] == {"FRESH": ("new", 900.0), "NEWER": ("theirs", 900.0), "GUARDED_HERE": ("theirs", 900.0)}
+    assert plan["guard"] == {} and plan["clear"] == {}, "a plain item decides nothing about a guard"
+    assert plan["kept"] == {
+        "OLDER": "this machine's copy is as new or newer",
+        "UNDATED_HERE": "this machine's copy has no recorded age",
+        "REMOVED_HERE": "removed here",
+        "FROM_THE_FUTURE": "value stamped in the future",
+        "A_BLOB": "no usable value",
+    }
+
+
+def test_what_is_sent_includes_each_plain_key_named_and_never_a_guarded_one_twice():
+    items, cleared = gs.bundle_items(
+        guards={"G": {"commands": ["wrangler *"]}}, guard_changes={"G": 5.0},
+        values={"G": "g", "P": "p", "EMPTY": "", "bad-name": "x"}, stamps={"G": 1.0, "P": 2.0},
+        travels={"G": True}, plain=["P", "G", "EMPTY", "bad-name", "ABSENT"])
+    assert items == {"G": {"value": "g", "updatedAt": 1.0, "guard": {"commands": ["wrangler *"]}, "guardAt": 5.0},
+                     "P": {"value": "p", "updatedAt": 2.0}}
+    assert cleared == {}
+
+
 def test_a_guard_sync_key_and_the_outbox_never_travel_as_plain_keys():
     import passbook_sync
 

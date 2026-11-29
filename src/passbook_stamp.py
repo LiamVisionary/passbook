@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
 import json
 import os
 import platform
@@ -404,6 +405,7 @@ def stamp(
         with open(path, "a", encoding="utf-8") as stream:
             stream.write(line + "\n")
         _tighten(path)
+        _vouch(path, row["proofHash"])
     if archived is not None:
         try:
             _pack_and_prune(path, kept=ARCHIVES_KEPT)
@@ -703,6 +705,110 @@ def verify_chain(*, root: Path | None = None) -> dict[str, Any]:
         if not breaks
         else f"{len(breaks)} break(s) — the ledger has been altered since it was written.",
     }
+
+
+# ── a head only the signed-in service can write ────────────────────────────
+#
+# The chain above proves that the rows on disk agree with each other. It cannot prove they are the rows that
+# were written: the hashes are plain SHA-256, so anything that can write the file can drop the newest rows, or
+# remove one from the middle and recompute every hash after it, and `verify_chain` passes (measured, 2026-11-29:
+# both, on a three-row ledger). SECURITY.md has always listed exactly that as something this project answers for.
+#
+# What a program running as the owner does not have is the vault's data key, which lives only in the signed-in
+# broker. So each time the broker writes a row it also writes the HEAD: the hash of that row, and a MAC over it
+# under a key derived from the data key. Every row's hash covers the row before it, so vouching for one hash
+# vouches for every row up to it. A ledger that no longer contains the vouched-for row, with the hashes leading
+# to it intact, has been cut or rewritten, and nothing without the key can make a head that says otherwise.
+#
+# What this does not catch, said plainly: putting back an OLDER ledger together with the head that went with it.
+# Both were genuine once. The running broker remembers the newest head it wrote and notices that swap, so it
+# takes restarting the broker, which locks the vault. Rows written by other processes after the broker's last
+# row are not covered until the broker writes again.
+
+HEAD_FILENAME = "access-head.json"
+
+# Set by a signed-in broker (passbook_broker): proofHash -> MAC, hex. None in every other process.
+_HEAD_SIGNER: Callable[[str], str] | None = None
+# The newest head this process wrote, by ledger path: what a swapped-in older head is compared against.
+_HEAD_WRITTEN: dict[str, str] = {}
+
+
+def set_head_signer(signer: Callable[[str], str] | None) -> None:
+    """Give this process the key that vouches for the ledger, or take it away. The broker's, at sign-in and lock."""
+    global _HEAD_SIGNER
+    _HEAD_SIGNER = signer
+    if signer is None:
+        _HEAD_WRITTEN.clear()
+
+
+def head_path(root: Path | None = None) -> Path:
+    path = proof_path(root)
+    return path.with_name(HEAD_FILENAME)
+
+
+def _vouch(path: Path, proof_hash: str) -> None:
+    """Write the head for the row just appended. Called under the ledger's lock; never fails the row."""
+    signer = _HEAD_SIGNER
+    if signer is None:
+        return
+    try:
+        target = path.with_name(HEAD_FILENAME)
+        text = json.dumps({"v": 1, "last": proof_hash, "at": _now(), "mac": signer(proof_hash)},
+                          separators=(",", ":")) + "\n"
+        handle = os.open(str(target) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(str(target) + ".tmp", target)
+        _HEAD_WRITTEN[str(path)] = proof_hash
+    except Exception:  # noqa: BLE001 — a head that will not write is a gap `verify_head` reports, not a lost row
+        pass
+
+
+def verify_head(*, root: Path | None = None) -> dict[str, Any]:
+    """Is the row the broker last vouched for still in the ledger, with the chain to it intact?
+
+    Only meaningful in the process that holds the key (`set_head_signer`); elsewhere it says it cannot check.
+    `state` is one of: `unchecked` (no key here), `none` (nothing vouched for yet), `ok`, or `altered`.
+    """
+    signer = _HEAD_SIGNER
+    if signer is None:
+        return {"ok": True, "state": "unchecked",
+                "detail": "Not checked against the signed-in service's record: the vault is locked."}
+    path = proof_path(root)
+    try:
+        head = json.loads(path.with_name(HEAD_FILENAME).read_text(encoding="utf-8"))
+        last, mac = str(head["last"]), str(head["mac"])
+    except FileNotFoundError:
+        if str(path) in _HEAD_WRITTEN:
+            return {"ok": False, "state": "altered",
+                    "detail": "The record's head, written by PassBook's service, has been removed."}
+        return {"ok": True, "state": "none", "detail": "PassBook's service has not written to the record since sign-in."}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"ok": False, "state": "altered", "detail": "The record's head is unreadable: it was changed outside PassBook."}
+    if not hmac.compare_digest(mac, signer(last)):
+        return {"ok": False, "state": "altered", "detail": "The record's head was not written by PassBook's service."}
+    remembered = _HEAD_WRITTEN.get(str(path))
+    if remembered and remembered != last:
+        return {"ok": False, "state": "altered",
+                "detail": "The record's head is older than the last one PassBook's service wrote: an earlier copy "
+                          "of the record was put back."}
+    chain = verify_chain(root=root)
+    segments = _archives(path) + ([path] if path.exists() else [])
+    found = False
+    for segment in segments:
+        try:
+            text = _segment_text(segment)
+        except (OSError, UnicodeDecodeError, EOFError):
+            continue
+        if f'"proofHash":"{last}"' in text:
+            found = True
+    if not found:
+        return {"ok": False, "state": "altered",
+                "detail": "Rows PassBook's service wrote are no longer in the record: it was cut or rewritten."}
+    if not chain["ok"]:
+        return {"ok": False, "state": "altered", "detail": chain["detail"]}
+    return {"ok": True, "state": "ok",
+            "detail": "The record still holds every row up to the last one PassBook's service wrote."}
 
 
 # ── the hook passbook calls ────────────────────────────────────────────────

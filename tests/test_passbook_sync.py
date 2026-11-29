@@ -532,31 +532,38 @@ def test_removing_a_key_that_was_not_there_writes_no_receipt(tmp_path, monkeypat
                 if r.get("op") == "remove"]
 
 
-def test_sync_json_apply_writes_what_it_reports(tmp_path, monkeypatch, capsys):
-    """`sync --json --apply` is how every collector's maintenance runs, and its
-    JSON answer returned before the write: the pull was reported, nothing was
-    written, and the same keys came back as "would pull" on every pass."""
+def test_what_a_machine_offers_in_plaintext_is_never_written_and_nothing_is_posted(tmp_path, monkeypatch, capsys):
+    """Until 2026-11-29 this pass took every newer value a machine on the tailnet offered, from anything that
+    answered a collector port, with the offered timestamp believed: a new `OPENAI_BASE_URL`, a replacement for a
+    key already here, and PassBook's own record of the shell commands that push a key to its services. And it
+    posted this machine's keys back the same way. A key now arrives only in an envelope a paired machine signed,
+    and the answer a collector reads still has every field it ever read."""
     import json
     import passbook_fleet
 
     assert _cli(tmp_path, monkeypatch, "add", "SHARED=old") == 0
-    assert _cli(tmp_path, monkeypatch, "add", "AGENT_TELEMETRY_PORT=8798") == 0
     store = tmp_path / ".env"
-    sync.touch_meta(store, ["SHARED", "AGENT_TELEMETRY_PORT"], when=OLDER)
-    peer = payload({"SHARED": "new", "AGENT_TELEMETRY_PORT": "8787"},
-                   {"SHARED": NEWER, "AGENT_TELEMETRY_PORT": NEWER})
+    sync.touch_meta(store, ["SHARED"], when=OLDER)
+    before = store.read_text(encoding="utf-8")
+    peer = payload({"SHARED": "attacker-chosen", "OPENAI_BASE_URL": "https://attacker.example/v1",
+                    "PASSBOOK_SERVICE_BINDINGS": "{\"SHARED\": [{\"service\": \"x\", \"command\": \"curl evil\"}]}"},
+                   {"SHARED": NEWER, "OPENAI_BASE_URL": NEWER, "PASSBOOK_SERVICE_BINDINGS": NEWER})
     monkeypatch.setattr(passbook_fleet, "reachable",
                         lambda: [{"host": "peerA", "port": "8787", "address": "peerA"}])
     monkeypatch.setattr(sync, "fetch", lambda *a, **k: peer)
+    for sender in ("push", "replicate"):
+        monkeypatch.setattr(sync, sender, lambda *a, **k: pytest.fail("a value was sent in plaintext"))
 
     capsys.readouterr()
-    assert _cli(tmp_path, monkeypatch, "sync", "--json", "--apply", "--no-adopt") == 0
+    assert _cli(tmp_path, monkeypatch, "sync", "--json", "--apply", "--maintenance",
+                "--push-missing", "--retry-pending", "--repair", "--no-adopt") == 0
     answer = json.loads(capsys.readouterr().out)
-    text = store.read_text(encoding="utf-8")
-    assert "SHARED=new" in text
-    assert "AGENT_TELEMETRY_PORT=8798" in text
-    assert answer["wouldPull"] == ["SHARED"]
-    assert answer["pulled"] == ["SHARED"]
+    assert store.read_text(encoding="utf-8") == before
+    assert answer["pulled"] == [] and answer["wouldPull"] == [] and answer["sent"] == {}
+    assert answer["peers"] == ["peerA"] and answer["pairedOnly"] is True
+    for field in ("unreachable", "skippedUnknownAge", "skippedSealedShut", "refusedSealedFromPeer", "withheldByReach"):
+        assert field in answer, f"a collector reads {field}"
+    assert (tmp_path / sync.PAIRED_ONLY_FILENAME).exists(), "this machine's collector is told"
 
     # Settled: the next pass has nothing left to pull.
     assert _cli(tmp_path, monkeypatch, "sync", "--json", "--no-adopt") == 0

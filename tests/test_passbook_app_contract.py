@@ -1630,7 +1630,7 @@ def test_a_repaint_waits_for_a_press_that_is_in_progress():
 
 
 def test_the_window_reads_how_the_sending_went_in_words_the_cli_still_says():
-    """`passbook://sent` carries what `add` printed, and the window picks four things out of it.
+    """`passbook://sent` carries what `add` printed, and the window picks three things out of it.
 
     They are sentences written for a terminal. Reworded there, the window would stop saying which machine
     a key did not reach, and nothing else would notice.
@@ -1640,9 +1640,8 @@ def test_the_window_reads_how_the_sending_went_in_words_the_cli_still_says():
     done = page[page.index("function sendingDone(report)"):]
     done = done[:done.index("\n  }\n")]
     said_and_read = [
-        ("""print(f"sent to {len(outcome['sent'])} machine(s): """, r"/^sent to (\d+) machine/m"),
-        ('print(f"  not sent to {host} ({why}); queued for', r"/not sent to (\S+) \(([^)]*)\)/g"),
-        ('print(f"not sent to any other machine: {where}. "', "/not sent to any other machine/"),
+        ("""print(f"sealed for {reached} paired machine{'' if reached == 1 else 's'}: " """.rstrip(), r"/^sealed for (\d+) paired machine/m"),
+        ('print(f"kept on this machine by its reach: {', r"/^kept on this machine by its reach: (.+)$/m"),
         (r'print(f"\n{key} is also on {len(items)} service(s):")', r"/^(\S+) is also on (\d+) service/m"),
     ]
     for said, read in said_and_read:

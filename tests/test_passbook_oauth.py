@@ -310,3 +310,51 @@ def test_removing_can_keep_the_keys(machine):
     keys = _connect(grant)
     oauth.remove_grant("custom:work", forget_tokens=False)
     assert passbook.load()[keys["access_token"]] == "access-0"
+
+
+# ── the listener a sign-in waits on ────────────────────────────────────────
+
+
+def _get(address: str, port: int, target: str) -> int:
+    import http.client
+
+    link = http.client.HTTPConnection(address, port, timeout=5)
+    try:
+        link.request("GET", target)
+        return link.getresponse().status
+    finally:
+        link.close()
+
+
+def test_the_callback_listens_on_loopback_and_on_nothing_else():
+    """It bound every interface (`::`, dual stack) and turned away callers that were not loopback: a port open to
+    the whole network for as long as a sign-in waited. Each loopback address is bound by name now."""
+    import passbook_cli
+
+    server, port = passbook_cli._callback_server(0)
+    try:
+        bound = {listener.server_address[0] for listener in server._servers}
+        assert bound <= {"127.0.0.1", "::1"} and "127.0.0.1" in bound, bound
+    finally:
+        server.server_close()
+
+
+def test_a_stray_request_cannot_end_a_sign_in_that_is_waiting():
+    """The first request to arrive used to be taken as the answer, whatever it said, so any page that found the
+    port could fail a login. Only an answer naming this login's state is one."""
+    import threading
+
+    import passbook_cli
+
+    server, port = passbook_cli._callback_server(0)
+    result: dict = {}
+    waiter = threading.Thread(
+        target=lambda: result.update(passbook_cli._await_callback(server, expect_state="the-real-state", timeout=10)))
+    waiter.start()
+    assert _get("127.0.0.1", port, "/auth/callback?junk=1") == 200
+    assert _get("127.0.0.1", port, "/auth/callback?state=somebody-elses&code=stolen") == 200
+    assert _get("127.0.0.1", port, "/elsewhere") == 404
+    assert waiter.is_alive(), "a request that was not this login's answer ended the wait"
+    assert _get("127.0.0.1", port, "/auth/callback?state=the-real-state&code=the-real-code") == 200
+    waiter.join(10)
+    assert result == {"code": "the-real-code"}

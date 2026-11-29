@@ -95,15 +95,21 @@ def test_places_noted_by_hand_merge_the_same_way():
     assert services.places("KEY_A", services.merge_places(taken, first)) == []
 
 
-def test_a_sync_pull_merges_the_record_instead_of_replacing_it(machine):
+def test_a_record_from_a_paired_machine_is_merged_instead_of_replacing_this_one(machine, monkeypatch):
+    """The record travels in a paired machine's sealed envelope now, like every key, and the broker writes what it
+    carried through `_gs_write_plain`: merged with this machine's, and left readable (the command line that keeps
+    it cannot sign in)."""
+    import passbook_broker
+
     here = services.attach("LIVEKIT_API_KEY", "render:ami", "render-set", registry=services.parse(None))
     services.write(here)
     peer = services.attach("OTHER_KEY", "worker:a", "wrangler", registry=services.parse(None))
-    raw = passbook.parse_env_text(passbook.env_path().read_text(encoding="utf-8"))
-    plan = {"apply": {services.REGISTRY_KEY: services.dump(peer)}}
+    local = passbook.parse_env_text(passbook.env_path().read_text(encoding="utf-8"))
+    monkeypatch.setattr(passbook_broker, "_gs_write_sealed",
+                        lambda values, root: pytest.fail(f"sealed PassBook's own record: {sorted(values)}"))
 
-    written, error = passbook_cli._apply_pull(plan, raw, passbook.env_path())
-    assert written == [services.REGISTRY_KEY] and not error
+    passbook_broker._gs_write_plain({services.REGISTRY_KEY: services.dump(peer)}, local, None)
+
     after = services.read()
     assert services.keys_with_bindings(after) == ["LIVEKIT_API_KEY", "OTHER_KEY"]
 

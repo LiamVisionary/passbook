@@ -24,6 +24,60 @@ Still true: both rest on what a command says about where it is running, so an ag
 (`env -u CLAUDECODE …`) and also leaves its ancestry is not caught, and the policy is a file its owner's programs can
 write. This closes what an agent does when it is trying to be helpful, which is what happened.
 
+### Keys travel only between paired machines, sealed to each
+
+Liam, 2026-11-29, asked how sync should work after a review found how it did: "Paired only". Until now every key
+without a guard was posted in plaintext, over http, to any machine on the tailnet that accepted a connection on a
+collector port (8787 is also where `wrangler dev` listens), and read back from any of them, with the timestamp the
+other side claimed. Nothing checked who was answering. One device on a tailnet could read every such key and plant
+its own, including PassBook's record of the shell commands that push a key to its services. Measured against a
+bare listener: `{"entries": {"DEMO_API_KEY": "sk-demo…"}}`, with no credential of any kind on the request.
+
+- **Every key that leaves is sealed to a machine you paired.** The envelope that carried guarded keys between
+  paired machines carries the rest too, as plain keys: encrypted to the other machine's key, signed by this one,
+  taken by the rules sync always kept (newer wins, an undated value here is left alone, a removed key stays
+  removed, nothing from the future). A guarded key still arrives guarded.
+- **A machine that is not paired gets nothing, and nothing is taken from it.** The Devices page says "Not paired"
+  on its row, with the Pair button that was already there. Pairing is one press on each machine and four words
+  that match.
+- **`passbook add` posts nothing.** The broker seals the new key for the paired machines and each takes it at its
+  next pass, about ten minutes, or at once with Sync now. The window says "Sealed for your paired device".
+- **`passbook sync` only carries envelopes.** `--conflict`, `--push-missing`, `--retry-pending` and `--repair`
+  steered the plaintext sync; they are accepted and do nothing. What the old sync still owed a machine is dropped.
+- **A vault is no longer started on values fetched from the network.** A machine with encrypted values and no vault
+  used to ask the tailnet for them in plaintext and seal whatever came back. It says what is wrong and points at a
+  backup.
+- **The collector is told.** PassBook writes `passbook-sync.json` beside the store. HivemindOS's collector, from the
+  matching change there, then serves no value in plaintext to a machine that asks, writes none it is posted, and
+  posts none: only the sealed envelopes and the names.
+
+What you have to do: update PassBook on every machine, and pair the ones that should share keys. A machine still on
+an older PassBook keeps serving its unguarded keys in plaintext to whatever asks, until it is updated. Sync needs
+the vault: a machine exchanges keys while it is signed in.
+
+### The access record notices rows that were cut
+
+`passbook access --verify` checked that the rows agree with each other. The hashes are plain SHA-256, so anything
+that could write the file could drop the newest rows, or remove one and redo every hash after it, and the check
+passed (measured: both). SECURITY.md has always listed that as something PassBook answers for.
+
+- The signed-in service now keeps a head beside the record: the hash of the last row it wrote, with a MAC under a
+  key derived from the vault's data key. A record that no longer holds that row has been cut or rewritten, and
+  nothing without the key can make a head that says otherwise. Verify reports it, and at sign-in a record changed
+  while nobody was signed in is written into the record itself.
+- With the vault locked the check is reported as not made, never as passed.
+- Not caught: an older record put back together with the head that went with it, after the service restarts. Both
+  were genuine once. While the service runs it remembers the newest head and notices the swap.
+
+### Smaller things from the same review
+
+- **The actions that build and sign a release are named by commit, not by tag.** The release workflow holds the
+  update-signing key; a moved tag would have run somebody else's code beside it. A test fails if a tag comes back,
+  and docs/SIGNING.md says how to take a newer version on purpose.
+- **A sign-in's callback listens on this machine only.** `passbook oauth connect` bound every network interface
+  while it waited and turned away callers that were not local. It binds `127.0.0.1` and `::1` by name now, and a
+  request that is not this login's answer no longer ends the wait.
+
 ## [1.10.36] — 2026-11-29
 
 ### Agents ask before they use a key, and you choose how long the answer stands

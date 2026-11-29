@@ -68,27 +68,24 @@ def test_missing_profile_is_diagnosed_before_asking_for_password(machine, monkey
     monkeypatch.setattr(cli, "_ask_password", lambda *a, **k: pytest.fail("useless password prompt"))
     assert cli.main(["signin"]) == 1
     said = capsys.readouterr()
-    assert "connected Mac" in said.err
-    assert "passbook signin" in said.err
+    assert "no vault to open them" in said.err
+    assert "passbook backup restore" in said.err and "EXISTING_KEY" in said.err
     assert (machine / ".env").read_bytes() == original
     assert not vault.profiles()
     assert not broker.running()
 
 
-def test_signin_recovers_orphaned_ciphertext_and_opens_it(machine, monkeypatch, capsys):
-    orphan(machine)
-    monkeypatch.setattr(fleet, "reachable", lambda: [{"host": "source", "port": "8798", "address": ""}])
-    monkeypatch.setattr(sync, "fetch", lambda *a, **k: {
-        "ok": True, "values": {"EXISTING_KEY": "synthetic-original", "UNRELATED_KEY": "not-requested"},
-    })
-    monkeypatch.setattr(cli, "_ask_password", lambda *a, **k: PASSWORD)
-    assert cli.main(["signin"]) == 0
-    assert broker.vault_status()["opens"] == 1
-    assert "UNRELATED_KEY" not in passbook.key_names()
-    profile = vault.active_profile_id()
-    dek = vault.unlock_with_password(profile, PASSWORD)
-    raw = passbook.parse_env_text((machine / ".env").read_text())
-    assert vault.unseal_value("EXISTING_KEY", raw["EXISTING_KEY"], dek, profile_id=profile) == "synthetic-original"
+def test_orphaned_ciphertext_is_never_filled_from_whatever_answers_on_the_network(machine, monkeypatch, capsys):
+    """This used to ask every machine on the tailnet that answered a collector port for the values, in plaintext
+    over http, and start the new vault on whatever came back. Anything on the tailnet could answer, so a vault
+    could be started on values somebody else chose (2026-11-29). Nothing is asked now and nothing is taken."""
+    original = orphan(machine)
+    monkeypatch.setattr(fleet, "reachable", lambda: pytest.fail("the network was asked who is there"))
+    monkeypatch.setattr(sync, "fetch", lambda *a, **k: pytest.fail("a machine was asked for values"))
+    monkeypatch.setattr(cli, "_ask_password", lambda *a, **k: pytest.fail("useless password prompt"))
+    assert cli.main(["signin"]) == 1
+    assert (machine / ".env").read_bytes() == original
+    assert not vault.profiles()
     said = capsys.readouterr()
     assert "synthetic-original" not in said.out + said.err
 
@@ -245,72 +242,3 @@ def test_pinned_shell_add_uses_its_open_workspace_key(machine, monkeypatch):
     raw = passbook.parse_env_text((root / ".env").read_text())
     assert vault.unseal_value("NEW_KEY", raw["NEW_KEY"], dek, profile_id=profile) == "synthetic-new"
     assert not prompts
-
-
-@pytest.mark.skipif(os.name == "nt", reason="PTY verification uses the POSIX terminal API")
-def test_terminal_add_recovers_over_http_and_saves_without_reentry(machine):
-    import pty
-    import select
-    import threading
-    import time
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    orphan(machine)
-    requests = []
-    class Peer(BaseHTTPRequestHandler):
-        def do_GET(self):
-            requests.append(self.path)
-            body = json.dumps({"ok": True, "values": {"EXISTING_KEY": "synthetic-original"}}).encode()
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(body)
-        def log_message(self, *_):
-            pass
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    peer = {"host": "fixture-peer", "address": "127.0.0.1", "port": str(server.server_port)}
-    # Inject only discovery; use the real CLI, HTTP fetch, encryption and broker.
-    entry = ("import sys, passbook_fleet, passbook_cli; "
-             f"passbook_fleet.reachable=lambda: [{peer!r}]; "
-             "sys.exit(passbook_cli.main(['add', 'RELAY_API_KEY']))")
-    master, slave = pty.openpty()
-    child = subprocess.Popen([sys.executable, "-c", entry], stdin=slave, stdout=slave, stderr=slave,
-                             env={**os.environ, "PYTHONPATH": str(REPO / "src")})
-    os.close(slave)
-    transcript = bytearray()
-    prompts = [(b"RELAY_API_KEY: ", b"synthetic-relay\n"),
-               (b"New vault password: ", PASSWORD.encode() + b"\n"),
-               (b"Again: ", PASSWORD.encode() + b"\n")]
-    try:
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.1)[0]:
-                try:
-                    chunk = os.read(master, 8192)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                transcript.extend(chunk)
-                if prompts and prompts[0][0] in transcript:
-                    _, answer = prompts.pop(0)
-                    os.write(master, answer)
-            elif child.poll() is not None:
-                break
-        assert child.wait(timeout=2) == 0, transcript.decode(errors="replace")
-        assert not prompts
-        # One pull for the recovery. The `/health` after it is the replication
-        # of the new key checking the peer is not a company host before
-        # sending it a value (a company host keeps only keys shared to it).
-        assert requests == ["/env?scope=shared&runtime=passbook", "/health"]
-        assert b"synthetic-relay" not in transcript and PASSWORD.encode() not in transcript
-        assert b"broker start" not in transcript
-        assert broker.vault_status()["opens"] == 2
-        assert set(passbook.key_names()) == {"EXISTING_KEY", "RELAY_API_KEY"}
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-        os.close(master)
-        server.shutdown()
-        server.server_close()

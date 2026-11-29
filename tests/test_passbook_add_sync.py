@@ -52,20 +52,45 @@ def test_no_sync_wins_and_a_replaced_key_is_sent_too(sent, monkeypatch):
     assert sent == [["KEPT_LOCAL"]], "a changed value is what the other machines most need"
 
 
-def test_a_key_that_reaches_no_machine_says_so(monkeypatch, capsys):
-    """2026-11-16: a key added where no tailscale could be found went nowhere,
-    and nothing said so. The write stands; the miss is now spoken."""
+def test_an_added_key_is_sealed_for_paired_machines_and_posted_to_nobody(tmp_path, monkeypatch, capsys):
+    """2026-11-29: an added key was posted, in plaintext over http, to every machine on the tailnet that accepted
+    a connection on a collector port. The broker seals it for the machines paired with this one instead, and
+    this command sends nothing and asks the tailnet nothing."""
+    import passbook_broker
     import passbook_fleet
+    import passbook_sync
 
     monkeypatch.delenv("PASSBOOK_FLEET", raising=False)
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path))
     monkeypatch.setattr(passbook_fleet, "company_host_mode", lambda: False)
-    monkeypatch.setattr(passbook_fleet, "reachable", lambda **_: [])
-    monkeypatch.setattr(passbook_fleet, "company_hosts_seen", lambda: [])
-    monkeypatch.setattr(passbook_fleet, "available", lambda: (False, "no tailscale CLI on this machine"))
+    for name in ("reachable", "peers"):
+        monkeypatch.setattr(passbook_fleet, name, lambda **_: pytest.fail("the tailnet was asked who is there"))
+    for name in ("push", "replicate", "fetch"):
+        monkeypatch.setattr(passbook_sync, name, lambda *a, **k: pytest.fail("a value was sent in plaintext"))
+    asked = []
+    monkeypatch.setattr(passbook_broker, "_ask", lambda payload, **_: asked.append(payload) or {
+        "ok": True, "sealedFor": 2, "keys": ["NEW_KEY", "OTHER"]})
 
-    cli._replicate_write(["NEW_KEY"], {"NEW_KEY": "value"})
+    cli._replicate_write(["NEW_KEY", "NARROWED"], {"NEW_KEY": "value", "NARROWED": "value-two"})
 
-    said = capsys.readouterr().err
-    assert "not sent to any other machine" in said
-    assert "Tailscale is not installed or not found" in said
-    assert "value" not in said
+    assert asked == [{"op": "guardsync", "step": "seal"}], "the broker is asked to seal; no value goes with the ask"
+    said = capsys.readouterr()
+    assert "sealed for 2 paired machines" in said.out
+    assert "kept on this machine by its reach: NARROWED" in said.out
+    assert "value" not in said.out + said.err
+
+
+def test_with_nothing_paired_or_no_broker_an_add_says_nothing_and_sends_nothing(tmp_path, monkeypatch, capsys):
+    import passbook_broker
+    import passbook_fleet
+    import passbook_sync
+
+    monkeypatch.delenv("PASSBOOK_FLEET", raising=False)
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path))
+    monkeypatch.setattr(passbook_fleet, "company_host_mode", lambda: False)
+    monkeypatch.setattr(passbook_sync, "push", lambda *a, **k: pytest.fail("a value was sent in plaintext"))
+    for answer in (None, {"ok": True, "sealedFor": 0}):
+        monkeypatch.setattr(passbook_broker, "_ask", lambda payload, answer=answer, **_: answer)
+        cli._replicate_write(["NEW_KEY"], {"NEW_KEY": "value"})
+    said = capsys.readouterr()
+    assert said.out == "" and said.err == ""

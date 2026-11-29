@@ -102,6 +102,36 @@ def is_local_only(key: str) -> bool:
     return key in LOCAL_ONLY or key.startswith(LOCAL_ONLY_PREFIXES)
 
 
+# ── paired machines only ───────────────────────────────────────────────────
+#
+# Since 2026-11-29 a key leaves this machine only sealed to a machine its owner paired, and is taken only from
+# one (passbook_guardsync). What is below this section that reads or posts values (`fetch`'s values, `push`,
+# `replicate`, `plan_pull`, `plan_push`, `plan_repair`, the pending queue) is how keys travelled before: in
+# plaintext over http, to and from any machine on the tailnet that answered a collector port, with nothing
+# checking who was answering. PassBook's commands no longer call any of it. `fetch` is still how the sealed
+# envelopes and the names each machine holds are read.
+#
+# A collector is another program (HivemindOS's) and decides for itself what it hands a machine that asks. This
+# file, beside the store, is how it is told: where it is present the collector hands out no value in plaintext
+# and writes none it is posted. It holds no secret; removing it does not make PassBook send anything.
+
+PAIRED_ONLY_FILENAME = "passbook-sync.json"
+
+
+def mark_paired_only(root: Path | None = None) -> None:
+    """Say, for this machine's collector, that keys here travel sealed to paired machines only. Never raises."""
+    try:
+        import passbook
+
+        path = (Path(root) if root is not None else passbook.root()) / PAIRED_ONLY_FILENAME
+        if path.exists():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        passbook._atomic_write(path, json.dumps({"v": 1, "mode": "paired", "since": int(time.time())}) + "\n")
+    except Exception:  # noqa: BLE001 — a marker that will not write must not fail an add or a sync pass
+        pass
+
+
 # ── the age map ────────────────────────────────────────────────────────────
 
 def meta_path(store: Path) -> Path:
@@ -503,8 +533,12 @@ def summarize(local_names: Iterable[str], payloads: Iterable[tuple[str, Mapping[
         # so a held key is never reported as "until that machine is signed in" when signing in changes nothing
         # (2026-11-28: CLOUDFLARE_GATEWAY_RELEASE_TOKEN). An older collector does not say, and its keys stay "held".
         guarded = set(payload.get("withheldGuarded") or []) - kept
-        held = (set(payload.get("withheldSealed") or []) | set(payload.get("withheldStale") or [])) - kept - guarded
-        there = serves | held | kept | guarded
+        # Held there and handed over only sealed, to machines paired with it: what a collector says in place of
+        # values once its machine's keys travel to paired machines only. On that machine, not waiting on anything.
+        paired_only = set(payload.get("pairedOnly") or []) - kept - guarded
+        held = (set(payload.get("withheldSealed") or []) | set(payload.get("withheldStale") or [])) - kept - guarded - paired_only
+        there = serves | held | kept | guarded | paired_only
+        serves = serves | paired_only
         lacks = sorted(travels - there)
         for key in lacks:
             missing.setdefault(key, []).append(host)

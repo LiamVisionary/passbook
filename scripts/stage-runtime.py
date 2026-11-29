@@ -78,6 +78,14 @@ UNIX_RUNTIMES = {
 }
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 REQUIREMENTS = ROOT / "scripts/runtime-requirements.txt"
+# A target whose wheels the common pin does not have. The file says why.
+REQUIREMENTS_FOR = {
+    "x86_64-apple-darwin": ROOT / "scripts/runtime-requirements-x86_64-apple-darwin.txt",
+}
+
+
+def requirements_for(target: str) -> Path:
+    return REQUIREMENTS_FOR.get(target, REQUIREMENTS)
 
 # What a credential manager's private interpreter has no use for: the test suite, GUI toolkits, the bundled pip,
 # headers, and the second copies of the interpreter under other names. Relative to the unpacked `python/`.
@@ -219,7 +227,7 @@ def fetch_python(cache: Path) -> Path:
     return archive
 
 
-def add_cryptography(target: Path, platforms: list[str]) -> None:
+def add_cryptography(target: Path, platforms: list[str], requirements: Path = REQUIREMENTS) -> None:
     """Put `cryptography` and what it needs into `target`, each wheel checked against its pinned hash.
 
     Under whichever Python is doing the build, for the platform(s) named: left to itself pip resolves a wheel
@@ -227,7 +235,7 @@ def add_cryptography(target: Path, platforms: list[str]) -> None:
     in it and said nothing.
     """
     command = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-               "--only-binary=:all:", "--require-hashes", "--no-deps", "--no-compile", "-r", str(REQUIREMENTS),
+               "--only-binary=:all:", "--require-hashes", "--no-deps", "--no-compile", "-r", str(requirements),
                "--python-version", "3.12", "--implementation", "cp", "--target", str(target)]
     for platform in platforms:
         command += ["--platform", platform]
@@ -272,10 +280,23 @@ def stage_unix_runtime(cache: Path, target: str) -> None:
     unpacked = cache / f"unpacked-{target}"
     if unpacked.exists():
         shutil.rmtree(unpacked)
+    if not hasattr(tarfile, "data_filter"):
+        # Without it, extraction trusts every name and link in the archive. The hash says which archive this
+        # is; it does not make writing outside the folder acceptable.
+        raise SystemExit("staging needs a Python whose tarfile has extraction filters (3.12, or 3.8.17 and later)")
+
+    def wanted(member: "tarfile.TarInfo", destination: str):
+        # What is pruned below is never written at all. The Linux archive's `share/terminfo` holds hard
+        # links that `data` refuses (they resolve outside the folder), and that refusal stopped the first
+        # release build that carried this runtime; the folder was going to be deleted anyway.
+        inner = member.name.split("/", 1)[1] if member.name.startswith("python/") else member.name
+        if any(fnmatch.fnmatch(inner, pattern) or fnmatch.fnmatch(inner, pattern + "/*") for pattern in UNIX_PRUNE):
+            return None
+        # Everything else still passes `data`: nothing outside the folder, no device, no set-id bit.
+        return tarfile.data_filter(member, destination)
+
     with tarfile.open(archive) as bundle:
-        # The archive is the one whose hash was just checked; `data` still refuses a member that would land
-        # outside the folder or carry a device or a set-id bit.
-        bundle.extractall(unpacked, filter="data") if hasattr(tarfile, "data_filter") else bundle.extractall(unpacked)
+        bundle.extractall(unpacked, filter=wanted)
     root = unpacked / "python"
     for pattern in UNIX_PRUNE:
         for path in root.glob(pattern):
@@ -295,6 +316,13 @@ def stage_unix_runtime(cache: Path, target: str) -> None:
         if "libpython" not in linked:
             for path in (root / "lib").glob("libpython3.12*"):
                 path.unlink()
+    # Linux the same, asked of the ELF's dynamic section. There the library and its `.so` link are 33 MB each
+    # once the link becomes a file, beside an interpreter that already holds all of it.
+    if "linux" in target and sys.platform.startswith("linux") and shutil.which("readelf"):
+        dynamic = subprocess.run(["readelf", "-d", str(root / "bin/python3")], capture_output=True, text=True)
+        if dynamic.returncode == 0 and "libpython" not in dynamic.stdout:
+            for path in (root / "lib").glob("libpython3.12*"):
+                path.unlink()
     # No symlinks: each becomes the file it pointed at, or goes if it pointed at something pruned.
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
@@ -306,7 +334,7 @@ def stage_unix_runtime(cache: Path, target: str) -> None:
     shutil.rmtree(unpacked, ignore_errors=True)
 
     site = RUNTIME_DIR / "lib/python3.12/site-packages"
-    add_cryptography(site, platforms)
+    add_cryptography(site, platforms, requirements_for(target))
     binaries = sorted(p.name for p in site.rglob("_rust.*"))
     wanted = ".so"
     if not any(name.endswith(wanted) for name in binaries):

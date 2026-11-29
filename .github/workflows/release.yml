@@ -297,16 +297,24 @@ jobs:
           found="$(find "$bundle" -type f -path '*runtime/bin/python3' | head -1)"
           [ -n "$found" ] || { echo "no interpreter in the bundle" >&2; exit 1; }
           echo "interpreter: $found"
+          # Run it where this runner can: natively, or an Intel build under Rosetta. The Intel interpreter has a
+          # cryptography of its own (scripts/runtime-requirements-x86_64-apple-darwin.txt), so it is the one
+          # least like the others and the last that should go out unrun.
+          launch=""
           case "${{ matrix.target }}" in
             aarch64-apple-darwin) [ "$(uname -m)" = arm64 ] && run=1 || run=0 ;;
             x86_64-unknown-linux-gnu) [ "$(uname -m)" = x86_64 ] && run=1 || run=0 ;;
+            x86_64-apple-darwin)
+              if [ "$(uname -m)" = x86_64 ]; then run=1
+              elif arch -x86_64 /usr/bin/true 2>/dev/null; then run=1; launch="arch -x86_64"
+              else run=0; echo "::warning::no Rosetta on this runner, so the Intel interpreter was not run"; fi ;;
             *) run=0 ;;
           esac
           if [ "$run" = 1 ]; then
             modules="$(dirname "$(dirname "$(dirname "$found")")")/cli"
             env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$modules" PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 \
               PYTHONDONTWRITEBYTECODE=1 PASSBOOK_NO_BRIEF=1 HIVE_HOME="$RUNNER_TEMP/hive-smoke" \
-              "$found" -c "import ssl, cryptography.hazmat.bindings._rust, passbook_cli, passbook_vault; assert passbook_vault.available()[0]; print('runs, with cryptography', cryptography.__version__, 'and', ssl.OPENSSL_VERSION)"
+              $launch "$found" -c "import ssl, platform, cryptography.hazmat.bindings._rust, passbook_cli, passbook_vault; assert passbook_vault.available()[0]; print('runs on', platform.machine(), 'with cryptography', cryptography.__version__, 'and', ssl.OPENSSL_VERSION)"
           fi
           if [ "${{ runner.os }}" = macOS ] && [ "${HAS_SIGNING}" = true ]; then
             app="$(find "$bundle/macos" -maxdepth 1 -name '*.app' | head -1)"

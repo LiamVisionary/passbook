@@ -41,12 +41,13 @@ def test_what_goes_into_the_interpreter_beside_the_standard_library_is_pinned_by
     """`cryptography>=41` used to be resolved afresh at every release, from whatever the index served that day,
     into the program that holds the vault's key."""
     stage = _staging()
-    lines = [line for line in stage.REQUIREMENTS.read_text(encoding="utf-8").splitlines()
-             if line.strip() and not line.lstrip().startswith("#")]
-    named = [line for line in lines if not line.lstrip().startswith("--hash")]
-    assert any(line.startswith("cryptography==") for line in named)
-    assert all("==" in line for line in named), f"not pinned to a version: {named}"
-    assert sum("--hash=sha256:" in line for line in lines) >= len(named)
+    for requirements in {stage.REQUIREMENTS, *stage.REQUIREMENTS_FOR.values()}:
+        lines = [line for line in requirements.read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        named = [line for line in lines if not line.lstrip().startswith("--hash")]
+        assert any(line.startswith("cryptography==") for line in named), requirements.name
+        assert all("==" in line for line in named), f"{requirements.name}: not pinned to a version: {named}"
+        assert sum("--hash=sha256:" in line for line in lines) >= len(named), requirements.name
     source = (REPO / "scripts/stage-runtime.py").read_text(encoding="utf-8")
     assert '"--require-hashes"' in source and '"--no-compile"' in source
     assert "cryptography>=41" not in source.split('"""', 2)[2], "resolved by range again"
@@ -78,6 +79,11 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
         add("lib/python3.12/site-packages/pip/__init__.py")
         add("lib/libpython3.12.so.1.0", b"the library")
         add("lib/libpython3.12.so", link="libpython3.12.so.1.0")
+        # The real Linux archive's terminfo is hard links that `data` refuses, as resolving outside the
+        # folder. v1.10.37's first build stopped on one. They sit in a folder that is pruned anyway.
+        hard = tarfile.TarInfo("python/share/terminfo/1/1178")
+        hard.type, hard.linkname = tarfile.LNKTYPE, "../a/adm1178"
+        bundle.addfile(hard)
     target = "x86_64-unknown-linux-gnu"
     name = f"cpython-{stage.UNIX_PYTHON_VERSION}+{stage.UNIX_RELEASE}-{target}-install_only_stripped.tar.gz"
     cache = tmp_path / "cache"
@@ -89,7 +95,8 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
     monkeypatch.setattr(stage, "RUNTIME_DIR", tmp_path / "runtime")
     monkeypatch.setattr(stage, "ROOT", tmp_path)
 
-    def wheels(site: Path, platforms: list) -> None:
+    def wheels(site: Path, platforms: list, requirements: Path = stage.REQUIREMENTS) -> None:
+        assert requirements == stage.requirements_for(target)
         (site / "cryptography/hazmat/bindings").mkdir(parents=True)
         (site / "cryptography/hazmat/bindings/_rust.abi3.so").write_bytes(b"compiled")
     monkeypatch.setattr(stage, "add_cryptography", wheels)
@@ -101,7 +108,8 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
     assert (runtime / "bin/python3").read_bytes() == b"the interpreter"
     assert not [path for path in runtime.rglob("*") if path.is_symlink()]
     assert (runtime / "lib/libpython3.12.so").read_bytes() == b"the library", "a link became a missing file"
-    for gone in ("include", "lib/python3.12/test", "lib/python3.12/__pycache__", "lib/python3.12/site-packages/pip"):
+    for gone in ("include", "share", "lib/python3.12/test", "lib/python3.12/__pycache__",
+                 "lib/python3.12/site-packages/pip"):
         assert not (runtime / gone).exists(), f"{gone} was carried"
     assert (runtime / "lib/python3.12/os.py").exists()
 
@@ -110,6 +118,18 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
     with pytest.raises(SystemExit):
         stage.stage_unix_runtime(cache, target)
     assert not (cache / name).exists()
+
+
+def test_an_intel_mac_is_given_the_newest_cryptography_it_has_wheels_for():
+    """cryptography 49 stopped publishing x86_64 macOS wheels, so the common pin had nothing for an Intel Mac,
+    and the first release build that carried this runtime stopped there. It has a pin of its own."""
+    stage = _staging()
+    intel = stage.requirements_for("x86_64-apple-darwin")
+    assert intel != stage.REQUIREMENTS
+    pinned = re.search(r"^cryptography==(\d+)\.", intel.read_text(encoding="utf-8"), re.M)
+    assert pinned and int(pinned.group(1)) <= 48
+    for target in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", stage.WINDOWS_TARGET):
+        assert stage.requirements_for(target) == stage.REQUIREMENTS
 
 
 def test_the_release_stages_signs_and_bundles_the_interpreter_before_it_builds():

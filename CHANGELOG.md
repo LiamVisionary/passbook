@@ -78,13 +78,19 @@ app's copy run by whichever `python3` was found. Any program running as you can 
   for the terminal is a separate copy, updated with `passbook update` as before, and agents use that one.
 - **`cryptography` is pinned by version and hash** for every platform's build (`scripts/runtime-requirements.txt`).
   It was resolved afresh at each release, as `>=41`, into the program that holds the vault's key.
+- **An Intel Mac gets `cryptography` 48.0.1; the others get 50.0.2.** `cryptography` 49 stopped publishing Intel
+  macOS wheels, so 48.0.1 is the newest there is for one. What it lacks is 50.0.0's fix for CVE-2026-69247, in
+  PKCS#7 decryption, which PassBook does not call, and the newer OpenSSL that 50.0.x bundles. The first build of
+  this release stopped on the missing wheel, and on Linux on a link inside the interpreter's archive; both are
+  fixed, and the Linux app no longer carries a second, unused 66 MB copy of the Python library.
 - **On Windows** the app already carried an interpreter and used it only when nothing else was installed. It uses
   its own first now, like the others.
 
 Checked on this Mac's architecture: the staged interpreter set up a vault, signed in, ran the service and a
 command holding a key, wrote nothing into the app's folders, and did not import a planted `json.py` from the
-current folder. Not checked until a release is built: Apple's notarisation of the interpreter inside the app, the
-Intel Mac and Linux builds, and the window itself running on it.
+current folder. The release build starts each interpreter where its runner can (the Intel one under Rosetta), and
+checks the Mac app's signature covers it. Not checked by a build: Apple's notarisation of the interpreter inside the
+app, and the window itself running on it.
 
 ### The rules can be changed only by you
 

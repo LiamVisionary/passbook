@@ -250,6 +250,19 @@ def add_cryptography(target: Path, platforms: list[str], requirements: Path = RE
     shutil.rmtree(target / "bin", ignore_errors=True)
 
 
+def drop_libpython(lib: Path) -> list[str]:
+    """Remove the shared Python library, for an interpreter that has it built in. Returns what went.
+
+    Every `libpython3*`, not only `libpython3.12*`: `libpython3.so` is the stable-ABI stub, and all it does is
+    name `libpython3.12.so.1.0`. Left behind it pointed at nothing, and the AppImage tool, which follows every
+    library in the app, stopped v1.10.37's fourth build on it.
+    """
+    gone = sorted(path.name for path in lib.glob("libpython3*"))
+    for name in gone:
+        (lib / name).unlink()
+    return gone
+
+
 def stage_unix_runtime(cache: Path, target: str) -> None:
     """Unpack a private Python for macOS or Linux, cut it down, and put `cryptography` in it.
 
@@ -314,15 +327,13 @@ def stage_unix_runtime(cache: Path, target: str) -> None:
     if "apple-darwin" in target and sys.platform == "darwin":
         linked = subprocess.run(["otool", "-L", str(root / "bin/python3")], capture_output=True, text=True).stdout
         if "libpython" not in linked:
-            for path in (root / "lib").glob("libpython3.12*"):
-                path.unlink()
+            drop_libpython(root / "lib")
     # Linux the same, asked of the ELF's dynamic section. There the library and its `.so` link are 33 MB each
     # once the link becomes a file, beside an interpreter that already holds all of it.
     if "linux" in target and sys.platform.startswith("linux") and shutil.which("readelf"):
         dynamic = subprocess.run(["readelf", "-d", str(root / "bin/python3")], capture_output=True, text=True)
         if dynamic.returncode == 0 and "libpython" not in dynamic.stdout:
-            for path in (root / "lib").glob("libpython3.12*"):
-                path.unlink()
+            drop_libpython(root / "lib")
     # No symlinks: each becomes the file it pointed at, or goes if it pointed at something pruned.
     for path in sorted(root.rglob("*")):
         if path.is_symlink():

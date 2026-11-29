@@ -79,6 +79,7 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
         add("lib/python3.12/site-packages/pip/__init__.py")
         add("lib/libpython3.12.so.1.0", b"the library")
         add("lib/libpython3.12.so", link="libpython3.12.so.1.0")
+        add("lib/libpython3.so", b"the stable-ABI stub, which names libpython3.12.so.1.0")
         # The real Linux archive's terminfo is hard links that `data` refuses, as resolving outside the
         # folder. v1.10.37's first build stopped on one. They sit in a folder that is pruned anyway.
         hard = tarfile.TarInfo("python/share/terminfo/1/1178")
@@ -126,6 +127,21 @@ def test_a_staged_interpreter_is_one_program_with_no_links_and_nothing_a_develop
     with pytest.raises(SystemExit):
         stage.stage_unix_runtime(cache, target)
     assert not (cache / name).exists()
+
+
+def test_an_interpreter_with_python_built_in_carries_no_shared_python_library(tmp_path):
+    """The stub `libpython3.so` names `libpython3.12.so.1.0`; dropping one and not the other left the AppImage tool
+    a library that points at nothing, and it refused to build."""
+    stage = _staging()
+    lib = tmp_path / "lib"
+    (lib / "python3.12").mkdir(parents=True)
+    for name in ("libpython3.12.so.1.0", "libpython3.12.so", "libpython3.so", "libpython3.12.dylib", "libffi.so.8"):
+        (lib / name).write_bytes(b"x")
+
+    gone = stage.drop_libpython(lib)
+
+    assert gone == ["libpython3.12.dylib", "libpython3.12.so", "libpython3.12.so.1.0", "libpython3.so"]
+    assert sorted(path.name for path in lib.iterdir()) == ["libffi.so.8", "python3.12"]
 
 
 def test_an_intel_mac_is_given_the_newest_cryptography_it_has_wheels_for():

@@ -286,10 +286,6 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PASSBOOK_UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-          # Linux: the AppImage tool (linuxdeploy) strips every ELF file it finds, the app's interpreter among them,
-          # with a `strip` older than the files. v1.10.37's third build stopped there. The interpreter is already
-          # stripped and hash-checked, and is better carried as it was verified than rewritten on the way in.
-          NO_STRIP: ${{ runner.os == 'Linux' && 'true' || '' }}
         with:
           projectPath: app
           tauriScript: cargo tauri

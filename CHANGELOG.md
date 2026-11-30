@@ -4,6 +4,21 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.45] — 2026-11-30
+
+### A presence check asks for nothing
+
+Liam, 2026-11-30: 'i often get "presence check wants to use 582 keys" why? why do my agents often request all my keys
+instead of just what they need?'
+
+- `passbook check ONE_KEY` opened every sealed value in the store to answer for one name, so with agents made to ask,
+  an agent checking one key sent you a request for all of them. Agents are told to run `passbook check` first, so this
+  was the most common request you got. It now opens only the keys it names.
+- A key that would wait for you is reported from its name alone ("set; its owner is asked before each use"), with the
+  `passbook run --only` that uses it. Nothing is asked and nothing waits: you are asked when the key is used.
+- Not fixed here: a background job that runs `hive-env-run` with no key list still asks for everything. That is the
+  job's own setting, in HivemindOS.
+
 ## [1.10.44] — 2026-11-30
 
 ### Claude Code asks for a key in its own chat

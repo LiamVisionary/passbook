@@ -76,7 +76,7 @@ _CARD = {"ok": True, "needed": True, "card": {
 def _event(command: str, **extra) -> dict:
     return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "permission_mode": "auto",
             "cwd": str(Path.cwd()), "tool_input": {"command": command, "description": "Fetch", "timeout": 60000},
-            **extra}
+            "transcript_path": "/home/me/.claude/projects/x/s.jsonl", "tool_use_id": "toolu_01Abc", **extra}
 
 
 def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
@@ -97,6 +97,8 @@ def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
     asked = broker.asked[0]
     assert asked["keys"] == ["PEXELS_API_KEY"] and asked["agent"] == "claude-code"
     assert asked["app"] == "passbook-run" and asked["command"] == ["curl", "https://api.pexels.com"]
+    assert asked["transcript"].endswith("s.jsonl") and asked["tool_use_id"] == "toolu_01Abc", \
+        "the broker is told which call to look for, so it can tell whose Allow it was"
 
 
 def test_a_command_with_expansions_is_not_bound_to_words_it_cannot_know():

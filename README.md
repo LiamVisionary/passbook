@@ -1355,7 +1355,11 @@ so you answer where you are working:
   Claude Code asks Allow or Deny in the chat, saying which agent and account,
   which keys and why. Allow runs that command once with the key. In
   `bypassPermissions` and `dontAsk` modes, which would not show you a prompt,
-  the request waits in PassBook instead.
+  the request waits in PassBook instead. So does an Allow given by a hook
+  rather than by you: Claude Code lets any PermissionRequest hook answer its
+  prompt, and PassBook reads the chat's transcript, where a hook's answer is
+  written before the command runs. An Allow pressed in such a hook's own window
+  (HivemindOS's notch, say) reads the same way and is asked in PassBook too.
 - **A chat that supports MCP elicitation** shows the question as a form beside
   the conversation: `passbook mcp` asks it to.
 

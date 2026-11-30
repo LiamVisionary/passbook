@@ -166,7 +166,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     app = run["app"] or os.environ.get("PASSBOOK_APP", "").strip() or "passbook-run"
     answer = broker.chat_offer(run["keys"], app=app, reason=run["reason"], project=project,
                                agent=agent, command=run["argv"] if _exact(command) else None,
-                               environ=environ)
+                               environ=environ, transcript=str(payload.get("transcript_path") or ""),
+                               tool_use_id=str(payload.get("tool_use_id") or ""))
     card = (answer or {}).get("card")
     if not isinstance(card, Mapping) or not card.get("ticket"):
         return None

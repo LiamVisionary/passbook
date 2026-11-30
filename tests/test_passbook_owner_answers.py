@@ -1117,11 +1117,38 @@ def test_a_waiting_request_carries_the_agents_face(checked):
 # before a person could have pressed anything.
 
 _PROMPTED_ARGV = [sys.executable, "-c", _SHOWS]
+_CALL = "toolu_01TestCall"
 
 
-def _prompt_ticket(keys=("ALPHA",), argv=_PROMPTED_ARGV, app="passbook-run") -> dict:
+@pytest.fixture
+def claude_chat(tmp_path, monkeypatch):
+    """Claude Code's transcript of the chat that asked, holding the call the hook saw.
+    Requested before the broker's fixture, so the broker is started knowing where it is."""
+    base = tmp_path / "claude-config"
+    (base / "projects" / "here").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(base))
+    transcript = base / "projects" / "here" / "session.jsonl"
+    _note(transcript, {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": _CALL, "name": "Bash", "input": {"command": "passbook run ..."}}]}})
+    return transcript
+
+
+def _note(transcript: Path, entry: dict) -> None:
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def _hook_allowed(transcript: Path, call: str = _CALL) -> None:
+    """What Claude Code writes when a PermissionRequest hook, not the person, answered (seen 2026-11-30)."""
+    _note(transcript, {"type": "attachment", "attachment": {
+        "type": "hook_permission_decision", "decision": "allow", "toolUseID": call, "hookEvent": "PermissionRequest"}})
+
+
+def _prompt_ticket(transcript: Path, keys=("ALPHA",), argv=_PROMPTED_ARGV, app="passbook-run",
+                   call: str = _CALL) -> dict:
     answer = passbook_broker.chat_offer(list(keys), app=app, reason="a job", project=passbook.project(),
-                                        agent="claude-code", command=argv)
+                                        agent="claude-code", command=argv,
+                                        transcript=str(transcript), tool_use_id=call)
     assert answer and answer["needed"] is True and answer["card"], answer
     return answer["card"]
 
@@ -1134,9 +1161,9 @@ def _run_with_ticket(ticket: str, argv=_PROMPTED_ARGV, timeout: float = 40.0) ->
 
 
 @pytestmark_broker
-def test_an_allow_in_claude_codes_prompt_runs_that_command_once(checked):
+def test_an_allow_in_claude_codes_prompt_runs_that_command_once(claude_chat, checked):
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
-    card = _prompt_ticket()
+    card = _prompt_ticket(claude_chat)
     assert card["keys"] == ["ALPHA"] and card["asker"] and [c["for"] for c in card["choices"]] == [""]
     assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing waits in PassBook"
     time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)  # the person reads it and presses Allow
@@ -1154,10 +1181,10 @@ def test_an_allow_in_claude_codes_prompt_runs_that_command_once(checked):
 
 
 @pytestmark_broker
-def test_the_ticket_never_reaches_the_command(checked):
+def test_the_ticket_never_reaches_the_command(claude_chat, checked):
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
     shows = [sys.executable, "-c", "import os; print('ticket', len(os.environ.get('PASSBOOK_CHAT_TICKET', '')))"]
-    card = _prompt_ticket(argv=shows)
+    card = _prompt_ticket(claude_chat, argv=shows)
     time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
 
     ran = _run_with_ticket(card["ticket"], argv=shows)
@@ -1166,9 +1193,9 @@ def test_the_ticket_never_reaches_the_command(checked):
 
 
 @pytestmark_broker
-def test_a_ticket_for_one_command_does_not_run_another(checked):
+def test_a_ticket_for_one_command_does_not_run_another(claude_chat, checked):
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
-    card = _prompt_ticket(argv=[sys.executable, "-c", "print('what the prompt showed')"])
+    card = _prompt_ticket(claude_chat, argv=[sys.executable, "-c", "print('what the prompt showed')"])
     time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
 
     ran = _run_with_ticket(card["ticket"])  # a different command, same keys
@@ -1178,11 +1205,11 @@ def test_a_ticket_for_one_command_does_not_run_another(checked):
 
 
 @pytestmark_broker
-def test_a_command_run_before_anyone_could_press_allow_is_not_allowed(checked):
+def test_a_command_run_before_anyone_could_press_allow_is_not_allowed(claude_chat, checked):
     """What a permission mode that skips prompts would look like: the hook said "ask",
     nobody was shown anything, and the command ran at once."""
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
-    card = _prompt_ticket()
+    card = _prompt_ticket(claude_chat)
 
     ran = _run_with_ticket(card["ticket"])
 
@@ -1216,15 +1243,80 @@ def test_a_guarded_key_is_never_asked_about_in_claude_codes_prompt(checked):
 
 
 @pytestmark_broker
-def test_a_prompt_ticket_works_on_a_sealed_store_and_on_sealed_reads(sealed_checked):
+def test_a_prompt_ticket_works_on_a_sealed_store_and_on_sealed_reads(claude_chat, sealed_checked):
     for reads in ("open", "sealed"):
         access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}, "reads": reads})
-        card = _prompt_ticket()
+        card = _prompt_ticket(claude_chat)
         time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
 
         ran = _run_with_ticket(card["ticket"])
 
         assert ran.stdout.strip() == f"held {len('a-value')}", (reads, ran.stderr)
+
+
+@pytestmark_broker
+def test_an_allow_a_hook_gave_is_not_the_owners(claude_chat, checked):
+    """2026-11-30, Liam's Mac: HivemindOS's chat mode answered Claude Code's prompt by itself,
+    two seconds after it was raised, and the key was handed over. He never saw a prompt."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    card = _prompt_ticket(claude_chat)
+    _hook_allowed(claude_chat)
+    time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
+
+    ran = _run_with_ticket(card["ticket"])
+
+    assert ran.stdout.strip() == "held 0"
+    assert "did not answer in time" in ran.stderr, "it asked in PassBook instead"
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("a hook answered Claude Code's prompt" in reason for reason in rows)
+    assert not any("allowed in Claude Code's prompt" in reason for reason in rows)
+
+
+@pytestmark_broker
+def test_another_calls_hook_answer_does_not_count_against_this_one(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _hook_allowed(claude_chat, call="toolu_01SomeOtherCall")
+    card = _prompt_ticket(claude_chat)
+    time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
+
+    assert _run_with_ticket(card["ticket"]).stdout.strip() == f"held {len('a-value')}"
+
+
+@pytestmark_broker
+def test_an_allow_that_cannot_be_checked_is_not_taken(claude_chat, checked):
+    """The call is not in the transcript the hook named: nothing here can vouch for who answered."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    card = _prompt_ticket(claude_chat, call="toolu_01NotInTheTranscript")
+    time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)
+
+    ran = _run_with_ticket(card["ticket"])
+
+    assert ran.stdout.strip() == "held 0"
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("prompt could not be checked" in reason for reason in rows)
+
+
+def test_a_call_counts_only_as_the_model_made_it(claude_chat):
+    """Found on the real transcript: a command that merely names an id is recorded before it
+    runs, and was taken for that call. Only an assistant tool_use with that id is the call."""
+    _note(claude_chat, {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_01Mine",
+        "name": "Bash", "input": {"command": "echo toolu_01Ghost"}}]}})
+    assert "could not be checked" in passbook_broker._not_a_persons_allow(str(claude_chat), "toolu_01Ghost")
+    assert passbook_broker._not_a_persons_allow(str(claude_chat), _CALL) == ""
+    _hook_allowed(claude_chat)
+    assert "a hook answered" in passbook_broker._not_a_persons_allow(str(claude_chat), _CALL)
+
+
+@pytestmark_broker
+def test_no_ticket_without_a_claude_code_transcript(claude_chat, checked, tmp_path):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    elsewhere = tmp_path / "not-claude.jsonl"
+    elsewhere.write_text(claude_chat.read_text(encoding="utf-8"), encoding="utf-8")
+    for transcript, call in (("", _CALL), (str(elsewhere), _CALL), (str(claude_chat), "")):
+        answer = passbook_broker.chat_offer(["ALPHA"], app="passbook-run", agent="claude-code",
+                                            project=passbook.project(), command=_PROMPTED_ARGV,
+                                            transcript=transcript, tool_use_id=call)
+        assert answer["needed"] is True and answer["card"] is None, (transcript, call)
 
 
 # ── a presence check asks for nothing ──────────────────────────────────────

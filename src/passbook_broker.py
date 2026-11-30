@@ -50,6 +50,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import secrets
 import select
 import socket
@@ -1810,9 +1811,83 @@ class _NeedsAnswer(Exception):
         self.card = card
 
 
+# Who pressed Allow. Claude Code lets any PermissionRequest hook answer its prompt,
+# and some answer by themselves: on 2026-11-30 HivemindOS's chat mode allowed a key
+# Liam never saw a prompt for. Claude Code writes, in that chat's transcript and
+# before the command runs, `{"type": "hook_permission_decision", "toolUseID": ...}`
+# when a hook decided; a person's own Allow is written only with the result, after
+# the run. So a hook's answer can be seen in time and a person's cannot: the call
+# must be in the transcript (or nothing here can vouch for it), and no hook may have
+# decided it. An Allow pressed in a hook's own window (HivemindOS's notch) reads as a
+# hook's too, and goes to PassBook: one more step, never a key nobody allowed.
+
+_TOOL_USE_ID = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+_TRANSCRIPT_TAIL = 8 * 1024 * 1024
+
+
+def _claude_transcript(said: str) -> Path | None:
+    """A Claude Code transcript the hook named, if it is one: a .jsonl under a projects folder."""
+    if not said:
+        return None
+    try:
+        path = Path(said).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    homes = [Path.home() / ".claude"] + ([Path(configured).expanduser()] if configured else [])
+    for base in homes:
+        try:
+            if path.suffix == ".jsonl" and path.is_file() and path.is_relative_to((base / "projects").resolve()):
+                return path
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _not_a_persons_allow(transcript: str, tool_use_id: str) -> str:
+    """Why this Allow cannot be taken as the owner's, or "" when nothing says otherwise."""
+    path = _claude_transcript(transcript)
+    if path is None or not _TOOL_USE_ID.match(tool_use_id):
+        return "Claude Code's prompt could not be checked, so PassBook asks instead"
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - _TRANSCRIPT_TAIL))
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return "Claude Code's prompt could not be checked, so PassBook asks instead"
+    seen = False
+    for line in tail.splitlines():
+        if tool_use_id not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, Mapping):
+            continue
+        # The call itself, as the model made it. The id merely appearing is not enough: a
+        # command can name any id, and the transcript records the command before it runs.
+        message = entry.get("message") if isinstance(entry.get("message"), Mapping) else {}
+        content = message.get("content") if isinstance(message.get("content"), list) else []
+        if entry.get("type") == "assistant" and any(
+                isinstance(block, Mapping) and block.get("type") == "tool_use" and block.get("id") == tool_use_id
+                for block in content):
+            seen = True
+        said = entry.get("attachment")
+        if (isinstance(said, Mapping) and said.get("type") == "hook_permission_decision"
+                and said.get("toolUseID") == tool_use_id):
+            return "a hook answered Claude Code's prompt, not the owner, so PassBook asks instead"
+    if not seen:
+        return "Claude Code's prompt could not be checked, so PassBook asks instead"
+    return ""
+
+
 def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
                policy: Mapping[str, Any], agent: str = "", *, prompt: bool = False,
-               command_sha: str = "") -> dict[str, Any] | None:
+               command_sha: str = "", transcript: str = "",
+               tool_use_id: str = "") -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
         return None
@@ -1831,7 +1906,8 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
         _TICKETS[ticket] = {"app": app, "keys": sorted(asked), "workspace": workspace,
                             "project": project, "agent": agent, "expires": now + lasts,
                             "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
-                            "command_sha": command_sha}
+                            "command_sha": command_sha, "transcript": transcript,
+                            "tool_use_id": tool_use_id}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
@@ -1861,6 +1937,11 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
                 reason="Claude Code ran the command before anyone could answer its prompt",
                 workspace=workspace, root=root)
         return ""
+    if held.get("prompt"):
+        why = _not_a_persons_allow(held.get("transcript") or "", held.get("tool_use_id") or "")
+        if why:
+            _record("ask", asked, app=app, granted=False, reason=why, workspace=workspace, root=root)
+            return ""
     if str(chat.get("answer") or "") != "approve":
         _record("denied", asked, app=app, granted=False, reason="declined in the agent's chat",
                 workspace=workspace, root=root)
@@ -1990,8 +2071,14 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
     if not asked:
         return {"ok": True, "needed": False}
     reason = str(payload.get("reason") or "")[:200]
+    transcript = _claude_transcript(str(payload.get("transcript") or ""))
+    tool_use_id = str(payload.get("tool_use_id") or "")
+    if not transcript or not _TOOL_USE_ID.match(tool_use_id):
+        # Nothing to tell a person's Allow from a hook's by: the run asks in PassBook.
+        return {"ok": True, "needed": True, "card": None}
     card = _chat_card(app, asked, reason, workspace, project, policy, agent, prompt=True,
-                      command_sha=str(payload.get("command_sha") or "")[:128])
+                      command_sha=str(payload.get("command_sha") or "")[:128],
+                      transcript=str(transcript), tool_use_id=tool_use_id)
     if card is None:
         return {"ok": True, "needed": True, "card": None}
     status = (caller or {}).get("status", "unknown")
@@ -3515,6 +3602,7 @@ def _carried_chat() -> dict[str, str] | None:
 def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str = "",
                agent: str = "", command: Sequence[str] | None = None,
                environ: Mapping[str, str] | None = None,
+               transcript: str = "", tool_use_id: str = "",
                root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """The hook's question: would these keys wait on the owner, and may the chat answer?
 
@@ -3524,6 +3612,7 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
         "op": "chat_offer", "app": app, "keys": list(keys), "reason": reason,
         "project": project, "workspace": _here(root), "agent": agent,
         "command_sha": command_sha(command) if command else "",
+        "transcript": transcript, "tool_use_id": tool_use_id,
     }
     if agent:
         payload.update(account=access.agent_account(environ), picture=access.agent_picture(environ),

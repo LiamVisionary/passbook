@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.39] — 2026-11-30
+
 ### Clicking a request's notification opens the request
 
 Liam, 2026-11-30: "I press on those test notifications and it just opens Passbook. It doesn't open any approval screen

@@ -4,6 +4,22 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.48] — 2026-12-01
+
+### Pick how long, right in the chat
+
+Liam, 2026-11-30: "we need the duration buttons too man", and the rule to follow: "Like the window".
+
+- When an agent in Claude Code needs a key that waits for you, it now asks with Claude Code's question card:
+  "🔑 Let Claude Code use PEXELS_API_KEY? For: …" with **Allow once**, **1 hour**, **1 week** and **Don't allow** (and
+  Other, where you can type "a day"). Once, an hour or a day apply straight away. A week or longer is answered in
+  PassBook, with Touch ID, the same as in its window. Don't allow runs nothing.
+- If the agent doesn't ask, Claude Code's plain card asks instead (Allow once or Deny), now with one short line: "the
+  agent never sees the key".
+- An Allow given by another program's hook rather than by you (Claude Code lets any PermissionRequest hook answer) is
+  now recorded as that after the command has run. 1.10.46 tried to catch it before the command ran, which cannot
+  work: Claude Code writes that answer down only afterwards.
+
 ## [1.10.47] — 2026-11-30
 
 ### The prompt in the chat leads with the key, and "in force" is gone

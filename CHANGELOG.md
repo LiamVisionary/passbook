@@ -4,6 +4,25 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.44] — 2026-11-30
+
+### Claude Code asks for a key in its own chat
+
+Liam, 2026-11-30: "i dont want to always have to open passbook or press a passbook notification."
+
+- When an agent in Claude Code runs `passbook run --only KEY -- <command>` on a key that would wait for you, Claude
+  Code shows its own Allow/Deny prompt in that chat, saying which agent and account, which keys and why. Allow runs
+  that command once with the key. Before this, nothing showed in the chat. Claude Code in the desktop app declines
+  PassBook's MCP form in under a second without drawing it, so the request waited in the window.
+- It is a hook in `~/.claude/settings.json`, which `passbook brief install` adds next to your own hooks and
+  `passbook brief remove` takes out. It stays quiet in `bypassPermissions` and `dontAsk` modes, which would not show
+  you a prompt, and for a command run sooner than anyone could press Allow: those wait in PassBook.
+- **An answer in a chat now allows once, and nothing longer.** "Up to 1 hour" and "Any length" are gone; the setting
+  is Never or Once (`passbook policy --chat off|once`). An hour or longer is answered in PassBook. Reason: the chat,
+  its hooks and the agent's commands run as you, so an agent that set out to cheat could produce a chat answer for
+  itself. That was already true of MCP chat answers since 1.10.36, where it could have given itself an hour. Every
+  chat answer is recorded, and `passbook policy --chat off` turns them off.
+
 ## [1.10.43] — 2026-11-30
 
 ### The account asking is easy to see, and every request has a face

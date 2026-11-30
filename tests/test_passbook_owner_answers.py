@@ -1038,6 +1038,7 @@ def test_the_account_an_agent_says_it_is_signed_in_to(tmp_path):
     assert access.agent_account({}) == "" or "@" in access.agent_account({})
 
 
+@needs_a_process_table
 def test_where_a_request_comes_from_is_read_from_the_system():
     exes = {24: "/bin/sh", 23: "/bin/zsh",
             22: "/Users/me/Library/Application Support/Claude-Second/claude-code/2.1/abc/claude.app/Contents/MacOS/claude",
@@ -1053,6 +1054,7 @@ def test_where_a_request_comes_from_is_read_from_the_system():
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_a_waiting_request_carries_the_account_and_where_it_comes_from(checked):
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
     box, thread = _background(lambda: passbook_broker._ask({

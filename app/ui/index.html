@@ -1128,6 +1128,53 @@
     padding: 24px; background: var(--bg); overflow-y: auto;
   }
   #ask[hidden] { display: none; }
+
+  /* The one request a notification was about, on its own, over the requests page.
+     Below the sign-in screen (z 100): a locked window is opened first. */
+  #req {
+    position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px;
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(1.1); backdrop-filter: blur(14px) saturate(1.1);
+    transition: opacity .38s ease, background-color .38s ease;
+  }
+  #req[hidden] { display: none; }
+  #req .rcard {
+    width: min(500px, 100%); background: var(--card); border: 1px solid var(--line);
+    border-radius: 16px; padding: 24px 26px 20px; display: grid; gap: 16px;
+    box-shadow: 0 22px 60px rgba(0,0,0,.16);
+    transition: transform .42s cubic-bezier(.4,0,.2,1), opacity .36s ease;
+  }
+  /* Only when it first appears: the card is rebuilt on every choice and every poll. */
+  #req .rcard.entering { animation: reqIn .32s cubic-bezier(.2,.8,.2,1); }
+  @keyframes reqIn { from { transform: translateY(14px) scale(.97); opacity: 0; } to { transform: none; opacity: 1; } }
+  /* Answered: the card goes up and back into the list it now belongs to, and the page comes clear. */
+  #req.leaving { opacity: 0; pointer-events: none; }
+  #req.leaving .rcard { transform: translateY(-32vh) scale(.55); opacity: 0; }
+  #req .rhead { display: flex; gap: 12px; align-items: flex-start; }
+  #req .rmark { flex: 0 0 38px; height: 38px; display: grid; place-items: center; border-radius: 10px;
+                background: var(--accent-soft); color: var(--accent); }
+  #req h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
+  #req .rwhen { margin: 3px 0 0; font-size: 12px; color: var(--ink3); }
+  #req .keys { display: flex; flex-wrap: wrap; gap: 6px; }
+  #req .keys span { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace;
+                    background: var(--chip2); border-radius: 6px; padding: 3px 8px; }
+  #req dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 12.5px; }
+  #req dt { color: var(--ink3); }
+  #req dd { margin: 0; color: var(--ink2); overflow-wrap: anywhere; }
+  #req .span { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  #req .span > span { font-size: 12px; color: var(--ink3); }
+  #req .go { display: flex; gap: 8px; }
+  #req .go button { flex: 1; font: inherit; font-size: 13.5px; font-weight: 600; padding: 9px 14px; border-radius: 9px;
+                    cursor: default; border: 1px solid var(--line2); background: var(--card); color: var(--ink1); }
+  #req .go button.yes { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  #req .go button:disabled { opacity: .55; }
+  #req .rfoot { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--ink3); }
+  #req .rfoot button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--accent); cursor: default; padding: 0; }
+  #req .rerr { margin: 0; font-size: 12.5px; color: var(--bad, #c0392b); }
+  @media (prefers-reduced-motion: reduce) {
+    #req, #req .rcard, #req .rcard.entering { transition: none; animation: none; }
+    #req.leaving .rcard { transform: none; }
+  }
   .awrap { width: min(520px, 100%); display: grid; gap: 18px; }
   .acard {
     background: var(--card); border: 1px solid var(--line); border-radius: 16px;
@@ -1410,6 +1457,7 @@
      drag is refused at the ACL with the page none the wiser. -->
 <nav id="nav" data-tauri-drag-region="deep"></nav>
 <main id="main" data-tauri-drag-region><p class="empty">Reading this device…</p></main>
+<div id="req" hidden data-tauri-drag-region></div>
 <div id="gate" hidden data-tauri-drag-region></div>
 <div id="ask" hidden data-tauri-drag-region></div>
 <div id="drop" hidden></div>
@@ -1425,6 +1473,7 @@
   const nav = document.getElementById("nav");
   const main = document.getElementById("main");
   const gate = document.getElementById("gate");
+  const reqLayer = document.getElementById("req");
   const ask = document.getElementById("ask");
   const drop = document.getElementById("drop");
   const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
@@ -1969,6 +2018,7 @@ Use the copy button to put it on the clipboard."
    *  in Settings, Permissions (Liam, 2026-11-30: "it just opens Passbook. It doesn't
    *  open any approval screen"). */
   let unseenAnnounced = 0;
+  let lastAnnounced = "";
 
   /** Coming forward with something announced and not yet seen: read what is waiting now
    *  and open the page that answers it. A request may have stopped waiting in between
@@ -1980,10 +2030,109 @@ Use the copy button to put it on the clipboard."
     try { state = await invoke("state"); } catch { /* show what we have */ }
     const waiting = state?.broker?.pending || [];
     page = "access";
-    notice = waiting.length ? "" : "That request is no longer waiting: an agent waits about a minute, "
+    // The one the notification was about, on its own: the newest announced that is still waiting.
+    const target = waiting.find((p) => p.id === lastAnnounced) || (force ? waiting[waiting.length - 1] : null);
+    notice = target || waiting.length ? "" : "That request is no longer waiting: an agent waits about a minute, "
       + "then is told nobody answered. It asks again when it still needs the key.";
     paint();
+    if (target) openFocusedRequest(target.id);
   }
+
+  // ── One request, in focus ────────────────────────────────────────────────
+  //
+  //  Liam, 2026-11-30, after a notification click opened the whole Permissions
+  //  page: "I don't know which one is the one that he was asking me for. Like,
+  //  that needs to be in primary focus ... once that one is approved, it can
+  //  animate that one away and into the view with the rest of the permissions."
+  //  So the request a notification was about gets the window to itself, over the
+  //  requests page; answering it sends it back into that page.
+  let focusReq = { id: "", span: "", busy: false, error: "", gone: false };
+
+  function openFocusedRequest(id) {
+    focusReq = { id, span: "", busy: false, error: "", gone: false, fresh: true };
+    reqLayer.classList.remove("leaving");
+    paintFocusedRequest();
+  }
+
+  function closeFocusedRequest(animate) {
+    if (!focusReq.id) return;
+    focusReq.id = "";
+    if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      reqLayer.hidden = true; reqLayer.innerHTML = ""; return;
+    }
+    reqLayer.classList.add("leaving");
+    setTimeout(() => { if (!focusReq.id) { reqLayer.hidden = true; reqLayer.innerHTML = ""; reqLayer.classList.remove("leaving"); } }, 460);
+  }
+
+  function paintFocusedRequest() {
+    if (!focusReq.id) return;
+    const waiting = state?.broker?.pending || [];
+    const p = waiting.find((each) => each.id === focusReq.id);
+    if (!p && !focusReq.busy) focusReq.gone = true;
+    const shown = p || focusReq.last;
+    if (!shown) { closeFocusedRequest(false); return; }
+    focusReq.last = shown;
+    const keys = shown.keys || [];
+    const choices = shown.kind && shown.kind !== "read" ? [] : (shown.choices?.length ? shown.choices : state.access?.grant_choices || []);
+    const span = choices.some((c) => c.for === focusReq.span) ? focusReq.span : "";
+    const doing = focusReq.gone
+      ? ({ add: "wanted to add", modify: "wanted to change", delete: "wanted to remove" }[shown.kind]
+         || `was asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`)
+      : ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
+         || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`);
+    const reason = plainReason(shown.reason);
+    const others = waiting.filter((each) => each.id !== shown.id).length;
+    let until = "";
+    const asked = Date.parse(shown.asked || "");
+    if (asked && shown.wait) until = new Date(asked + shown.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    const label = choices.find((c) => c.for === span)?.label || "";
+    reqLayer.hidden = false;
+    reqLayer.innerHTML = `
+      <section class="rcard${focusReq.fresh ? " entering" : ""}" role="dialog" aria-modal="true" aria-label="${esc(askerOf(shown) || "A program")} ${esc(doing)}">
+        <div class="rhead"><span class="rmark">${icon("key")}</span>
+          <div><h1>${esc(askerOf(shown) || "A program")} ${esc(doing)}</h1>
+            <p class="rwhen">${focusReq.gone ? "This request is no longer waiting. Its agent was told nobody answered, and asks again if it still needs the key."
+              : until ? `Waiting for your answer until ${esc(until)}.` : "Waiting for your answer."}</p></div></div>
+        <div class="keys">${keys.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}</div>
+        ${reason || (shown.workspace && shown.workspace !== "main") || (shown.agent && shown.app && shown.app !== shown.agent) ? `<dl>
+          ${reason ? `<dt>For</dt><dd>${esc(reason)}</dd>` : ""}
+          ${shown.workspace && shown.workspace !== "main" ? `<dt>Workspace</dt><dd>${esc(shown.workspace)}</dd>` : ""}
+          ${shown.agent && shown.app && shown.app !== shown.agent ? `<dt>Through</dt><dd class="mono">${esc(shown.app)}</dd>` : ""}
+        </dl>` : ""}
+        ${focusReq.gone ? `<div class="go"><button class="yes" data-rclose="1">Close</button></div>` : `
+          ${choices.length ? `<div class="span"><span>Allow</span>
+            <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
+              `<button data-rspan="${esc(c.for)}" aria-pressed="${c.for === span}" ${focusReq.busy ? "disabled" : ""}>${esc(c.label)}</button>`).join("")}</div></div>` : ""}
+          <div class="go">
+            <button data-rno="1" ${focusReq.busy ? "disabled" : ""}>Don\u2019t allow</button>
+            <button class="yes" data-rok="1" ${focusReq.busy ? "disabled" : ""}>${focusReq.busy ? "\u2026" : label && span ? `Allow for ${esc(label.toLowerCase())}` : "Allow"}</button>
+          </div>`}
+        ${focusReq.error ? `<p class="rerr">${esc(focusReq.error)}</p>` : ""}
+        <div class="rfoot"><span>${others ? `${others} other request${others === 1 ? " is" : "s are"} waiting` : ""}</span>
+          <button data-rall="1">${others ? "See all requests" : "See all permissions"}</button></div>
+      </section>`;
+    focusReq.fresh = false;
+    reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
+    reqLayer.querySelectorAll("[data-rall],[data-rclose]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
+    const answer = async (approve) => {
+      const asking = `let ${askerOf(shown) || "a program"} use ${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`
+        + (span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "");
+      focusReq.busy = true; focusReq.error = ""; paintFocusedRequest();
+      try {
+        state = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking });
+        focusReq.busy = false;
+        paint();
+        closeFocusedRequest(true);
+      } catch (e) {
+        focusReq.busy = false; focusReq.error = said(e); paintFocusedRequest();
+      }
+    };
+    reqLayer.querySelectorAll("[data-rok]").forEach((b) => b.onclick = () => answer(true));
+    reqLayer.querySelectorAll("[data-rno]").forEach((b) => b.onclick = () => answer(false));
+  }
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && focusReq.id && !focusReq.busy) closeFocusedRequest(true);
+  });
 
   function announce(pending) {
     const live = new Set((pending || []).map((p) => p.id));
@@ -1999,6 +2148,7 @@ Use the copy button to put it on the clipboard."
                      delete: "wants to remove" }[request.kind] || "is asking to use";
       const reason = plainReason(request.reason);
       unseenAnnounced += 1;
+      lastAnnounced = request.id;
       try {
         api.sendNotification({
           title: "PassBook",
@@ -8892,6 +9042,7 @@ Use the copy button to put it on the clipboard."
       if (now === lastSeen && ++quietPolls < 12) { state = next; return; }
       lastSeen = now; quietPolls = 0;
       state = next;
+      if (focusReq.id) paintFocusedRequest();
       if (searching) paintKeepingSearch(focused); else paint();
     } catch {}
     finally { polling = false; }

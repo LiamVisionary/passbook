@@ -4,6 +4,19 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### The request a notification was about opens on its own, then goes back into the list
+
+Liam, 2026-11-30, after a notification click opened the whole Permissions page: "I don't know which one is the one
+that he was asking me for. Like, that needs to be in primary focus ... once that one is approved, it can animate that
+one away and into the view with the rest of the permissions."
+
+- Clicking a request's notification shows that request alone, over the requests page: who is asking, the keys, what
+  for, until when it waits, one row of durations, and Allow and Don't allow. The Allow button says the span you picked
+  ("Allow for 1 week"). A line says how many other requests are waiting, with a link to all of them.
+- Once answered, the card shrinks up and away and the requests page comes clear, with whatever else is waiting.
+  Escape, or "See all requests", goes there without answering.
+- If the request stops waiting while it is on screen, the card says so and offers Close.
+
 ## [1.10.39] — 2026-11-30
 
 ### Clicking a request's notification opens the request

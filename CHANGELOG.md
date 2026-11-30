@@ -6,6 +6,29 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [1.10.40] — 2026-11-30
 
+### One press answers a request, and the answer is said back before the card leaves
+
+Liam, 2026-11-30: "It seems like I have to press approve twice before the card disappears ... There's no success
+[state] for like the permission being granted or anything, and no smooth transition of the card, leaving the view."
+
+- A click on PassBook's window while another app is in front now reaches the button (`accept_first_mouse`). macOS
+  used the first click to make the window active, so Allow had to be pressed twice.
+- The window no longer repaints while a mouse button is held: a repaint between press and release swapped the button
+  out and lost the click.
+- After Allow or Don't allow, the card says what now holds ("Allowed: Claude Code can use OPENAI_API_KEY for 1 week
+  without asking again", or "Not allowed") with a tick that pops in, for about a second; then the card folds away and
+  the list closes over it. The focused card does the same, then shrinks up into the requests page.
+
+### Your Allow in PassBook's window is no longer refused as an agent's
+
+Liam, 2026-11-30: "i pressed approve and got: This answer came from a coding agent's own session, so it was not
+accepted." PassBook tells an agent's own answer by the variables a coding agent sets (`CLAUDECODE` and others). The app
+had been started from an agent's shell, by the background service or by hand, inherited them, and passed them to every
+command it ran, so each Allow its owner pressed was refused as the agent's own.
+
+- The window strips those variables from every command it runs, and the background service no longer passes them to
+  the app when it starts it.
+
 ### The request a notification was about opens on its own, then goes back into the list
 
 Liam, 2026-11-30, after a notification click opened the whole Permissions page: "I don't know which one is the one

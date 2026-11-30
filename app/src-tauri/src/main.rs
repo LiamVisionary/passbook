@@ -291,7 +291,25 @@ fn command_from(resources: &Path) -> Option<Command> {
 ///   * `PASSBOOK_CLI` names a stand-in only in a debug build, where the tests use it.
 ///
 /// A build that carries no interpreter (a developer's `cargo run`) finds one the old way, in the old order.
+/// Every variable `passbook_access.agent_runtime` reads (`AGENT_ENV_MARKERS` there;
+/// tests/test_passbook_app_contract.py holds the two lists equal). This window is
+/// driven by its owner, so nothing it runs may claim to be inside a coding agent:
+/// started from an agent's shell it inherited `CLAUDECODE`, and every Allow its
+/// owner pressed was refused as "a coding agent's own session" (2026-11-30).
+const AGENT_ENV_MARKERS: [&str; 6] = [
+    "PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CURSOR_TRACE_ID", "GEMINI_CLI",
+];
+
 fn passbook_command() -> Command {
+    let mut command = located_passbook_command();
+    for name in AGENT_ENV_MARKERS {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn located_passbook_command() -> Command {
     if cfg!(debug_assertions) {
         if let Ok(explicit) = std::env::var("PASSBOOK_CLI") {
             return Command::new(explicit);
@@ -4278,6 +4296,10 @@ fn main() {
             // owner got nothing. Disabled, the page keeps running while unseen.
             // macOS 14 and later; elsewhere Tauri ignores it.
             .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+            // A click on the window while another app is in front reaches the page.
+            // Without it macOS spends the first click making the window active and
+            // the button never sees it: "I have to press approve twice" (2026-11-30).
+            .accept_first_mouse(true)
             .inner_size(1040.0, 760.0)
             .min_inner_size(860.0, 600.0)
             .resizable(true)

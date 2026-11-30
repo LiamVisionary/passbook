@@ -103,6 +103,8 @@ __all__ = [
     "agent_label",
     "agent_name",
     "agent_runtime",
+    "AGENT_ENV_MARKERS",
+    "without_agent_markers",
     "agents_mode",
     "set_agents_mode",
     "read_policy",
@@ -449,6 +451,18 @@ AGENT_LABELS = {"claude-code": "Claude Code", "codex": "Codex", "cursor": "Curso
 _AGENT_SIGNS = (("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"),
                 ("CODEX_SANDBOX_NETWORK_DISABLED", "codex"), ("CURSOR_TRACE_ID", "cursor"),
                 ("GEMINI_CLI", "gemini-cli"))
+# Every variable `agent_runtime` reads. A program a person drives (PassBook's own
+# window) must not inherit any of them: started from an agent's shell, the window
+# had every Allow its owner pressed refused as the agent's own (2026-11-30).
+AGENT_ENV_MARKERS = ("PASSBOOK_AGENT",) + tuple(dict.fromkeys(name for name, _ in _AGENT_SIGNS))
+
+
+def without_agent_markers(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """This environment, minus whatever would mark a process as running inside an agent."""
+    environ = os.environ if environ is None else environ
+    return {name: value for name, value in environ.items() if name not in AGENT_ENV_MARKERS}
+
+
 _AGENT_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
 
 

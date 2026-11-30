@@ -175,7 +175,9 @@ def test_the_window_runs_the_apps_own_command_line_first_and_a_stand_in_only_in_
     """The order is the point: the copy in the owner's home folder and the one on PATH are replaceable by any
     program running as the owner, and the window types the vault's password into whichever it runs."""
     source = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
-    body = source[source.index("fn passbook_command() -> Command {"):]
+    # `passbook_command` strips an agent's markers from what this finds (see
+    # test_nothing_the_window_runs_claims_to_be_inside_a_coding_agent); the finding is here.
+    body = source[source.index("fn located_passbook_command() -> Command {"):]
     body = body[:body.index("\n}\n")]
     own = body.index("private_python(resources).is_some()")
     home = body.index('".local/bin/passbook"')

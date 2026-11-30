@@ -565,8 +565,11 @@ def _wake_the_window() -> bool:
     if os.environ.get("PASSBOOK_NO_LAUNCH"):
         return False
     try:
+        # Without the agent markers this broker may have inherited (it is often
+        # started from an agent's shell): the window `open` starts inherits this
+        # environment, and its owner's every Allow was refused as the agent's own.
         done = subprocess.run(["open", "-g", "-j", "-b", APP_BUNDLE_ID],
-                              capture_output=True, timeout=8)
+                              capture_output=True, timeout=8, env=access.without_agent_markers())
         return done.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

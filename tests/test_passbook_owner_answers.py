@@ -998,3 +998,28 @@ def test_a_chat_that_answers_before_anyone_could_read_is_not_the_owner(checked, 
     assert access.sessions() == [], "nothing the chat said was taken as a grant"
     assert not any("in the agent's chat" in str(row.get("reason", ""))
                    for row in passbook_stamp.read_stamps(limit=80) if row.get("op") in ("approve", "denied"))
+
+
+def test_the_window_is_never_started_with_an_agents_markers(monkeypatch):
+    """The broker is often started from an agent's shell, and the window `open` starts
+    inherits its environment. With CLAUDECODE in it, the owner's Allow was refused."""
+    seen = {}
+
+    class Done:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        seen["argv"], seen["env"] = argv, kwargs.get("env")
+        return Done()
+
+    monkeypatch.delenv("PASSBOOK_NO_LAUNCH", raising=False)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("PASSBOOK_AGENT", "codex")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    monkeypatch.setattr(passbook_broker.subprocess, "run", fake_run)
+
+    assert passbook_broker._wake_the_window() is True
+    assert seen["argv"][:3] == ["open", "-g", "-j"]
+    assert seen["env"] is not None and seen["env"].get("KEEP_ME") == "yes"
+    assert not set(seen["env"]) & set(access.AGENT_ENV_MARKERS)
+    assert access.agent_runtime(seen["env"]) == ""

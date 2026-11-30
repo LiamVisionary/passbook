@@ -2073,3 +2073,20 @@ def test_the_window_keeps_noticing_requests_while_nobody_is_looking_at_it():
     builder = rust[rust.index('tauri::WebviewWindowBuilder::new(\n                app,\n                "main"'):]
     builder = builder[:builder.index(".build()")]
     assert ".background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)" in builder
+
+
+def test_nothing_the_window_runs_claims_to_be_inside_a_coding_agent():
+    """2026-11-30: the app was started from an agent's shell, inherited CLAUDECODE, and every
+    Allow its owner pressed in the window was refused as "a coding agent's own session".
+    The window strips every variable agent_runtime reads from each command it runs."""
+    import re
+
+    import passbook_access
+
+    rust = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    listed = re.search(r"const AGENT_ENV_MARKERS: \[&str; \d+\] = \[(.*?)\];", rust, re.S)
+    assert listed, "main.rs lists the markers it strips"
+    assert tuple(re.findall(r'"([A-Z_]+)"', listed.group(1))) == passbook_access.AGENT_ENV_MARKERS
+    builder = rust[rust.index("fn passbook_command() -> Command {"):]
+    builder = builder[:builder.index("\n}\n")]
+    assert "for name in AGENT_ENV_MARKERS" in builder and "env_remove(name)" in builder

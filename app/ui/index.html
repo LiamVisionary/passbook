@@ -1171,6 +1171,42 @@
   #req .rfoot { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--ink3); }
   #req .rfoot button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--accent); cursor: default; padding: 0; }
   #req .rerr { margin: 0; font-size: 12.5px; color: var(--bad, #c0392b); }
+
+  /* An answer, said back for a moment before the request leaves: a mark that pops in and draws
+     its tick, and one line saying what now holds. */
+  .donemark { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center;
+              background: var(--good); color: #fff; animation: donePop .5s cubic-bezier(.2,1.5,.4,1) both;
+              box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 45%, transparent); }
+  .donemark.no { background: var(--chip); color: var(--ink2); }
+  .donemark svg { width: 24px; height: 24px; }
+  .donemark path { fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round;
+                   stroke-dasharray: 30; stroke-dashoffset: 30; animation: doneDraw .34s .16s ease-out forwards; }
+  .donemark:not(.no) { animation: donePop .5s cubic-bezier(.2,1.5,.4,1) both, doneRing .9s .1s ease-out; }
+  @keyframes donePop { 0% { transform: scale(.35); opacity: 0; } 60% { transform: scale(1.1); opacity: 1; } 100% { transform: scale(1); } }
+  @keyframes doneDraw { to { stroke-dashoffset: 0; } }
+  @keyframes doneRing { to { box-shadow: 0 0 0 14px color-mix(in srgb, var(--good) 0%, transparent); } }
+  .donebox { display: grid; justify-items: center; gap: 10px; text-align: center; padding: 14px 0 6px;
+             animation: doneIn .28s ease-out both; }
+  .donebox h1, .donebox b { margin: 0; font-size: 18px; font-weight: 650; }
+  .donebox p { margin: 0; font-size: 13px; color: var(--ink2); max-width: 40ch; }
+  @keyframes doneIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  /* The card on the requests page: said back, then folded away so the list closes over it. */
+  .keyask { transition: max-height .42s cubic-bezier(.4,0,.2,1), opacity .32s ease, margin .42s ease,
+                        padding .42s ease, border-color .25s ease, transform .42s ease; overflow: hidden; }
+  .keyask.settled { border-left-color: var(--good); }
+  .keyask.settled.no { border-left-color: var(--line2); }
+  .keyask .donebox { justify-items: start; text-align: left; grid-template-columns: auto 1fr; align-items: center;
+                     column-gap: 12px; padding: 4px 0; }
+  .keyask .donebox .donemark { width: 34px; height: 34px; grid-row: span 2; }
+  .keyask .donebox .donemark svg { width: 18px; height: 18px; }
+  .keyask .donebox b { font-size: 14px; }
+  .keyask .donebox p { font-size: 12.5px; }
+  .keyask.gone { max-height: 0 !important; opacity: 0; margin-top: 0; margin-bottom: 0; padding-top: 0;
+                 padding-bottom: 0; transform: scale(.98); }
+  @media (prefers-reduced-motion: reduce) {
+    .donemark, .donemark path, .donebox, .keyask { animation: none; transition: none; }
+    .donemark path { stroke-dashoffset: 0; }
+  }
   @media (prefers-reduced-motion: reduce) {
     #req, #req .rcard, #req .rcard.entering { transition: none; animation: none; }
     #req.leaving .rcard { transform: none; }
@@ -2066,6 +2102,11 @@ Use the copy button to put it on the clipboard."
 
   function paintFocusedRequest() {
     if (!focusReq.id) return;
+    if (focusReq.done) {
+      reqLayer.hidden = false;
+      reqLayer.innerHTML = `<section class="rcard" role="status">${doneHtml(focusReq.done.words, focusReq.done.approve)}</section>`;
+      return;
+    }
     const waiting = state?.broker?.pending || [];
     const p = waiting.find((each) => each.id === focusReq.id);
     if (!p && !focusReq.busy) focusReq.gone = true;
@@ -2119,12 +2160,21 @@ Use the copy button to put it on the clipboard."
         + (span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "");
       focusReq.busy = true; focusReq.error = ""; paintFocusedRequest();
       try {
-        state = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking });
+        const next = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking });
+        // Said back first, on the card itself; then the card leaves and the page shows the rest.
+        settling = true;
         focusReq.busy = false;
+        focusReq.done = { approve, words: answerWords(shown, approve, approve ? span : "") };
+        paintFocusedRequest();
+        await pause(1150);
+        state = next; notice = "";
         paint();
         closeFocusedRequest(true);
+        await pause(460);
       } catch (e) {
         focusReq.busy = false; focusReq.error = said(e); paintFocusedRequest();
+      } finally {
+        settling = false;
       }
     };
     reqLayer.querySelectorAll("[data-rok]").forEach((b) => b.onclick = () => answer(true));
@@ -5390,6 +5440,63 @@ Use the copy button to put it on the clipboard."
 
   /** One waiting request. A request to use a key offers how long the answer stands, as one
    *  segmented choice; a request to add, change or remove one is answered each time. */
+  /** What an answer now means, in one line, for the moment it is said back. */
+  function answerWords(p, approve, span) {
+    const who = askerOf(p) || "The program";
+    const keys = (p.keys || []);
+    const what = keys.length === 1 ? keys[0] : `these ${keys.length} keys`;
+    if (!approve) return { title: "Not allowed", line: `${who} was told no. It can ask again if it needs ${keys.length === 1 ? "it" : "them"}.` };
+    const label = (p.choices || state?.access?.grant_choices || []).find((c) => c.for === span)?.label || "";
+    return { title: "Allowed",
+             line: !span ? `${who} can use ${what} this once.`
+               : span === "forever" ? `${who} can use ${what} until you end it in Permissions.`
+               : `${who} can use ${what} for ${label.toLowerCase()} without asking again.` };
+  }
+  function doneHtml(words, approve) {
+    return `<div class="donebox"><span class="donemark${approve ? "" : " no"}"><svg viewBox="0 0 24 24" aria-hidden="true">
+        ${approve ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg></span>
+      <b>${esc(words.title)}</b><p>${esc(words.line)}</p></div>`;
+  }
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+  /** Set while an answer is being said back and the card is leaving: no repaint may cut it short. */
+  let settling = false;
+  /** A press in progress. A repaint between press and release swaps the button out from under
+   *  the pointer and the click never happens, which read as "I have to press Allow twice". */
+  let pointerDownAt = 0;
+  document.addEventListener("pointerdown", () => { pointerDownAt = Date.now(); }, true);
+  for (const up of ["pointerup", "pointercancel"]) document.addEventListener(up, () => { pointerDownAt = 0; }, true);
+  window.addEventListener("blur", () => { pointerDownAt = 0; });
+  // A release that happens outside the window may never be reported; a press is over after three seconds regardless.
+  const pressing = () => pointerDownAt && Date.now() - pointerDownAt < 3000;
+
+  /** Answer a request from its card on the requests page: say it back, fold the card away, then show the rest. */
+  async function answerOnPage(button, approve) {
+    const id = approve ? button.dataset.ok : button.dataset.no;
+    const card = button.closest(".keyask");
+    const p = (state?.broker?.pending || []).find((each) => each.id === id);
+    if (!card || !p || settling) return;
+    const span = approve ? button.dataset.for || "" : "";
+    settling = true;
+    card.querySelectorAll("button").forEach((each) => { each.disabled = true; });
+    try {
+      const next = await invoke("resolve", { id, approve, remember: span, asking: approve ? button.dataset.asking : "" });
+      card.style.maxHeight = `${card.scrollHeight}px`;
+      card.classList.add("settled");
+      if (!approve) card.classList.add("no");
+      card.innerHTML = doneHtml(answerWords(p, approve, span), approve);
+      card.style.maxHeight = `${card.scrollHeight}px`;
+      await pause(1100);
+      card.classList.add("gone");
+      await pause(440);
+      state = next; notice = "";
+    } catch (e) {
+      notice = said(e);
+    } finally {
+      settling = false;
+      paint();
+    }
+  }
+
   function askCard(p) {
     const keys = p.keys || [];
     const choices = p.kind && p.kind !== "read" ? [] : (p.choices?.length ? p.choices : state.access?.grant_choices || []);
@@ -8377,10 +8484,8 @@ Use the copy button to put it on the clipboard."
       reachLoading = true;
       loadReach().finally(() => { reachLoading = false; if (page === "access") paint(); });
     }
-    main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () =>
-      call("resolve", { id: b.dataset.ok, approve: true, remember: b.dataset.for, asking: b.dataset.asking }));
-    main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () =>
-      call("resolve", { id: b.dataset.no, approve: false, remember: "" }));
+    main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () => answerOnPage(b, true));
+    main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () => answerOnPage(b, false));
     main.querySelectorAll("[data-broker]").forEach((b) => b.onclick = () =>
       call("broker", { action: b.dataset.broker }));
     main.querySelectorAll("[data-revoke]").forEach((b) => b.onclick = async () => {
@@ -9003,6 +9108,7 @@ Use the copy button to put it on the clipboard."
     if (polling) return;
     // A background refresh must not wipe a value someone is mid-edit on.
     const focused = document.activeElement;
+    if (settling || pressing()) return;
     if (busy || confirming || audienceFor || bulkConfirm
         || Object.keys(picked).length || Object.keys(connecting).length
         || Object.keys(revealing).length) return;

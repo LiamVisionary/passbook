@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.40] — 2026-11-30
+
 ### The request a notification was about opens on its own, then goes back into the list
 
 Liam, 2026-11-30, after a notification click opened the whole Permissions page: "I don't know which one is the one

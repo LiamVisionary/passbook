@@ -428,7 +428,7 @@ fn rules_confirm(password: String, expect: String) -> Result<Value, String> {
     let (args, line): (Vec<&str>, Zeroizing<String>) = match (password.is_empty(), owner_ticket()) {
         (true, Some(ticket)) => (vec!["policy", "--accept", "--ticket-stdin", "--expect", expect.as_str(), "--json"],
                                  Zeroizing::new(format!("{}\n", ticket.as_str()))),
-        (true, None) => return Err("Type this vault's password to put the change in force.".into()),
+        (true, None) => return Err("Type your PassBook password to approve the change.".into()),
         (false, _) => (vec!["policy", "--accept", "--password-stdin", "--want-ticket", "--expect", expect.as_str(), "--json"],
                        Zeroizing::new(format!("{}\n", password.as_str()))),
     };
@@ -445,7 +445,7 @@ fn rules_confirm(password: String, expect: String) -> Result<Value, String> {
         if answer.get("code").and_then(Value::as_str) == Some("owner-required") {
             if let Ok(mut held) = OWNER_TICKET.lock() { *held = None; }
         }
-        return Err(answer.get("error").and_then(Value::as_str).unwrap_or("Not put in force.").to_string());
+        return Err(answer.get("error").and_then(Value::as_str).unwrap_or("Not approved.").to_string());
     }
     state()
 }

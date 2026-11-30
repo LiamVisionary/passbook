@@ -76,7 +76,8 @@ _CARD = {"ok": True, "needed": True, "card": {
 def _event(command: str, **extra) -> dict:
     return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "permission_mode": "auto",
             "cwd": str(Path.cwd()), "tool_input": {"command": command, "description": "Fetch", "timeout": 60000},
-            "transcript_path": "/home/me/.claude/projects/x/s.jsonl", "tool_use_id": "toolu_01Abc", **extra}
+            "transcript_path": "/home/me/.claude/projects/x/s.jsonl", "tool_use_id": "toolu_01Abc",
+            "session_id": "f8fe751f-5faa-48de-9d66-4b68886fadc9", **extra}
 
 
 def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
@@ -87,18 +88,25 @@ def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
 
     out = said["hookSpecificOutput"]
     assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "ask"
+    shown = out["updatedInput"]
+    assert shown["command"] == line, "the command is shown and run exactly as the agent wrote it"
+    assert "T1cket" not in json.dumps(out), "the ticket is never on screen (1.10.44 showed it)"
+    assert shown["description"] == "🔑 PEXELS_API_KEY · once · fetch a photo", "the key leads the card"
+    assert shown["timeout"] == 60000
     reason = out["permissionDecisionReason"]
-    assert "Claude Code (me@example.com)" in reason and "PEXELS_API_KEY" in reason
-    assert "For: fetch a photo" in reason and "[unsigned caller]" not in reason
-    assert "once" in reason
-    command = out["updatedInput"]["command"]
-    assert command == f"export PASSBOOK_CHAT_TICKET=T1cket_-\n{line}", "Allow runs exactly what was shown"
-    assert out["updatedInput"]["description"] == "Fetch" and out["updatedInput"]["timeout"] == 60000
+    assert "\n" not in reason and len(reason) <= 90, "Claude Code runs lines together and fades the third"
+    assert "once" in reason and "never sees" in reason
     asked = broker.asked[0]
     assert asked["keys"] == ["PEXELS_API_KEY"] and asked["agent"] == "claude-code"
     assert asked["app"] == "passbook-run" and asked["command"] == ["curl", "https://api.pexels.com"]
-    assert asked["transcript"].endswith("s.jsonl") and asked["tool_use_id"] == "toolu_01Abc", \
-        "the broker is told which call to look for, so it can tell whose Allow it was"
+    assert asked["transcript"].endswith("s.jsonl") and asked["tool_use_id"] == "toolu_01Abc"
+    assert asked["session"] == "f8fe751f-5faa-48de-9d66-4b68886fadc9", "the run is matched to this chat"
+
+
+def test_with_no_reason_the_title_says_what_the_agent_said():
+    said = hook.decide(_event("passbook run --only PEXELS_API_KEY -- curl x"),
+                       broker=_Broker({**_CARD, "card": {**_CARD["card"], "reason": ""}}))
+    assert said["hookSpecificOutput"]["updatedInput"]["description"] == "🔑 PEXELS_API_KEY · once · Fetch"
 
 
 def test_a_command_with_expansions_is_not_bound_to_words_it_cannot_know():
@@ -110,7 +118,7 @@ def test_a_command_with_expansions_is_not_bound_to_words_it_cannot_know():
 def test_long_key_lists_fold():
     card = {**_CARD, "card": {**_CARD["card"], "keys": [f"K{n}" for n in range(8)]}}
     said = hook.decide(_event("passbook run --only K0,K1,K2,K3,K4,K5,K6,K7 -- make"), broker=_Broker(card))
-    assert "K0, K1, K2, K3, K4 +3 more" in said["hookSpecificOutput"]["permissionDecisionReason"]
+    assert said["hookSpecificOutput"]["updatedInput"]["description"].startswith("🔑 K0, K1, K2, K3, K4 +3 · once")
 
 
 @pytest.mark.parametrize("event", [
@@ -119,7 +127,6 @@ def test_long_key_lists_fold():
     {**_event("passbook run --only A -- make"), "tool_name": "Read"},
     {**_event("passbook run --only A -- make"), "hook_event_name": "PostToolUse"},
     _event("passbook run -- make"),
-    _event("export PASSBOOK_CHAT_TICKET=x\npassbook run --only A -- make"),
     _event("ls -la"),
 ])
 def test_it_says_nothing_when_it_should_not_ask(event):

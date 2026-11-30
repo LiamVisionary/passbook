@@ -43,9 +43,11 @@ def test_a_waiting_change_is_said_as_what_it_changes_and_holds_no_value():
     after = {"default": {"mode": "always"}, "reads": "open", "guards": {},
              "apps": {"agent": {"default": {"mode": "always"}}}}
     said = rules.changes(before, after)
-    assert "default.mode: ask → always" in said
-    assert "reads: sealed → open" in said
-    assert "guards.STRIPE_KEY.destinations: api.stripe.com → (none)" in said
+    assert "Every app: ask me first → use it without asking" in said
+    assert "Reading values: only into commands PassBook runs → apps may read values" in said
+    assert "STRIPE_KEY, sites it may be sent to: api.stripe.com → none" in said
+    assert "agent: ask me first → use it without asking" in said
+    assert rules.changes({"chat": "once"}, {"chat": "off"}) == ["Answering in an agent's chat: once, in the chat → never"]
     assert rules.changes(before, before) == []
 
 
@@ -109,7 +111,7 @@ def test_a_change_waits_for_the_owner_and_is_put_in_force_only_with_proof(sealed
     access.write_policy({"default": {"mode": "always"}, "apps": {}})
     waiting = _ask(step="status")
     assert waiting["sealed"] and waiting["pending"]
-    assert "apps.agent.default.mode: never → (none)" in waiting["changes"]
+    assert "agent: never → the usual" in waiting["changes"]
 
     # Nothing the caller says about itself is proof: not a name, not "the owner", not an empty password.
     for claim in ({}, {"by": "owner"}, {"app": "passbook-app"}, {"password": ""}, {"password": "a guess"},
@@ -245,7 +247,7 @@ def test_discard_is_one_command_and_state_says_what_is_waiting(sealed, monkeypat
     assert _cli("policy", "--app", "agent", "--mode", "always", monkeypatch=monkeypatch) == 0
     waiting = passbook_cli.machine_state()["access"]["rules"]
     assert waiting["sealed"] and waiting["pending"]
-    assert any("apps.agent.default.mode" in line for line in waiting["changes"])
+    assert any(line.startswith("agent: ") for line in waiting["changes"])
     capsys.readouterr()
     assert _cli("policy", "--discard", monkeypatch=monkeypatch) == 0
     assert "Discarded" in capsys.readouterr().out

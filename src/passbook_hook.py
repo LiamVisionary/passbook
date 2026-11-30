@@ -12,10 +12,9 @@ questions in under a second without drawing them (seen 2026-11-29, again
 Claude Code runs PreToolUse hooks before every Bash command. This is one. When
 the command is a `passbook run` whose keys would wait on their owner, it asks
 the broker for a prompt ticket and answers Claude Code with "ask": Claude Code
-then shows its own Allow/Deny prompt in the chat, with what is asking, which keys
-and why. The command it shows carries the ticket in its environment
-(`updatedInput`), so Allow runs exactly that command, and `run` spends the ticket
-on its way to the broker (passbook_broker.carry_chat_ticket).
+then shows its own Allow/Deny prompt in the chat, headed with the keys and why.
+The broker holds the ticket for that chat and that command, and when Allow runs
+it, `run` says which chat it is in (passbook_broker.carry_chat_ticket).
 
 What an Allow here may grant is once, for that command (passbook_access,
 "answering in the agent's own chat"). Anything longer is answered in PassBook.
@@ -115,23 +114,31 @@ def _exact(command: str) -> bool:
     return not any(ch in command for ch in "$`*?[~")
 
 
-def _prompt_text(card: Mapping[str, Any], argv: list[str]) -> str:
+# What Claude Code shows, from the top. Claude Code joins the lines of a reason
+# into one paragraph and fades it out after two, so the key goes in the line it
+# draws largest (the command's description, which the agent wrote) and the
+# reason is one short sentence. The first card said everything and showed the
+# ticket: "very ugly" (Liam, 2026-11-30).
+MARK = "🔑"
+
+
+def _keys_shown(keys: list[str]) -> str:
+    return ", ".join(keys[:_SHOWN_KEYS]) + (f" +{len(keys) - _SHOWN_KEYS}" if len(keys) > _SHOWN_KEYS else "")
+
+
+def prompt_title(card: Mapping[str, Any], said: str, argv: list[str]) -> str:
+    """The line at the top of Claude Code's card: the key, once, and what for."""
     keys = [str(key) for key in card.get("keys") or []]
-    shown = ", ".join(keys[:_SHOWN_KEYS]) + (f" +{len(keys) - _SHOWN_KEYS} more" if len(keys) > _SHOWN_KEYS else "")
-    who = str(card.get("asker") or card.get("app") or "An agent")
-    account = str(card.get("account") or "")
-    lines = [f"🔑 PassBook: {who}{f' ({account})' if account else ''} wants {shown}"]
-    reason = str(card.get("reason") or "").split(" [")[0].strip()
-    if reason:
-        lines.append(f"For: {reason}")
-    elif argv:
-        lines.append(f"For: running {Path(argv[0]).name}")
+    reason = str(card.get("reason") or "").split(" [")[0].strip() or said.strip() \
+        or (f"run {Path(argv[0]).name}" if argv else "")
+    title = f"{MARK} {_keys_shown(keys)} · once"
+    return f"{title} · {reason}" if reason else title
+
+
+def _prompt_text(card: Mapping[str, Any]) -> str:
     workspace = str(card.get("workspace") or "")
-    if workspace and workspace != "main":
-        lines.append(f"Workspace: {workspace}")
-    lines.append("Allow runs this command once with the key. It never sees the value. "
-                 "Longer access is answered in PassBook.")
-    return "\n".join(lines)
+    where = f" (workspace {workspace})" if workspace and workspace != "main" else ""
+    return f"PassBook{where}: Allow lets this command use the key once. The agent never sees it."
 
 
 def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
@@ -142,7 +149,7 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
         return None
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
     command = str(tool_input.get("command") or "")
-    if "passbook" not in command or "PASSBOOK_CHAT_TICKET" in command:
+    if "passbook" not in command:
         return None
     run = find_run(command)
     if not run or not run["keys"] or not run["argv"]:
@@ -167,16 +174,20 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     answer = broker.chat_offer(run["keys"], app=app, reason=run["reason"], project=project,
                                agent=agent, command=run["argv"] if _exact(command) else None,
                                environ=environ, transcript=str(payload.get("transcript_path") or ""),
-                               tool_use_id=str(payload.get("tool_use_id") or ""))
+                               tool_use_id=str(payload.get("tool_use_id") or ""),
+                               session=str(payload.get("session_id") or ""))
     card = (answer or {}).get("card")
     if not isinstance(card, Mapping) or not card.get("ticket"):
         return None
+    # The command runs exactly as the agent wrote it: the broker holds the ticket for
+    # this chat and this command, and `run` says which chat it is in. Only the title
+    # changes, and that is also how HivemindOS knows a key request when it sees one.
     updated = dict(tool_input)
-    updated["command"] = f"export PASSBOOK_CHAT_TICKET={card['ticket']}\n{command}"
+    updated["description"] = prompt_title(card, str(tool_input.get("description") or ""), run["argv"])
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "ask",
-        "permissionDecisionReason": _prompt_text(card, run["argv"]),
+        "permissionDecisionReason": _prompt_text(card),
         "updatedInput": updated,
     }}
 

@@ -627,7 +627,7 @@ def _say_rules_at_signin(answer: dict) -> None:
     if rules.get("pending"):
         print("\nA change to the rules is waiting for you:")
         _say_waiting(list(rules.get("changes") or []), to=sys.stdout)
-        print("Put it in force:  passbook policy --accept     Throw it away:  passbook policy --discard")
+        print("Approve it:  passbook policy --accept     Throw it away:  passbook policy --discard")
 
 
 def _settle_rules(args: argparse.Namespace) -> None:
@@ -652,21 +652,22 @@ def _settle_rules(args: argparse.Namespace) -> None:
     changes = list(status.get("changes") or [])
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         print(f"@rules-pending {status.get('digest', '')}", file=sys.stderr)
-        print("Saved, and waiting for the owner: a change to the rules is put in force with the vault's "
-              "password.\nConfirm it in the PassBook window, or in your own terminal:  passbook policy --accept",
+        print("Saved, and waiting for the owner: a change to the rules applies once they approve it with "
+              "PassBook's password.\nApprove it in the PassBook window, or in your own terminal:  passbook policy --accept",
               file=sys.stderr)
         return
-    print("\nThis changes the rules PassBook enforces:", file=sys.stderr)
+    print("\nThis changes your PassBook rules:", file=sys.stderr)
     _say_waiting(changes)
     try:
-        password = hidden_input("Vault password to put it in force (Enter leaves it waiting): ")
+        password = hidden_input("PassBook password to approve it (Enter leaves it waiting): ")
     except (KeyboardInterrupt, EOFError):
         password = ""
     if not password:
-        print("Left waiting. Put it in force later:  passbook policy --accept", file=sys.stderr)
+        print("Left waiting. Approve it later:  passbook policy --accept", file=sys.stderr)
         return
     answer = _rules("accept", password=password, expect=status.get("digest", ""))
-    print("In force." if answer.get("ok") else (answer.get("error") or "Not put in force."), file=sys.stderr)
+    print("Approved: it applies now." if answer.get("ok") else (answer.get("error") or "Not approved."),
+          file=sys.stderr)
 
 
 def _cmd_rules(args: argparse.Namespace) -> int:
@@ -683,14 +684,14 @@ def _cmd_rules(args: argparse.Namespace) -> int:
         answer = _rules("discard")
         if not answer.get("ok"):
             return out(answer or {"ok": False}, answer.get("error") or "PassBook's service is not running.", 1)
-        return out(answer, "Discarded: the rules in force are unchanged." if answer.get("discarded")
+        return out(answer, "Discarded: your rules are as they were." if answer.get("discarded")
                    else "Nothing was waiting.", 0)
     status = _rules("status")
     if not status.get("sealed"):
         return out({"ok": False, "code": "not-sealed"},
                    "The rules are sealed while the vault is open. Sign in first:  passbook signin", 1)
     if not status.get("pending") and not args.want_ticket:
-        return out({"ok": True, "changed": False}, "Nothing is waiting. The rules in force are the ones you see.", 0)
+        return out({"ok": True, "changed": False}, "Nothing is waiting for your approval.", 0)
     proof: dict = {}
     if args.ticket_stdin:
         proof["ticket"] = sys.stdin.readline().strip()
@@ -698,7 +699,7 @@ def _cmd_rules(args: argparse.Namespace) -> int:
         proof["password"] = sys.stdin.readline().rstrip("\n")
     elif sys.stdin.isatty():
         if status.get("pending"):
-            print("Waiting to be put in force:")
+            print("Waiting for your approval:")
             _say_waiting(list(status.get("changes") or []), to=sys.stdout)
         try:
             proof["password"] = hidden_input("Vault password: ")
@@ -3418,14 +3419,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not command:
         return _fail("Nothing to run.", "Usage: passbook-run -- your-command --flags")
     try:
-        # An Allow in Claude Code's own prompt (passbook_hook.py) left a ticket in this
-        # command's environment. Taken out here, before anything is started that could
-        # inherit it, and spent on this run's first call to the broker.
+        # Inside Claude Code, say which chat this run is in, so an Allow in that chat's
+        # permission prompt (passbook_hook.py) can be matched to it. Said once, on this
+        # run's first call to the broker, and forgotten when the run is done.
         import passbook_broker
+    except ImportError:
+        return _cmd_run(args, command)
+    passbook_broker.carry_chat_ticket(command)
+    try:
+        return _cmd_run(args, command)
+    finally:
+        passbook_broker._carried_chat()
 
-        passbook_broker.carry_chat_ticket(command)
-    except Exception:  # noqa: BLE001 - without it the run asks in PassBook, as before
-        pass
+
+def _cmd_run(args: argparse.Namespace, command: list[str]) -> int:
     who = caller("passbook-run", args)
     said, reason = _run_reason(args, command)
     # Where this command is about to put a key, worked out before it runs and

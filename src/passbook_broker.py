@@ -964,8 +964,8 @@ def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, st
             return "passkey", ""
     except Exception:  # noqa: BLE001 — a wrong code and a missing vault are both "no"
         return "", "That did not open this vault, so nothing was changed."
-    return "", ("A change to the rules is put in force by the vault's owner: its password, a passkey, "
-                "or its recovery code.")
+    return "", ("A change to the rules needs the owner's approval: PassBook's password, a passkey, "
+                "or the recovery code.")
 
 
 def _owner_ticket() -> str:
@@ -1021,7 +1021,7 @@ def _rules_op(payload: Mapping[str, Any], root: Path | None,
     expect = str(payload.get("expect") or "")
     if expect and expect != status["digest"]:
         return {"ok": False, "code": "changed", "changes": status["changes"], "digest": status["digest"],
-                "error": "The rules were changed again after that was asked, so nothing was put in force. "
+                "error": "The rules were changed again after that was asked, so nothing was approved. "
                          "Look at what is waiting now."}
     proof, why = _owner_proof(payload, root)
     if not proof:
@@ -1879,6 +1879,12 @@ def _not_a_persons_allow(transcript: str, tool_use_id: str) -> str:
         if (isinstance(said, Mapping) and said.get("type") == "hook_permission_decision"
                 and said.get("toolUseID") == tool_use_id):
             return "a hook answered Claude Code's prompt, not the owner, so PassBook asks instead"
+        # A call that has its result already finished, or was denied: whatever is
+        # running now is another command, and the prompt was not shown for it.
+        if entry.get("type") == "user" and any(
+                isinstance(block, Mapping) and block.get("type") == "tool_result"
+                and block.get("tool_use_id") == tool_use_id for block in content):
+            return "that prompt was already answered, for another run, so PassBook asks instead"
     if not seen:
         return "Claude Code's prompt could not be checked, so PassBook asks instead"
     return ""
@@ -1887,7 +1893,7 @@ def _not_a_persons_allow(transcript: str, tool_use_id: str) -> str:
 def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
                policy: Mapping[str, Any], agent: str = "", *, prompt: bool = False,
                command_sha: str = "", transcript: str = "",
-               tool_use_id: str = "") -> dict[str, Any] | None:
+               tool_use_id: str = "", session: str = "") -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
         return None
@@ -1907,11 +1913,32 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                             "project": project, "agent": agent, "expires": now + lasts,
                             "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
                             "command_sha": command_sha, "transcript": transcript,
-                            "tool_use_id": tool_use_id}
+                            "tool_use_id": tool_use_id, "session": session}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
             "expires_in": int(lasts)}
+
+
+def _prompt_ticket_for(chat: Mapping[str, Any], *, app: str, asked: list[str], workspace: str,
+                       project: str) -> str:
+    """The newest prompt ticket this Claude Code session holds for this run, or "".
+
+    A prompt's ticket never travels in the command: it showed in Claude Code's
+    prompt (Liam, 2026-11-30, of the card: "very ugly"). The run is matched to the
+    prompt instead by the session it runs in, the keys and, when the hook could read
+    it, the exact command. Called with _PENDING_LOCK held.
+    """
+    session = str(chat.get("session") or "")
+    if not session:
+        return ""
+    now = time.time()
+    found = [(held["expires"], name) for name, held in _TICKETS.items()
+             if held.get("prompt") and held.get("session") == session and held["expires"] > now
+             and held["app"] == app and held["workspace"] == workspace and held["project"] == project
+             and set(asked) <= set(held["keys"])
+             and (not held.get("command_sha") or held["command_sha"] == str(chat.get("command_sha") or ""))]
+    return max(found)[1] if found else ""
 
 
 def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspace: str,
@@ -1922,7 +1949,9 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
     it gets one try, and a near miss does not leave it lying about for another.
     """
     with _PENDING_LOCK:
-        held = _TICKETS.pop(str(chat.get("ticket") or ""), None)
+        held = _TICKETS.pop(str(chat.get("ticket") or ""), None) if chat.get("ticket") else \
+            _TICKETS.pop(_prompt_ticket_for(chat, app=app, asked=asked, workspace=workspace,
+                                            project=project), None)
     now = time.time()
     if (not held or held["expires"] <= now or held["app"] != app
             or held["workspace"] != workspace or held["project"] != project
@@ -1989,7 +2018,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
         else:
             asked.append(key)
     if asked and isinstance(chat, Mapping):
-        if chat.get("ticket"):
+        if chat.get("ticket") or chat.get("session"):
             said = _chat_answer(chat, app=app, asked=asked, workspace=workspace,
                                 project=project, policy=policy, root=root)
             if said == "approve":
@@ -2073,12 +2102,13 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
     reason = str(payload.get("reason") or "")[:200]
     transcript = _claude_transcript(str(payload.get("transcript") or ""))
     tool_use_id = str(payload.get("tool_use_id") or "")
-    if not transcript or not _TOOL_USE_ID.match(tool_use_id):
+    session = str(payload.get("session") or "")
+    if not transcript or not _TOOL_USE_ID.match(tool_use_id) or not _TOOL_USE_ID.match(session):
         # Nothing to tell a person's Allow from a hook's by: the run asks in PassBook.
         return {"ok": True, "needed": True, "card": None}
     card = _chat_card(app, asked, reason, workspace, project, policy, agent, prompt=True,
                       command_sha=str(payload.get("command_sha") or "")[:128],
-                      transcript=str(transcript), tool_use_id=tool_use_id)
+                      transcript=str(transcript), tool_use_id=tool_use_id, session=session)
     if card is None:
         return {"ok": True, "needed": True, "card": None}
     status = (caller or {}).get("status", "unknown")
@@ -2448,8 +2478,9 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
         agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
         # Only a ticket rides on a streamed run (the run after an Allow in Claude Code's
         # prompt). An offer would need a card handed back, and this answer is a stream.
-        chat={"ticket": chat.get("ticket"), "answer": chat.get("answer"), "remember": "",
-              "command_sha": chat.get("command_sha")} if chat and chat.get("ticket") else None,
+        chat={"ticket": chat.get("ticket"), "session": chat.get("session"), "answer": chat.get("answer"),
+              "remember": "", "command_sha": chat.get("command_sha")}
+        if chat and (chat.get("ticket") or chat.get("session")) else None,
         # A run that has gone quiet reads as a hung command. Say what it is waiting
         # for, on stderr, so a person sees it and an agent can tell its owner.
         waiting=lambda keys: send({"t": "err", "d": (
@@ -3126,7 +3157,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             asked.append(key)
 
     chat = payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None
-    if asked and chat and chat.get("ticket"):
+    if asked and chat and (chat.get("ticket") or chat.get("session")):
         # The run after an Allow in Claude Code's own prompt (passbook_hook.py).
         said = _chat_answer(chat, app=app, asked=asked, workspace=asking_workspace,
                             project=asking_project, policy=policy, root=root)
@@ -3563,14 +3594,17 @@ def offers_capture(*, root: Path | None = None) -> bool:
     return bool(answer and answer.get("ok") and answer.get("capture"))
 
 
-# ── the ticket an Allow in Claude Code's prompt left for this run ──────────
+# ── a run inside Claude Code says which chat it is in ─────────────────────
 #
 # PassBook's hook (passbook_hook.py) shows Claude Code's own permission prompt
-# and, when the person allows the command, Claude Code runs it with this ticket
-# in its environment. `run` takes it out before anything else can inherit it and
-# spends it on its first call to the broker.
+# and leaves a prompt ticket with the broker, held for that chat (its session id)
+# and that command. When the person allows it, Claude Code runs the command and
+# `run` says which chat it runs in; the broker spends the ticket that matches.
+# Nothing is added to the command, so the prompt shows the agent's command as
+# written. (1.10.44 to 1.10.46 exported the ticket in it: "very ugly", and the
+# ticket was on screen.)
 
-CHAT_TICKET_ENV = "PASSBOOK_CHAT_TICKET"
+CLAUDE_SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 _CARRIED: dict[str, str] = {}
 
 
@@ -3581,19 +3615,19 @@ def command_sha(argv: Sequence[str]) -> str:
 
 
 def carry_chat_ticket(command: Sequence[str]) -> bool:
-    """Take a ticket out of this process's environment and hold it for this run."""
-    ticket = os.environ.pop(CHAT_TICKET_ENV, "").strip()
+    """Remember, for this run, which Claude Code chat it runs in and what it runs."""
+    session = os.environ.get(CLAUDE_SESSION_ENV, "").strip()
     _CARRIED.clear()
-    if ticket:
-        _CARRIED.update(ticket=ticket, command_sha=command_sha(command))
-    return bool(ticket)
+    if session and _TOOL_USE_ID.match(session):
+        _CARRIED.update(session=session, command_sha=command_sha(command))
+    return bool(_CARRIED)
 
 
 def _carried_chat() -> dict[str, str] | None:
-    """The carried ticket as a chat answer, once. A second call gets nothing."""
-    if not _CARRIED.get("ticket"):
+    """What this run says about its chat, once. A second call gets nothing."""
+    if not _CARRIED.get("session"):
         return None
-    said = {"ticket": _CARRIED["ticket"], "answer": "approve", "remember": "",
+    said = {"session": _CARRIED["session"], "answer": "approve", "remember": "",
             "command_sha": _CARRIED.get("command_sha", "")}
     _CARRIED.clear()
     return said
@@ -3602,7 +3636,7 @@ def _carried_chat() -> dict[str, str] | None:
 def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str = "",
                agent: str = "", command: Sequence[str] | None = None,
                environ: Mapping[str, str] | None = None,
-               transcript: str = "", tool_use_id: str = "",
+               transcript: str = "", tool_use_id: str = "", session: str = "",
                root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """The hook's question: would these keys wait on the owner, and may the chat answer?
 
@@ -3612,7 +3646,7 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
         "op": "chat_offer", "app": app, "keys": list(keys), "reason": reason,
         "project": project, "workspace": _here(root), "agent": agent,
         "command_sha": command_sha(command) if command else "",
-        "transcript": transcript, "tool_use_id": tool_use_id,
+        "transcript": transcript, "tool_use_id": tool_use_id, "session": session,
     }
     if agent:
         payload.update(account=access.agent_account(environ), picture=access.agent_picture(environ),

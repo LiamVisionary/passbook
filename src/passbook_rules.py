@@ -151,8 +151,41 @@ def _flat(value: Any, path: str, out: dict[str, str]) -> None:
     out[path] = "(none)" if value in (None, "", {}) else str(value)
 
 
+# Said the way the window says it. The card used to read `chat: once → off` and
+# `default.mode: ask → always`, which is the file's spelling, not anybody's
+# (Liam, 2026-11-30: "how will most end users know??").
+_MODE_WORDS = {"always": "use it without asking", "ask": "ask me first", "window": "only at set times",
+               "never": "never", "(none)": "the usual"}
+_CHAT_WORDS = {"off": "never", "once": "once, in the chat", "short": "once, in the chat",
+               "full": "once, in the chat", "(none)": "once, in the chat"}
+_READS_WORDS = {"open": "apps may read values", "sealed": "only into commands PassBook runs",
+                "(none)": "apps may read values"}
+_GUARD_WORDS = {"commands": "commands it may go into", "destinations": "sites it may be sent to"}
+
+
+def _said(where: str, old: str, new: str) -> str:
+    part = where.split(".")
+
+    def arrow(words: Mapping[str, str]) -> str:
+        return f"{words.get(old, old)} → {words.get(new, new)}"
+
+    if where == "default.mode":
+        return f"Every app: {arrow(_MODE_WORDS)}"
+    if where == "agents.mode":
+        return f"Coding agents: {arrow(_MODE_WORDS)}"
+    if where == "chat":
+        return f"Answering in an agent's chat: {arrow(_CHAT_WORDS)}"
+    if where == "reads":
+        return f"Reading values: {arrow(_READS_WORDS)}"
+    if len(part) == 4 and part[0] == "apps" and part[2:] == ["default", "mode"]:
+        return f"{part[1]}: {arrow(_MODE_WORDS)}"
+    if len(part) == 3 and part[0] == "guards":
+        return f"{part[1]}, {_GUARD_WORDS.get(part[2], part[2])}: {arrow({'(none)': 'none'})}"
+    return f"{where}: {arrow({'(none)': 'none'})}"
+
+
 def changes(enforced: Mapping[str, Any], proposed: Mapping[str, Any]) -> list[str]:
-    """Each thing a waiting change would alter, as `where: before → after`. Names and settings only.
+    """Each thing a waiting change would alter, in words: `what: before → after`. Names and settings only.
 
     A policy holds no value of any key, so nothing here can either. Long ones
     are cut: this is read by a person deciding whether to type a password.
@@ -167,7 +200,7 @@ def changes(enforced: Mapping[str, Any], proposed: Mapping[str, Any]) -> list[st
         if old == new:
             continue
         clip = lambda text: text if len(text) <= 60 else text[:57] + "…"  # noqa: E731
-        lines.append(f"{where}: {clip(old)} → {clip(new)}")
+        lines.append(_said(where, clip(old), clip(new)))
     if len(lines) > _LISTED:
         lines = lines[:_LISTED] + [f"and {len(lines) - _LISTED} more"]
     return lines

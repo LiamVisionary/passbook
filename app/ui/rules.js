@@ -41,17 +41,17 @@ window.createPassbookRules = function ({ invoke, container, esc, repaint, waitin
     container.hidden = false;
     const lines = (rules.changes || []).map((line) => `<li class="mono">${esc(line)}</li>`).join("");
     container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead">
-        <h1>Confirm it is you</h1>
-        <p class="aorigin">A change to the rules PassBook enforces is waiting. Nothing below is in force until you put it in force.</p></div>
+        <h1>Approve this change?</h1>
+        <p class="aorigin">Something changed your PassBook rules. Nothing below happens until you approve it.</p></div>
       <form class="akeys" id="rules-form">
         <div class="akey"><span class="aplain">What would change</span>
-          <ul class="ruleslist">${lines || "<li>The rules on disk differ from the ones in force.</li>"}</ul></div>
+          <ul class="ruleslist">${lines || "<li>The saved rules differ from the ones PassBook is using.</li>"}</ul></div>
         <p class="aorigin">If you did not make this change, or ask an agent to, discard it.</p>
         ${ticket ? "" : `<div class="akey"><label class="aplain" for="rules-password">PassBook password</label>
           <input id="rules-password" type="password" autocomplete="current-password" maxlength="4096" ${busy ? "disabled" : ""}></div>`}
         ${error ? `<p class="aerr" role="alert">${esc(error)}</p>` : ""}
         <div class="arow"><button class="aghost" type="button" data-rules-discard ${busy ? "disabled" : ""}>Discard</button>
-          <button class="aprimary" type="submit" ${busy ? "disabled" : ""}>${busy ? "Putting it in force…" : "Put in force"}</button></div>
+          <button class="aprimary" type="submit" ${busy ? "disabled" : ""}>${busy ? "Approving…" : "Approve"}</button></div>
       </form><button class="alink" data-rules-later ${busy ? "disabled" : ""}>Decide later</button></div></div>`;
     const box = container.querySelector("#rules-password");
     if (box) { box.value = typed; if (!busy) box.focus(); }
@@ -61,7 +61,7 @@ window.createPassbookRules = function ({ invoke, container, esc, repaint, waitin
       event.preventDefault();
       const password = box ? box.value : "";
       if (box) box.value = "";
-      if (!ticket && !password) { error = "Type this vault's password to put the change in force."; draw(rules, true); return; }
+      if (!ticket && !password) { error = "Type your PassBook password to approve it."; draw(rules, true); return; }
       void decide("rules_confirm", { password, expect: rules.digest });
     };
   }
@@ -77,7 +77,7 @@ window.createPassbookRules = function ({ invoke, container, esc, repaint, waitin
     } catch (caught) {
       error = String(caught);
       // A ticket that ran out is not an error to show: ask for the password.
-      if (/password|owner/i.test(error) && ticket) { ticket = false; error = "Type this vault's password to put the change in force."; }
+      if (/password|owner/i.test(error) && ticket) { ticket = false; error = "Type your PassBook password to approve it."; }
     } finally {
       busy = false; repaint();
     }

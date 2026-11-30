@@ -4733,8 +4733,8 @@ Use the copy button to put it on the clipboard."
   function attentionItems() {
     if (!state) return [];
     const items = [];
-    if (rulesSheet.putOff()) items.push({ tone: "warn", glyph: "lock", title: "A change to your rules is waiting for you",
-      detail: "It is not in force until you confirm it is you.", rules: true });
+    if (rulesSheet.putOff()) items.push({ tone: "warn", glyph: "lock", title: "A change to your rules needs your OK",
+      detail: "Nothing changes until you approve it.", rules: true });
     const pending = (state.broker?.pending || []).length;
     if (pending) items.push({ tone: "warn", glyph: "inbox", title: `${pending} request${pending === 1 ? " is" : "s are"} waiting for your answer`,
       detail: "Something asked for a key and is waiting on you.", go: ["access", "Review"] });

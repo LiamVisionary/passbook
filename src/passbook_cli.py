@@ -179,17 +179,32 @@ def cmd_check(args: argparse.Namespace) -> int:
     So: **set** is readable here and now, **locked** is in the store but shut,
     and **missing** is genuinely absent. Each gets the remedy that matches, and
     only one of them is `add`.
-    """
-    _use_broker_for_sealed_values(caller("passbook-check", args), "presence check")
-    values = _store_values()
-    held = set(passbook.key_names())
 
-    refused = _refusals([k for k in args.keys if k in held], caller("passbook-check", args))
+    And it asks nobody. It used to open every sealed value in the store to answer
+    for one name, so an agent's `passbook check OPENAI_API_KEY` reached its owner
+    as "presence check wants to use 582 keys" (Liam, 2026-11-30: "why do my agents
+    often request all my keys instead of just what they need?"). Now it opens only
+    the keys it names, and a key that would wait on its owner is reported from its
+    name alone: the question belongs to the command that uses it.
+    """
+    app = caller("passbook-check", args)
+    held = set(passbook.key_names())
+    asks = _would_ask([k for k in args.keys if k in held], app)
+    opening = [k for k in args.keys if k in held and k not in asks]
+    if opening:  # an empty list would mean every key in the store
+        _use_broker_for_sealed_values(app, "presence check", opening)
+    values = _store_values()
+
+    refused = _refusals([k for k in args.keys if k in held and k not in asks], app)
     missing, locked, sealed_off, unavailable = [], [], [], []
     transport = None
     for key in args.keys:
         value = values.get(key, "")
-        if value and key not in refused:
+        if key in asks:
+            if not args.quiet:
+                print(f"{key}: set; its owner is asked before each use")
+                _print_account(key)
+        elif value and key not in refused:
             detail = f" ({len(value)} chars)" if args.length else ""
             if not args.quiet:
                 print(f"{key}: set{detail}")
@@ -225,6 +240,10 @@ def cmd_check(args: argparse.Namespace) -> int:
             if not args.quiet:
                 print(f"{key}: missing")
 
+    if asks and not args.quiet:
+        print(f"\nPresent, and used with its owner's yes: {', '.join(asks)}")
+        print(f"Run what needs it:  passbook run --only {','.join(asks)} -- <command>"
+              "   (in Claude Code the owner answers in the chat)")
     if unavailable:
         return _fail("Present, but their current availability could not be checked: " + ", ".join(unavailable),
                      transport.get("error", "Check this process's access to PassBook."))
@@ -3579,6 +3598,30 @@ def cmd_run(args: argparse.Namespace) -> int:
     except OSError as error:
         return _fail(f"Could not run {command[0]}: {error}")
     return 0  # unreachable; execvpe replaces this process
+
+
+def _would_ask(keys: list[str], app: str) -> list[str]:
+    """Which of these would wait on their owner if this caller used them now.
+
+    The same decision `_owner_decides` makes, open unlocks included, taken here
+    without asking: a check only needs to know, and the asking is for a use.
+    """
+    try:
+        import passbook_access as access
+
+        policy = access.read_policy()
+        project = passbook.project()
+        agent = access.agent_runtime()
+    except Exception:  # noqa: BLE001 - a policy that cannot be read asks nothing
+        return []
+    found = []
+    for key in keys:
+        try:
+            if access.decide_key(app, key, policy, project=project, agent=agent)["outcome"] == "ask":
+                found.append(key)
+        except Exception:  # noqa: BLE001
+            continue
+    return found
 
 
 def _refusals(keys: list[str], app: str) -> dict[str, str]:

@@ -1225,3 +1225,46 @@ def test_a_prompt_ticket_works_on_a_sealed_store_and_on_sealed_reads(sealed_chec
         ran = _run_with_ticket(card["ticket"])
 
         assert ran.stdout.strip() == f"held {len('a-value')}", (reads, ran.stderr)
+
+
+# ── a presence check asks for nothing ──────────────────────────────────────
+#
+# Liam, 2026-11-30: 'i often get "presence check wants to use 582 keys" why?' Because
+# `passbook check ONE_KEY` opened every sealed value in the store to answer for one
+# name, and with agents made to ask, that was a request for all of them.
+
+
+def _presence_rows() -> list[dict]:
+    return [row for row in passbook_stamp.read_stamps(limit=200) if "presence check" in str(row.get("reason", ""))]
+
+
+@pytestmark_broker
+def test_a_check_of_a_key_that_would_ask_asks_nobody(sealed_checked):
+    started = time.monotonic()
+    done = _cli_as("claude-code", "check", "ALPHA")
+
+    assert time.monotonic() - started < 3, "it did not wait on the owner"
+    assert done.returncode == 0, done.stderr
+    assert "ALPHA: set; its owner is asked before each use" in done.stdout
+    assert "passbook run --only ALPHA" in done.stdout
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == []
+    assert _presence_rows() == [], "nothing was asked for, so nothing was recorded"
+
+
+@pytestmark_broker
+def test_a_check_opens_only_the_keys_it_names(sealed_checked):
+    access.write_policy({"default": {"mode": "always"}})
+
+    done = _cli_as("claude-code", "check", "ALPHA")
+
+    assert done.returncode == 0 and "ALPHA: set" in done.stdout, done.stderr
+    keys = {key for row in _presence_rows() for key in row.get("keys", [])}
+    assert keys == {"ALPHA"}, f"asked for {sorted(keys)} to check one key"
+
+
+@pytestmark_broker
+def test_a_check_of_only_missing_names_opens_nothing(sealed_checked):
+    done = _cli_as("claude-code", "check", "NOT_A_KEY")
+
+    assert "NOT_A_KEY: missing" in done.stdout
+    assert _presence_rows() == [], "an empty list of keys is not every key"

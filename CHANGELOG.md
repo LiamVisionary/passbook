@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.46] — 2026-11-30
+
+### An Allow that a hook gave is not yours
+
+- 1.10.44's prompt was answered without you on Liam's Mac: Claude Code lets any PermissionRequest hook answer its own
+  permission prompt, and HivemindOS's hook allowed the key request by the chat's mode, two seconds after it was raised.
+  No prompt was ever shown and the key was used.
+- PassBook now reads the chat's transcript when the Allow is spent. Claude Code writes a hook's answer there before the
+  command runs. If a hook answered, or the call cannot be found, the request waits in PassBook instead and the record
+  says why. An Allow pressed in a hook's own window (HivemindOS's notch) counts as a hook's and is asked again in
+  PassBook.
+- What a person's own click in the chat looks like before the command runs is not written anywhere, so this catches
+  answers that are recorded as a hook's. HivemindOS is changing its chat modes to never answer a PassBook key request.
+
 ## [1.10.45] — 2026-11-30
 
 ### A presence check asks for nothing

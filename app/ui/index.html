@@ -470,8 +470,9 @@
 
   /* A request for a key: who, which keys, what for, then how long and yes or no.
      Drawn as a card, not a banner, because it is read before it is answered. */
-  .keyask { background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
-         border-radius: var(--radius); padding: 13px 15px 12px; margin-bottom: 14px; box-shadow: var(--shadow); }
+  /* No stripe down one side, on this or any card (Liam, 2026-11-30): a whole, quiet card. */
+  .keyask { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+         padding: 16px 18px 14px; margin-bottom: 14px; box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.06); }
   .keyask .who { font-size: 13.5px; line-height: 1.4; }
   .keyask .who b { font-weight: 650; }
   .keyask .keys { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
@@ -641,9 +642,9 @@
     font: inherit; font-size: 10.5px; padding: 0 5px; margin: 0 2px 0 8px; border-radius: 5px;
     background: var(--chip2); color: var(--ink2);
   }
-  /* The row the arrow keys are on. A bar down the leading edge, so it reads on an open row too, where a
-     background alone would be the same gray the open row already has. */
-  .keyrow.cursor { background: var(--bg2); box-shadow: inset 3px 0 0 var(--accent); }
+  /* The row the arrow keys are on. A thin ring all the way round, so it reads on an open row too, where a
+     background alone would be the same gray the open row already has. Never a bar down one side. */
+  .keyrow.cursor { background: var(--bg2); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent); }
   /* Shown from the moment the eye is pressed until the picture is on screen.
      Same box as the value it is standing in for, so the row does not move when
      one becomes the other. */
@@ -1132,7 +1133,7 @@
   /* The one request a notification was about, on its own, over the requests page.
      Below the sign-in screen (z 100): a locked window is opened first. */
   #req {
-    position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px;
+    position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 24px; overflow-y: auto;
     background: color-mix(in srgb, var(--bg) 72%, transparent);
     -webkit-backdrop-filter: blur(14px) saturate(1.1); backdrop-filter: blur(14px) saturate(1.1);
     transition: opacity .38s ease, background-color .38s ease;
@@ -1172,6 +1173,41 @@
   #req .rfoot button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--accent); cursor: default; padding: 0; }
   #req .rerr { margin: 0; font-size: 12.5px; color: var(--bad, #c0392b); }
 
+  /* A request, as both cards show it: who (and which account), why, which keys, and what
+     the system says about where it comes from. */
+  .rq-who { display: flex; align-items: center; gap: 11px; }
+  .rq-av { flex: 0 0 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
+           font-weight: 700; font-size: 15px; color: #fff; letter-spacing: -.02em;
+           background: linear-gradient(135deg, var(--rq-a, #d97757), var(--rq-b, #b4532e)); box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); }
+  .rq-id { min-width: 0; flex: 1; }
+  .rq-name { font-weight: 650; font-size: 14px; color: var(--ink1); line-height: 1.25; }
+  .rq-acct { font-size: 12px; color: var(--ink3); overflow-wrap: anywhere; line-height: 1.35; }
+  .rq-when { flex: 0 0 auto; font-size: 11.5px; color: var(--ink3); text-align: right; line-height: 1.35; }
+  .rq-why { margin: 2px 0 0; font-size: 17px; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; color: var(--ink1); }
+  .rq-why.quiet { font-size: 15px; font-weight: 600; }
+  .rq-wants { font-size: 12.5px; color: var(--ink2); margin-top: 2px; }
+  .rq-keys { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rq-keys > span, .rq-all span { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--chip2);
+                                  border-radius: 6px; padding: 3px 8px; color: var(--ink1); }
+  .rq-more { font: inherit; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft);
+             border: 0; border-radius: 6px; padding: 4px 9px; cursor: default; }
+  /* The rest of the keys: half a card high at most, fading where there is more to scroll to. */
+  .rq-all { max-height: 168px; overflow-y: auto; display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0;
+            overscroll-behavior: contain; scrollbar-width: thin; }
+  .rq-all.fade-bottom { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+                        mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent); }
+  .rq-all.fade-top { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px);
+                     mask-image: linear-gradient(to bottom, transparent, #000 28px); }
+  .rq-all.fade-top.fade-bottom { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+                                 mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
+  .rq-facts { display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; font-size: 12px; margin: 0;
+              padding-top: 11px; border-top: 1px solid var(--line); }
+  .rq-facts dt { color: var(--ink3); }
+  .rq-facts dd { margin: 0; color: var(--ink2); overflow-wrap: anywhere; }
+  .rq-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
+             border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
+  .rq-warn b { font-weight: 650; }
+
   /* An answer, said back for a moment before the request leaves: a mark that pops in and draws
      its tick, and one line saying what now holds. */
   .donemark { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center;
@@ -1193,8 +1229,8 @@
   /* The card on the requests page: said back, then folded away so the list closes over it. */
   .keyask { transition: max-height .42s cubic-bezier(.4,0,.2,1), opacity .32s ease, margin .42s ease,
                         padding .42s ease, border-color .25s ease, transform .42s ease; overflow: hidden; }
-  .keyask.settled { border-left-color: var(--good); }
-  .keyask.settled.no { border-left-color: var(--line2); }
+  .keyask.settled { background: color-mix(in srgb, var(--good) 7%, var(--card)); border-color: color-mix(in srgb, var(--good) 30%, var(--line)); }
+  .keyask.settled.no { background: var(--card); border-color: var(--line); }
   .keyask .donebox { justify-items: start; text-align: left; grid-template-columns: auto 1fr; align-items: center;
                      column-gap: 12px; padding: 4px 0; }
   .keyask .donebox .donemark { width: 34px; height: 34px; grid-row: span 2; }
@@ -2130,16 +2166,10 @@ Use the copy button to put it on the clipboard."
     reqLayer.hidden = false;
     reqLayer.innerHTML = `
       <section class="rcard${focusReq.fresh ? " entering" : ""}" role="dialog" aria-modal="true" aria-label="${esc(askerOf(shown) || "A program")} ${esc(doing)}">
-        <div class="rhead"><span class="rmark">${icon("key")}</span>
-          <div><h1>${esc(askerOf(shown) || "A program")} ${esc(doing)}</h1>
-            <p class="rwhen">${focusReq.gone ? "This request is no longer waiting. Its agent was told nobody answered, and asks again if it still needs the key."
-              : until ? `Waiting for your answer until ${esc(until)}.` : "Waiting for your answer."}</p></div></div>
-        <div class="keys">${keys.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}</div>
-        ${reason || (shown.workspace && shown.workspace !== "main") || (shown.agent && shown.app && shown.app !== shown.agent) ? `<dl>
-          ${reason ? `<dt>For</dt><dd>${esc(reason)}</dd>` : ""}
-          ${shown.workspace && shown.workspace !== "main" ? `<dt>Workspace</dt><dd>${esc(shown.workspace)}</dd>` : ""}
-          ${shown.agent && shown.app && shown.app !== shown.agent ? `<dt>Through</dt><dd class="mono">${esc(shown.app)}</dd>` : ""}
-        </dl>` : ""}
+        ${requestWho(shown)}
+        ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer waiting: its agent was told nobody answered, and asks again if it still needs the key.</p>` : ""}
+        ${requestWhy(shown)}
+        ${requestFacts(shown, { until: !focusReq.gone })}
         ${focusReq.gone ? `<div class="go"><button class="yes" data-rclose="1">Close</button></div>` : `
           ${choices.length ? `<div class="span"><span>Allow</span>
             <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
@@ -2153,6 +2183,7 @@ Use the copy button to put it on the clipboard."
           <button data-rall="1">${others ? "See all requests" : "See all permissions"}</button></div>
       </section>`;
     focusReq.fresh = false;
+    wireKeyLists(reqLayer, paintFocusedRequest);
     reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
     reqLayer.querySelectorAll("[data-rall],[data-rclose]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
     const answer = async (approve) => {
@@ -2196,7 +2227,7 @@ Use the copy button to put it on the clipboard."
       const rest = (request.keys || []).length - 3;
       const verb = { add: "wants to add", modify: "wants to change",
                      delete: "wants to remove" }[request.kind] || "is asking to use";
-      const reason = plainReason(request.reason);
+      const reason = splitReason(request.reason).why;
       unseenAnnounced += 1;
       lastAnnounced = request.id;
       try {
@@ -5432,6 +5463,15 @@ Use the copy button to put it on the clipboard."
   function plainReason(text) {
     return String(text || "").replace(/\s*\[[a-z]+ caller\]\s*$/, "").replace(/^approved:\s*/, "");
   }
+  /** The agent's reason and the command PassBook added to it: `passbook run` says
+   *  "deploy the site (run wrangler)", and with no reason of its own "run node (run node)". */
+  function splitReason(text) {
+    const plain = plainReason(text);
+    const found = plain.match(/^(.*?)\s*\(run ([^()]+)\)$/);
+    if (!found) return { why: plain, command: "" };
+    const why = found[1].trim();
+    return { why: why === `run ${found[2]}` ? "" : why, command: found[2].trim() };
+  }
   function timeLeft(seconds) {
     if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))} min left`;
     if (seconds < 172800) return `${Math.round(seconds / 3600)} h left`;
@@ -5440,6 +5480,101 @@ Use the copy button to put it on the clipboard."
 
   /** One waiting request. A request to use a key offers how long the answer stands, as one
    *  segmented choice; a request to add, change or remove one is answered each time. */
+  /** Which keys are open on each request card, and where each list was scrolled to: the
+   *  cards are rebuilt on every refresh, and a list that snapped shut or back to the top
+   *  under the pointer would be unreadable. */
+  const keysOpen = {}, keysScroll = {};
+  const KEYS_SHOWN = 5;
+  const AGENT_TINT = { "claude-code": ["#d97757", "#b4532e"], codex: ["#3a3f47", "#16181c"], cursor: ["#3a3f47", "#101114"],
+                       "gemini-cli": ["#4b8bf5", "#7b5cf0"], hermes: ["#7c5cff", "#4b2fd1"] };
+
+  function whenWords(stamp) {
+    const at = Date.parse(stamp || "");
+    if (!at) return "";
+    const ago = Math.max(0, Math.round((Date.now() - at) / 1000));
+    const clock = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return ago < 45 ? `${clock} · just now` : ago < 3600 ? `${clock} · ${Math.round(ago / 60)} min ago` : clock;
+  }
+
+  /** The head of a request: the agent, the account it says it is, and when it asked. */
+  function requestWho(p) {
+    const name = askerOf(p) || "A program";
+    const [a, b] = AGENT_TINT[p.agent] || ["#8a8f98", "#5b6068"];
+    const where = p.where || {};
+    const account = [p.account, where.profile && where.profile !== where.app ? where.profile : ""].filter(Boolean).join(" · ");
+    return `<div class="rq-who">
+        <span class="rq-av" style="--rq-a:${a};--rq-b:${b}" aria-hidden="true">${esc(name.trim().charAt(0).toUpperCase() || "?")}</span>
+        <div class="rq-id"><div class="rq-name">${esc(name)}</div>
+          ${account ? `<div class="rq-acct">${esc(account)}</div>` : ""}</div>
+        <div class="rq-when">${esc(whenWords(p.asked))}</div></div>`;
+  }
+
+  /** The reason as the headline, and which keys, a few at a time. */
+  function requestWhy(p) {
+    const keys = p.keys || [];
+    const reason = splitReason(p.reason).why;
+    const verb = { add: "wants to add", modify: "wants to change", delete: "wants to remove" }[p.kind] || "wants to use";
+    const what = keys.length === 1 ? "this key" : `${keys.length} keys`;
+    const open = Boolean(keysOpen[p.id]);
+    const shown = keys.slice(0, KEYS_SHOWN);
+    const rest = keys.length - shown.length;
+    const head = reason
+      ? `<div><p class="rq-why">${esc(reason.charAt(0).toUpperCase() + reason.slice(1))}</p><div class="rq-wants">${esc(verb)} ${esc(what)}</div></div>`
+      : `<div><p class="rq-why quiet">${esc(verb.charAt(0).toUpperCase() + verb.slice(1))} ${esc(what)}</p>
+           <div class="rq-wants">It gave no reason.</div></div>`;
+    const chips = open
+      ? `<div class="rq-all" data-keysbox="${esc(p.id)}">${keys.map((k) => `<span>${esc(k)}</span>`).join("")}</div>
+         <div class="rq-keys"><button class="rq-more" data-keysmore="${esc(p.id)}">Show fewer</button></div>`
+      : `<div class="rq-keys">${shown.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}
+           ${rest > 0 ? `<button class="rq-more" data-keysmore="${esc(p.id)}">+${rest} more</button>` : ""}</div>`;
+    return head + chips;
+  }
+
+  /** What the system reports about where the request comes from, and anything worth a second look. */
+  function requestFacts(p, { until = true } = {}) {
+    const where = p.where || {};
+    const keys = p.keys || [];
+    const storeSize = (state?.store?.keys || []).length;
+    const facts = [];
+    if (where.folder) facts.push(["Folder", `<span class="mono">${esc(where.folder)}</span>`]);
+    if (where.app) facts.push(["Runs in", esc(where.app + (where.profile && where.profile !== where.app ? ` (${where.profile})` : ""))]);
+    const command = splitReason(p.reason).command;
+    if (command) facts.push(["Runs", `<span class="mono">${esc(command)}</span>`]);
+    if (p.agent && p.app && p.app !== p.agent) facts.push(["Through", `<span class="mono">${esc(p.app)}</span>`]);
+    if (p.workspace && p.workspace !== "main") facts.push(["Workspace", esc(p.workspace)]);
+    const asked = Date.parse(p.asked || "");
+    if (until && asked && p.wait) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
+    const warn = [];
+    if (where.remote) warn.push("<b>It came in over SSH</b>, from another computer. Allow it only if you started that session.");
+    if (keys.length > 20 && storeSize && keys.length >= storeSize * 0.9) {
+      warn.push(`<b>It asked for every key in your store</b> (${keys.length}), not the ones it needs. Allowing hands it all of them; agents should name their keys with <span class="mono" style="white-space:nowrap">--only</span>.`);
+    } else if (keys.length > 20) {
+      warn.push(`<b>That is ${keys.length} keys.</b> Allowing gives it every one of them.`);
+    }
+    return `${facts.length ? `<dl class="rq-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
+      ${warn.map((w) => `<div class="rq-warn">${icon("alert")}<div>${w}</div></div>`).join("")}`;
+  }
+
+  /** The "+N more" button, the list's scroll position, and its fades, wherever cards are drawn. */
+  function wireKeyLists(root, repaint) {
+    root.querySelectorAll("[data-keysmore]").forEach((b) => b.onclick = () => {
+      const id = b.dataset.keysmore;
+      keysOpen[id] = !keysOpen[id];
+      if (!keysOpen[id]) delete keysScroll[id];
+      repaint();
+    });
+    root.querySelectorAll("[data-keysbox]").forEach((box) => {
+      const id = box.dataset.keysbox;
+      const fades = () => {
+        box.classList.toggle("fade-top", box.scrollTop > 2);
+        box.classList.toggle("fade-bottom", box.scrollTop + box.clientHeight < box.scrollHeight - 2);
+      };
+      if (keysScroll[id]) box.scrollTop = keysScroll[id];
+      fades();
+      box.addEventListener("scroll", () => { keysScroll[id] = box.scrollTop; fades(); }, { passive: true });
+    });
+  }
+
   /** What an answer now means, in one line, for the moment it is said back. */
   function answerWords(p, approve, span) {
     const who = askerOf(p) || "The program";
@@ -5505,15 +5640,12 @@ Use the copy button to put it on the clipboard."
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`;
     const reason = plainReason(p.reason);
     const standing = span && span !== "1h" && span !== "15m";
+    void doing; void reason;
     return `
-      <div class="keyask" data-ask="${esc(p.id)}">
-        <div class="who"><b>${esc(askerOf(p) || "A program")}</b> ${esc(doing)}</div>
-        <div class="keys">${keys.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}</div>
-        <dl>
-          ${reason ? `<dt>For</dt><dd>${esc(reason)}</dd>` : ""}
-          ${p.workspace && p.workspace !== "main" ? `<dt>Workspace</dt><dd>${esc(p.workspace)}</dd>` : ""}
-          ${p.agent && p.app && p.app !== p.agent ? `<dt>Through</dt><dd class="mono">${esc(p.app)}</dd>` : ""}
-        </dl>
+      <div class="keyask" data-ask="${esc(p.id)}" style="display:grid;gap:10px">
+        ${requestWho(p)}
+        ${requestWhy(p)}
+        ${requestFacts(p)}
         ${choices.length ? `<div class="span"><span>Allow</span>
           <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
             `<button data-span="${esc(p.id)}" data-for="${esc(c.for)}" aria-pressed="${c.for === span}">${esc(c.label)}</button>`).join("")}</div></div>` : ""}
@@ -8484,6 +8616,7 @@ Use the copy button to put it on the clipboard."
       reachLoading = true;
       loadReach().finally(() => { reachLoading = false; if (page === "access") paint(); });
     }
+    wireKeyLists(main, paint);
     main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () => answerOnPage(b, true));
     main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () => answerOnPage(b, false));
     main.querySelectorAll("[data-broker]").forEach((b) => b.onclick = () =>

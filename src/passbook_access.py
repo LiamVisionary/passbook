@@ -103,6 +103,7 @@ __all__ = [
     "agent_label",
     "agent_name",
     "agent_runtime",
+    "agent_account",
     "AGENT_ENV_MARKERS",
     "without_agent_markers",
     "agents_mode",
@@ -481,6 +482,32 @@ def agent_runtime(environ: Mapping[str, str] | None = None) -> str:
         if environ.get(variable):
             return name
     return ""
+
+
+_EMAIL = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,24}$")
+
+
+def agent_account(environ: Mapping[str, str] | None = None) -> str:
+    """The account the agent this process runs inside is signed in to, or "".
+
+    Shown beside a request so its owner can tell which of their accounts is asking. It
+    is the agent's own word, like its name: anything running as the same user can say
+    the same. Read from what the agent itself sets (the Claude desktop app gives each
+    session `CLAUDE_CODE_USER_EMAIL`), else from Claude Code's own login file, of which
+    only the account's email is read. Nothing that holds a token is opened.
+    """
+    environ = os.environ if environ is None else environ
+    said = str(environ.get("CLAUDE_CODE_USER_EMAIL") or "").strip()
+    if not said and agent_runtime(environ) == "claude-code":
+        folder = str(environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        path = Path(folder).expanduser() / ".claude.json" if folder else Path("~/.claude.json").expanduser()
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            said = str(((loaded.get("oauthAccount") or {}) if isinstance(loaded, dict) else {}).get("emailAddress") or "")
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            said = ""
+    said = said.strip()
+    return said if _EMAIL.match(said) else ""
 
 
 def agent_label(name: str) -> str:

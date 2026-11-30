@@ -49,7 +49,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
-__all__ = ["chain", "inside", "party", "peer_pid", "table"]
+__all__ = ["chain", "inside", "party", "peer_pid", "table", "where_from"]
 
 # Far more than any real ancestry, and a stop for a table that loops.
 _MAX_DEPTH = 64
@@ -135,3 +135,79 @@ def inside(pid: int, root: int, parents: Mapping[int, int]) -> bool | None:
     if not root or not pid or int(pid) not in parents:
         return None
     return int(root) in chain(int(pid), parents)
+
+
+# ── where a request comes from, as the system reports it ───────────────────
+#
+# A request says which agent sent it, and that is the agent's own word. What the
+# kernel reports about the asking process is harder to fake: the folder it runs
+# in, and the programs it runs under. A second Claude Code somebody started on
+# this Mac calls itself Claude Code and may well read the same login, but it does
+# not run in your project folder under your Claude app unless it is one.
+
+def _comm(pid: int) -> str:
+    """The executable a process runs, as `ps` reports it. Never its arguments or environment."""
+    try:
+        return subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(int(pid))], capture_output=True,
+                              text=True, timeout=5, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def _cwd(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/{int(pid)}/cwd")
+        except OSError:
+            return ""
+    try:
+        listed = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"],
+                                capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return next((line[1:] for line in listed.splitlines() if line.startswith("n")), "")
+
+
+def _home(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def _app_of(executable: str) -> str:
+    """`/Applications/Claude.app/Contents/MacOS/Claude` -> `Claude`; "" for anything not in an app."""
+    marker = ".app/Contents/"
+    if marker not in executable:
+        return ""
+    return executable[:executable.index(marker)].rsplit("/", 1)[-1]
+
+
+def where_from(pid: int, parents: Mapping[int, int] | None = None,
+               comm: Callable[[int], str] = _comm, cwd: Callable[[int], str] = _cwd) -> dict[str, Any]:
+    """The asking process's folder, the app it runs under, and whether it came in over SSH.
+
+    `profile` names which copy of an app's data the agent runs from, where an app keeps
+    several (the Claude desktop app keeps one folder per account: `Claude`, `Claude-Second`).
+    Every value is "" when it cannot be read, never a guess.
+    """
+    out = {"folder": "", "app": "", "profile": "", "remote": False}
+    if os.name == "nt" or not pid:
+        return out
+    folder = cwd(pid)
+    out["folder"] = _home(folder)[:200] if folder else ""
+    parents = table() if parents is None else parents
+    for each in chain(int(pid), parents):
+        exe = comm(each)
+        name = exe.rsplit("/", 1)[-1]
+        if name in ("sshd", "sshd-session", "sshd-auth"):
+            out["remote"] = True
+        if not out["profile"] and "/Application Support/" in exe:
+            # …/Application Support/<profile>/claude-code/<version>/…/claude
+            tail = exe.split("/Application Support/", 1)[1].split("/")
+            if len(tail) > 1 and tail[1] in ("claude-code",):
+                out["profile"] = tail[0][:40]
+        app = _app_of(exe)
+        if app:
+            # The outermost app wins (the chain is nearest first): the Claude desktop app
+            # ships its agent inside a bundle of its own, and "Claude" is what a person knows.
+            out["app"] = app[:40]
+    return out

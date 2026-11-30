@@ -401,10 +401,12 @@ def pending() -> list[dict[str, Any]]:
 def _queue(app: str, keys: list[str], reason: str,
            kind: str = "read", *, workspace: str = "", project: str = "",
            root: Path | None = None,
-           caller: Mapping[str, Any] | None = None, agent: str = "") -> tuple[str, threading.Event]:
+           caller: Mapping[str, Any] | None = None, agent: str = "",
+           account: str = "") -> tuple[str, threading.Event]:
     request_id = secrets.token_hex(4)
     event = threading.Event()
     party = _party_of(caller)
+    where = _where_of(caller)
     with _PENDING_LOCK:
         _PENDING[request_id] = {
             "id": request_id, "app": app, "keys": sorted(keys), "reason": reason,
@@ -412,6 +414,10 @@ def _queue(app: str, keys: list[str], reason: str,
             # The agent behind it, when the caller said it was one, and the name to
             # show for it. Both are the caller's own word, like `app`.
             "agent": agent, "asker": access.agent_label(agent) if agent else app,
+            # The account the agent says it is signed in to (its word), and what the
+            # system reports about the asking process: its folder, the app it runs
+            # under, whether it came in over SSH (passbook_lineage.where_from).
+            "account": account if agent else "", "where": where,
             "workspace": workspace or _here(root), "project": project,
             "_root": str(store_root(root)),
             "asked": access._stamp(access._now()), "decision": "", "event": event,
@@ -458,6 +464,18 @@ _PASSWORD_TRIES, _PASSWORD_WINDOW = 5, 600.0
 
 def _owner_check_on() -> bool:
     return os.environ.get(OWNER_CHECK_ENV, "").strip().lower() not in {"off", "0", "no", "false"}
+
+
+def _where_of(caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Where the asking process runs, as the system reports it. Empty when it cannot be told."""
+    pid = int((caller or {}).get("pid") or 0)
+    if not pid:
+        return {}
+    try:
+        import passbook_lineage
+        return passbook_lineage.where_from(pid)
+    except Exception:  # noqa: BLE001 - describing the asker must never fail the asking
+        return {}
 
 
 def _party_of(caller: Mapping[str, Any] | None) -> int:
@@ -1830,7 +1848,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  root: Path | None, workspace: str, project: str,
                  reason: str, caller: Mapping[str, Any] | None = None,
                  chat: Mapping[str, Any] | None = None,
-                 agent: str = "", waiting=None) -> tuple[list[str], list[tuple[str, str]]]:
+                 agent: str = "", waiting=None, account: str = "") -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -1869,7 +1887,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                 raise _NeedsAnswer(card)
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
-                                   root=root, caller=caller, agent=agent)
+                                   root=root, caller=caller, agent=agent, account=account)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -1889,6 +1907,12 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
 def _agent_of(payload: Mapping[str, Any]) -> str:
     """The agent a caller says it is running inside, or "". A claim, like its app name."""
     return access.agent_name(payload.get("agent"))
+
+
+def _account_of(payload: Mapping[str, Any]) -> str:
+    """The account a caller says its agent is signed in to, if it is shaped like one."""
+    said = str(payload.get("account") or "").strip()
+    return said if access._EMAIL.match(said) else ""
 
 
 def _card_answer(card: Mapping[str, Any]) -> dict[str, Any]:
@@ -2028,7 +2052,7 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -2116,7 +2140,7 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -2246,7 +2270,7 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
     allowed, refused = _decide_many(
         wanted, app=app, policy=policy, root=root,
         workspace=workspace, project=project, reason=reason, caller=caller,
-        agent=_agent_of(payload),
+        agent=_agent_of(payload), account=_account_of(payload),
         # A run that has gone quiet reads as a hung command. Say what it is waiting
         # for, on stderr, so a person sees it and an agent can tell its owner.
         waiting=lambda keys: send({"t": "err", "d": (
@@ -2924,7 +2948,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         # One prompt for the whole batch. Asking per key would train anyone into
         # approving without reading, which is worse than not asking at all.
         request_id, event = _queue(app, asked, reason, workspace=asking_workspace, project=asking_project,
-                                   root=root, caller=caller, agent=agent)
+                                   root=root, caller=caller, agent=agent, account=_account_of(payload))
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=asking_workspace, root=root)
         decision = _await_decision(request_id, event)
@@ -3371,6 +3395,7 @@ def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
         "env": {name: value for name, value in os.environ.items()
                 if value and name != "PASSBOOK_GRANT"},
         "agent": _agent_here(),
+        "account": access.agent_account() if _agent_here() else "",
     }
     if capture is not None:
         payload["capture"] = dict(capture)
@@ -3470,6 +3495,7 @@ def request_through_broker(
         "grant": os.environ.get("PASSBOOK_GRANT", ""),
         # Whether a coding agent is behind this, so the `agents` rule can apply to it.
         "agent": _agent_here(),
+        "account": access.agent_account() if _agent_here() else "",
         # As long as a person has to answer, and a little more. The fixed two minutes
         # gave up before a phone's three were over, and that read as "no broker".
     }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))

@@ -1023,3 +1023,45 @@ def test_the_window_is_never_started_with_an_agents_markers(monkeypatch):
     assert seen["env"] is not None and seen["env"].get("KEEP_ME") == "yes"
     assert not set(seen["env"]) & set(access.AGENT_ENV_MARKERS)
     assert access.agent_runtime(seen["env"]) == ""
+
+
+# ── who is asking, and from where ──────────────────────────────────────────
+
+
+def test_the_account_an_agent_says_it_is_signed_in_to(tmp_path):
+    """Shown beside its name, so a request from another of the owner's accounts is told apart.
+    The agent's own word; nothing that holds a token is opened."""
+    assert access.agent_account({"CLAUDE_CODE_USER_EMAIL": "liam@example.com", "CLAUDECODE": "1"}) == "liam@example.com"
+    (tmp_path / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "cli@example.com"}}))
+    assert access.agent_account({"CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": str(tmp_path)}) == "cli@example.com"
+    assert access.agent_account({"CLAUDE_CODE_USER_EMAIL": "not an email\nat all"}) == ""
+    assert access.agent_account({}) == "" or "@" in access.agent_account({})
+
+
+def test_where_a_request_comes_from_is_read_from_the_system():
+    exes = {24: "/bin/sh", 23: "/bin/zsh",
+            22: "/Users/me/Library/Application Support/Claude-Second/claude-code/2.1/abc/claude.app/Contents/MacOS/claude",
+            21: "/Applications/Claude.app/Contents/MacOS/Claude"}
+    parents = {24: 23, 23: 22, 22: 21, 21: 1}
+    where = lineage.where_from(24, parents, comm=exes.get, cwd=lambda pid: os.path.expanduser("~/code/hiveverse"))
+    assert where == {"folder": "~/code/hiveverse", "app": "Claude", "profile": "Claude-Second", "remote": False}
+
+    over_ssh = lineage.where_from(5, {5: 4, 4: 3, 3: 1}, comm={5: "/bin/zsh", 4: "/usr/sbin/sshd-session", 3: "/usr/sbin/sshd"}.get,
+                                  cwd=lambda pid: "/tmp")
+    assert over_ssh["remote"] is True and over_ssh["app"] == ""
+    assert lineage.where_from(0, {})["folder"] == ""
+
+
+@pytestmark_broker
+def test_a_waiting_request_carries_the_account_and_where_it_comes_from(checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    box, thread = _background(lambda: passbook_broker._ask({
+        "op": "spawn", "app": "passbook-run", "agent": "claude-code", "account": "liam@example.com",
+        "keys": ["ALPHA"], "reason": "release an update", "command": [sys.executable, "-c", "print(1)"]}, timeout=30.0))
+    waiting = _waiting()
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+    assert waiting["account"] == "liam@example.com"
+    assert waiting["where"].get("folder"), "the asking process's folder, from the system"
+    assert set(waiting["where"]) == {"folder", "app", "profile", "remote"}

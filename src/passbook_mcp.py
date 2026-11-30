@@ -586,6 +586,7 @@ def _tool_run_with_credentials(arguments: Mapping[str, Any],
         running = 90.0
     answer = _use_through_owner({
         "op": "spawn", "app": _client_name(state), "agent": _client_name(state),
+        "account": _account_here(),
         "command": command, "keys": keys,
         "cwd": str(arguments.get("cwd") or ""),
         "reason": str(arguments.get("reason") or "")[:200],
@@ -613,6 +614,7 @@ def _tool_proxy_request(arguments: Mapping[str, Any],
     method = str(arguments.get("method") or "GET")
     answer = _use_through_owner({
         "op": "proxy", "app": _client_name(state), "agent": _client_name(state),
+        "account": _account_here(),
         "url": url, "method": method,
         "headers": arguments.get("headers") or {},
         "body": arguments.get("body"),
@@ -646,6 +648,15 @@ _DENY = "Don't allow"
 # then declined every one in under a second without drawing it, and PassBook took
 # that as the owner saying no. Six times, and he never saw a card.
 PERSON_SECONDS = 2.0
+
+
+def _account_here() -> str:
+    """The account the chat program that started this server is signed in to, if it says."""
+    try:
+        import passbook_access
+        return passbook_access.agent_account()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _host_of(url: str) -> str:

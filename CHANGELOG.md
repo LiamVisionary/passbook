@@ -4,6 +4,30 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A request says who is asking, from which account and from where, and why, at a glance
+
+Liam, 2026-11-30: "it's not just saying Claude Code is asking for access ... say the exact Claude account's email that
+is being used, and also to have a timestamp ... and to say the reason why it's requested", and of a request for every
+key: "it's a massive wall ... showing a few keys and then saying plus X other keys ... cap it at maybe half of this
+height ... the blur fade at the bottom ... once you scroll down, the top gets the blur fade".
+
+- The card leads with the agent, the account it says it is signed in to (Claude desktop gives each session its
+  account; the Claude desktop profile, such as `Claude-Second`, is shown beside it), and when it asked. The reason is
+  the headline; the command PassBook added to it ("run node") moves to the details, and a request with no reason says
+  so.
+- Below, what the system reports about the asking process, which an impostor cannot simply claim: the folder it runs
+  in, the app it runs under, and a warning when it came in over SSH.
+- Five keys show, then "+N more". Opened, the rest scroll in a box about a third of the card high, fading at the
+  bottom while there is more below and at the top once scrolled.
+- A request for every key in the store (`passbook run` without `--only`) says so in a warning: allowing it hands over
+  all of them.
+
+The account is still the agent's own word: a second agent running as you can read the same login. The folder and the
+app are what the system reports, and those are the details worth checking.
+- No coloured stripe down the side of a card anywhere in the window (Liam: "I don't like ever any accents on the side of
+  a card"). The request card is a whole card with a quiet border, rounded corners and a soft shadow; an answered card
+  tints all of it. The key list's keyboard row has a thin ring instead of a bar.
+
 ## [1.10.41] — 2026-11-30
 
 1.10.40 was built and never published; everything in it is in this release.

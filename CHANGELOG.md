@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.42] — 2026-11-30
+
 ### A request says who is asking, from which account and from where, and why, at a glance
 
 Liam, 2026-11-30: "it's not just saying Claude Code is asking for access ... say the exact Claude account's email that

@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.43] — 2026-11-30
+
 ### The account asking is easy to see, and every request has a face
 
 Liam, 2026-11-30: "what users always need to be able to quickly see at a glance is, okay, it's Claude Code and it's

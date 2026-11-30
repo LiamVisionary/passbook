@@ -4,6 +4,21 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.47] — 2026-11-30
+
+### The prompt in the chat leads with the key, and "in force" is gone
+
+Liam, 2026-11-30, of Claude Code's prompt: "very ugly"; and "why do i keep seeing 'in force' like what the fuck does
+that mean and how will most end users know??"
+
+- Claude Code's prompt now opens with the key: "🔑 PEXELS_API_KEY · once · fetch a photo", then one short line, then
+  the command exactly as the agent wrote it. It used to show a line exporting PassBook's ticket, with the ticket on
+  screen, and a paragraph Claude Code ran together and cut off. PassBook now matches the Allow to the run by the chat it
+  happened in and the command.
+- A change to your rules asks "Approve this change?", with Approve and Discard, and lists what changes in words, like
+  "Answering in an agent's chat: once, in the chat → never". It used to say "Nothing below is in force until you put
+  it in force" and list `chat: once → off`. The command line says approve too.
+
 ## [1.10.46] — 2026-11-30
 
 ### An Allow that a hook gave is not yours

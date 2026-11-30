@@ -4,7 +4,9 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
-## [1.10.40] — 2026-11-30
+## [1.10.41] — 2026-11-30
+
+1.10.40 was built and never published; everything in it is in this release.
 
 ### One press answers a request, and the answer is said back before the card leaves
 

@@ -1853,7 +1853,9 @@ Use the copy button to put it on the clipboard."
    *  or that nothing can be told: only a known problem is ever shown. */
   function reachProblems() {
     const out = [];
-    if (window.__TAURI__?.notification && !canNotify) out.push("notifications");
+    // macOS's own "Allow notifications", read by `passbook focus`. The plugin's answer
+    // (`canNotify`) is "granted" on every computer whatever the setting says.
+    if (reach?.notifications_allowed === false) out.push("notifications");
     for (const name of reach?.blocking || []) out.push(`focus:${name}`);
     return out;
   }
@@ -1868,10 +1870,10 @@ Use the copy button to put it on the clipboard."
   /** The rows, shared by the step after sign-in and by Settings, Permissions. */
   function reachHtml({ quietWhenFine = false } = {}) {
     const rows = [];
-    const notifyApi = Boolean(window.__TAURI__?.notification);
-    if (notifyApi && !canNotify) {
-      rows.push(`<div class="rrow"><div class="grow">PassBook's notifications are off
-        <div class="sub">A request for a key arrives as a notification, so none would reach you.</div></div>
+    if (reach?.notifications_allowed === false) {
+      rows.push(`<div class="rrow"><div class="grow"><strong>PassBook's notifications are switched off</strong>
+        <div class="sub">macOS takes each one and shows none of them, so no request reaches you. In
+        Notifications, PassBook, turn on Allow notifications.</div></div>
         <button class="act" data-reachnotify="1" ${busy ? "disabled" : ""}>Turn on</button></div>`);
     }
     const modes = reach?.modes || [];
@@ -1939,10 +1941,8 @@ Use the copy button to put it on the clipboard."
 
   async function reachAct(target) {
     if (target.dataset.reachnotify) {
-      const api = window.__TAURI__?.notification;
-      try { canNotify = (await api?.requestPermission?.()) === "granted"; } catch { canNotify = false; }
-      // Asked once already and refused: macOS will not ask again, only Settings can change it.
-      if (!canNotify) { try { await invoke("open_focus_settings", { page: "notifications" }); } catch {} }
+      // Only System Settings can turn them back on: macOS does not ask an app twice.
+      try { await invoke("open_focus_settings", { page: "notifications" }); } catch (e) { notice = said(e); }
     } else if (target.dataset.reachfocus) {
       try { await invoke("open_focus_settings", { page: target.dataset.reachfocus }); }
       catch (e) { notice = said(e); }
@@ -1956,10 +1956,33 @@ Use the copy button to put it on the clipboard."
     try {
       canNotify = await api.isPermissionGranted();
       if (!canNotify) canNotify = (await api.requestPermission()) === "granted";
-      // Clicking the banner is somebody saying "yes, show me" — so land on the
-      // page with the buttons, not wherever they happened to leave the window.
-      api.onAction?.(() => { page = "access"; notice = ""; paint(); });
+      // On a phone a click on the banner is reported here. On a computer it is not
+      // (the plugin never reports one), so `showWaitingRequests` below does this job
+      // when the click brings the window forward.
+      api.onAction?.(() => { void showWaitingRequests(true); });
     } catch { canNotify = false; }
+  }
+
+  /** Requests announced in a notification that the window has not been looked at since.
+   *  Clicking a PassBook notification only brings the window forward, and it used to
+   *  come forward on whatever page was last open, with the request three clicks away
+   *  in Settings, Permissions (Liam, 2026-11-30: "it just opens Passbook. It doesn't
+   *  open any approval screen"). */
+  let unseenAnnounced = 0;
+
+  /** Coming forward with something announced and not yet seen: read what is waiting now
+   *  and open the page that answers it. A request may have stopped waiting in between
+   *  (it waits a minute, then its agent is told nobody answered), and that is said
+   *  rather than showing an empty page. */
+  async function showWaitingRequests(force = false) {
+    if (!force && !unseenAnnounced) return;
+    unseenAnnounced = 0;
+    try { state = await invoke("state"); } catch { /* show what we have */ }
+    const waiting = state?.broker?.pending || [];
+    page = "access";
+    notice = waiting.length ? "" : "That request is no longer waiting: an agent waits about a minute, "
+      + "then is told nobody answered. It asks again when it still needs the key.";
+    paint();
   }
 
   function announce(pending) {
@@ -1975,6 +1998,7 @@ Use the copy button to put it on the clipboard."
       const verb = { add: "wants to add", modify: "wants to change",
                      delete: "wants to remove" }[request.kind] || "is asking to use";
       const reason = plainReason(request.reason);
+      unseenAnnounced += 1;
       try {
         api.sendNotification({
           title: "PassBook",
@@ -8802,6 +8826,12 @@ Use the copy button to put it on the clipboard."
   document.addEventListener("scroll", hideTip, { capture: true, passive: true });
   document.addEventListener("mousedown", () => { if (byKeyboard) { byKeyboard = false; showListHint(); } }, { passive: true });
   window.addEventListener("blur", hideTip);
+  // A notification was clicked, or the window was brought forward some other way, after a
+  // request was announced: open the requests (see `showWaitingRequests`).
+  window.addEventListener("focus", () => { void showWaitingRequests(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void showWaitingRequests();
+  });
   // Back from a provider's console (a key made, an organization converted): Balances reads again by itself.
   window.addEventListener("focus", () => {
     if (page === "balances" && balancesView.data?.enabled && Date.now() - (balancesView.readAt || 0) > 60 * 1000) loadBalances(false, true);

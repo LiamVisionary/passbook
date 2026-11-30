@@ -127,3 +127,30 @@ def test_the_command_says_it_in_words_and_in_json(tmp_path, monkeypatch, capsys)
 
     assert passbook_cli.main(["focus", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["active_blocking"] == ["Work"]
+
+
+def _prefs(tmp_path: Path, flags) -> Path:
+    import plistlib
+
+    path = tmp_path / "group.com.apple.usernoted.plist"
+    apps = [{"bundle-id": "com.anthropic.claudefordesktop", "flags": 0x1280200E, "auth": 7}]
+    if flags is not None:
+        apps.append({"bundle-id": ME, "flags": flags, "auth": 7})
+    path.write_bytes(plistlib.dumps({"apps": apps}, fmt=plistlib.FMT_BINARY))
+    return path
+
+
+def test_notifications_switched_off_in_macos_are_seen(tmp_path):
+    """2026-11-30: PassBook's entry read 0x0080200e with Allow notifications off, and
+    0x0280200e once it was turned on. Off, macOS showed nothing PassBook posted, and the
+    notification plugin reported permission as granted all along."""
+    assert focus.notifications_allowed(prefs=_prefs(tmp_path, 0x0080200E)) is False
+    assert focus.notifications_allowed(prefs=_prefs(tmp_path, 0x0280200E)) is True
+    assert focus.notifications_allowed(prefs=_prefs(tmp_path, None)) is None, "never posted: no entry"
+    assert focus.notifications_allowed(prefs=tmp_path / "missing.plist") is None
+
+    base = _write(tmp_path / "focus", {}, {})
+    report = focus.focus_report(base=base, platform="darwin", prefs=_prefs(tmp_path, 0x0080200E))
+    assert report["notifications_allowed"] is False
+    said = "\n".join(focus.describe(report))
+    assert "switched off" in said and "passbook focus --open notifications" in said

@@ -4,6 +4,25 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Clicking a request's notification opens the request
+
+Liam, 2026-11-30: "I press on those test notifications and it just opens Passbook. It doesn't open any approval screen
+or anything." On a computer the notification plugin never reports a click to the window (only phones get that), so
+PassBook came forward on whatever page was last open, with the request three clicks away in Settings, Permissions.
+
+- When the window comes forward after it has announced a request you have not seen, it opens the requests, with the
+  waiting one at the top. If the request stopped waiting in the meantime (an agent waits about a minute), it says so
+  instead of showing an empty page.
+
+### PassBook notices when macOS has its notifications switched off
+
+The same morning: "Allow notifications" was off for PassBook in System Settings, so macOS took every notification it
+posted and showed none, whatever Focus was on. PassBook could not tell: the notification plugin reports permission as
+granted on every computer.
+
+- `passbook focus` and the window read macOS's own setting for PassBook. When it is off, the step after sign-in and
+  Settings, Permissions say so first, and "Turn on" opens PassBook's page in Notifications.
+
 ## [1.10.38] — 2026-11-30
 
 ### Requests are announced while PassBook's window is out of sight

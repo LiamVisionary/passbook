@@ -4,6 +4,21 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### The account asking is easy to see, and every request has a face
+
+Liam, 2026-11-30: "what users always need to be able to quickly see at a glance is, okay, it's Claude Code and it's
+this Claude Code account ... not something that they have to kind of strain their eye to read", and "use logos and
+agent PFPs if they're available. The same logic that we have in hivemind.os.app/chat for our agents".
+
+- The account sits under the agent's name in a pill with a person icon, in full-strength text; the Claude desktop
+  profile is a second pill beside it. An agent that gives no account says "No account given".
+- The face is chosen the way HivemindOS's chat chooses it: the agent's own picture (a HivePunk, any NFT agent, an
+  upload) zoomed to its face; else the logo of the app it runs in (Claude Code, Codex, Hermes, OpenClaw, Aeon, the same
+  tiles HivemindOS uses, `app/ui/marks`); else its initial.
+- An agent sends its picture with `PASSBOOK_AGENT_PICTURE=<file>` and its kind with `PASSBOOK_AGENT_KIND` (`hivepunkz`
+  frames a HivePunk's chest-up portrait). PNG, JPEG or WebP, checked by its bytes; over 96 KB it is shrunk to 128
+  pixels on a Mac and otherwise left out.
+
 ## [1.10.42] — 2026-11-30
 
 ### A request says who is asking, from which account and from where, and why, at a glance

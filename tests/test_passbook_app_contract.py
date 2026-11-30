@@ -2090,3 +2090,18 @@ def test_nothing_the_window_runs_claims_to_be_inside_a_coding_agent():
     builder = rust[rust.index("fn passbook_command() -> Command {"):]
     builder = builder[:builder.index("\n}\n")]
     assert "for name in AGENT_ENV_MARKERS" in builder and "env_remove(name)" in builder
+
+
+def test_every_app_logo_the_window_draws_is_embedded_and_served():
+    """A logo the window asks for and the app does not serve is a broken image on every request card."""
+    import re
+
+    rust = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    html = (REPO / "app/ui/index.html").read_text(encoding="utf-8")
+    marks = re.search(r'const APP_MARKS = new Set\(\[(.*?)\]\)', html)
+    assert marks
+    for name in re.findall(r'"([a-z-]+)"', marks.group(1)):
+        assert (REPO / "app/ui/marks" / f"{name}.png").is_file(), name
+        assert f'include_bytes!("../../ui/marks/{name}.png")' in rust, name
+        assert f'"/marks/{name}.png" =>' in rust, name
+    assert (REPO / "app/ui/marks/lobe-icons-LICENSE").is_file() and (REPO / "app/ui/marks/SOURCES.md").is_file()

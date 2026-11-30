@@ -402,7 +402,7 @@ def _queue(app: str, keys: list[str], reason: str,
            kind: str = "read", *, workspace: str = "", project: str = "",
            root: Path | None = None,
            caller: Mapping[str, Any] | None = None, agent: str = "",
-           account: str = "") -> tuple[str, threading.Event]:
+           account: str = "", face: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
     request_id = secrets.token_hex(4)
     event = threading.Event()
     party = _party_of(caller)
@@ -418,6 +418,8 @@ def _queue(app: str, keys: list[str], reason: str,
             # system reports about the asking process: its folder, the app it runs
             # under, whether it came in over SSH (passbook_lineage.where_from).
             "account": account if agent else "", "where": where,
+            # The agent's own picture and what sort of agent it is, for its card's face.
+            "picture": (face or {}).get("picture", ""), "agent_kind": (face or {}).get("kind", ""),
             "workspace": workspace or _here(root), "project": project,
             "_root": str(store_root(root)),
             "asked": access._stamp(access._now()), "decision": "", "event": event,
@@ -1848,7 +1850,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  root: Path | None, workspace: str, project: str,
                  reason: str, caller: Mapping[str, Any] | None = None,
                  chat: Mapping[str, Any] | None = None,
-                 agent: str = "", waiting=None, account: str = "") -> tuple[list[str], list[tuple[str, str]]]:
+                 agent: str = "", waiting=None, account: str = "",
+                 face: Mapping[str, str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -1887,7 +1890,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                 raise _NeedsAnswer(card)
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
-                                   root=root, caller=caller, agent=agent, account=account)
+                                   root=root, caller=caller, agent=agent, account=account, face=face)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -1907,6 +1910,13 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
 def _agent_of(payload: Mapping[str, Any]) -> str:
     """The agent a caller says it is running inside, or "". A claim, like its app name."""
     return access.agent_name(payload.get("agent"))
+
+
+def _face_of(payload: Mapping[str, Any]) -> dict[str, str]:
+    """The picture and kind a caller sent for its agent, kept only if well formed."""
+    kind = str(payload.get("agent_kind") or "").strip().lower()
+    return {"picture": access.clean_picture(payload.get("picture")),
+            "kind": kind if access._AGENT_KIND.match(kind) else ""}
 
 
 def _account_of(payload: Mapping[str, Any]) -> str:
@@ -2052,7 +2062,7 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload), account=_account_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -2140,7 +2150,7 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload), account=_account_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -2270,7 +2280,7 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
     allowed, refused = _decide_many(
         wanted, app=app, policy=policy, root=root,
         workspace=workspace, project=project, reason=reason, caller=caller,
-        agent=_agent_of(payload), account=_account_of(payload),
+        agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
         # A run that has gone quiet reads as a hung command. Say what it is waiting
         # for, on stderr, so a person sees it and an agent can tell its owner.
         waiting=lambda keys: send({"t": "err", "d": (
@@ -2948,7 +2958,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         # One prompt for the whole batch. Asking per key would train anyone into
         # approving without reading, which is worse than not asking at all.
         request_id, event = _queue(app, asked, reason, workspace=asking_workspace, project=asking_project,
-                                   root=root, caller=caller, agent=agent, account=_account_of(payload))
+                                   root=root, caller=caller, agent=agent, account=_account_of(payload),
+                                   face=_face_of(payload))
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=asking_workspace, root=root)
         decision = _await_decision(request_id, event)
@@ -3396,6 +3407,8 @@ def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
                 if value and name != "PASSBOOK_GRANT"},
         "agent": _agent_here(),
         "account": access.agent_account() if _agent_here() else "",
+        "picture": access.agent_picture() if _agent_here() else "",
+        "agent_kind": access.agent_kind() if _agent_here() else "",
     }
     if capture is not None:
         payload["capture"] = dict(capture)
@@ -3496,6 +3509,8 @@ def request_through_broker(
         # Whether a coding agent is behind this, so the `agents` rule can apply to it.
         "agent": _agent_here(),
         "account": access.agent_account() if _agent_here() else "",
+        "picture": access.agent_picture() if _agent_here() else "",
+        "agent_kind": access.agent_kind() if _agent_here() else "",
         # As long as a person has to answer, and a little more. The fixed two minutes
         # gave up before a phone's three were over, and that read as "no broker".
     }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))

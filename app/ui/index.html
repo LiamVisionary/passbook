@@ -1175,13 +1175,23 @@
 
   /* A request, as both cards show it: who (and which account), why, which keys, and what
      the system says about where it comes from. */
-  .rq-who { display: flex; align-items: center; gap: 11px; }
-  .rq-av { flex: 0 0 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
+  .rq-who { display: flex; align-items: flex-start; gap: 12px; }
+  .rq-av { flex: 0 0 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; overflow: hidden; position: relative;
            font-weight: 700; font-size: 15px; color: #fff; letter-spacing: -.02em;
            background: linear-gradient(135deg, var(--rq-a, #d97757), var(--rq-b, #b4532e)); box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); }
+  .rq-av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .rq-av.logo, .rq-av.pic { background: var(--chip2); box-shadow: 0 0 0 1px var(--line); }
   .rq-id { min-width: 0; flex: 1; }
-  .rq-name { font-weight: 650; font-size: 14px; color: var(--ink1); line-height: 1.25; }
-  .rq-acct { font-size: 12px; color: var(--ink3); overflow-wrap: anywhere; line-height: 1.35; }
+  .rq-name { font-weight: 650; font-size: 15px; color: var(--ink1); line-height: 1.25; }
+  /* Which account is asking is the thing to check at a glance (Liam, 2026-11-30): as legible as the
+     agent's name, never small grey text. */
+  .rq-acct { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+  .rq-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 10px 4px 8px;
+             border-radius: 999px; font-size: 13px; font-weight: 600; line-height: 1.2; color: var(--ink1);
+             background: var(--chip2); border: 1px solid var(--line); overflow-wrap: anywhere; }
+  .rq-pill svg { flex: 0 0 14px; width: 14px; height: 14px; color: var(--ink2); }
+  .rq-pill.soft { font-weight: 500; color: var(--ink2); }
+  .rq-pill.none { font-weight: 500; color: var(--ink3); background: transparent; border-style: dashed; }
   .rq-when { flex: 0 0 auto; font-size: 11.5px; color: var(--ink3); text-align: right; line-height: 1.35; }
   .rq-why { margin: 2px 0 0; font-size: 17px; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; color: var(--ink1); }
   .rq-why.quiet { font-size: 15px; font-weight: 600; }
@@ -5496,16 +5506,46 @@ Use the copy button to put it on the clipboard."
     return ago < 45 ? `${clock} · just now` : ago < 3600 ? `${clock} · ${Math.round(ago / 60)} min ago` : clock;
   }
 
+  /** The face beside a request, by HivemindOS chat's rule (shared core chat-marks.ts and chat-faces.ts):
+   *  the agent's own picture (a HivePunk, any NFT agent, an upload) zoomed to its face; else the logo
+   *  of the coding app it runs in; else its initial. Liam, 2026-11-30: "use logos and agent PFPs if
+   *  they're available. The same logic that we have in hivemind.os.app/chat for our agents". */
+  const APP_MARKS = new Set(["claude-code", "codex", "hermes", "openclaw", "aeon"]);
+  const APP_ALIASES = { claude: "claude-code", claudecode: "claude-code", claude_code: "claude-code",
+                        "openai-codex": "codex", "codex-cli": "codex", "open-claw": "openclaw" };
+  const ALREADY_A_FACE = new Set(["face", "logo", "person", "computer", "scout"]);
+  function requestFace(p) {
+    const name = askerOf(p) || "A program";
+    if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(p.picture || "")) {
+      // HivePunkz art is chest-up with the head ~42% down; anything else is framed as a figure standing in
+      // the square (head about a third down). A picture that is already a face is not zoomed.
+      const kind = String(p.agent_kind || "");
+      const crop = ALREADY_A_FACE.has(kind) ? null : kind === "hivepunkz" ? [1.9, 0.5, 0.42] : [2.2, 0.5, 0.33];
+      const zoom = crop ? `transform:scale(${crop[0]});transform-origin:${crop[1] * 100}% ${crop[2] * 100}%` : "";
+      return `<span class="rq-av pic" aria-hidden="true"><img src="${p.picture}" alt="" style="${zoom}"></span>`;
+    }
+    const id = String(p.agent || "").trim().toLowerCase();
+    const app = APP_ALIASES[id] || id;
+    if (APP_MARKS.has(app)) return `<span class="rq-av logo" aria-hidden="true"><img src="/marks/${app}.png" alt=""></span>`;
+    const [a, b] = AGENT_TINT[p.agent] || ["#8a8f98", "#5b6068"];
+    return `<span class="rq-av" style="--rq-a:${a};--rq-b:${b}" aria-hidden="true">${esc(name.trim().charAt(0).toUpperCase() || "?")}</span>`;
+  }
+
   /** The head of a request: the agent, the account it says it is, and when it asked. */
   function requestWho(p) {
     const name = askerOf(p) || "A program";
-    const [a, b] = AGENT_TINT[p.agent] || ["#8a8f98", "#5b6068"];
     const where = p.where || {};
-    const account = [p.account, where.profile && where.profile !== where.app ? where.profile : ""].filter(Boolean).join(" · ");
+    const profile = where.profile && where.profile !== where.app ? where.profile : "";
+    // An agent that says nothing about its account is said to have said nothing, so a request
+    // with no account is not mistaken for one that simply did not show it.
+    const pills = (p.account
+        ? `<span class="rq-pill" title="The account this agent says it is signed in to">${icon("person")}${esc(p.account)}</span>`
+        : p.agent ? `<span class="rq-pill none">${icon("person")}No account given</span>` : "")
+      + (profile ? `<span class="rq-pill soft" title="Which Claude desktop profile it runs from">${esc(profile)}</span>` : "");
     return `<div class="rq-who">
-        <span class="rq-av" style="--rq-a:${a};--rq-b:${b}" aria-hidden="true">${esc(name.trim().charAt(0).toUpperCase() || "?")}</span>
+        ${requestFace(p)}
         <div class="rq-id"><div class="rq-name">${esc(name)}</div>
-          ${account ? `<div class="rq-acct">${esc(account)}</div>` : ""}</div>
+          ${pills ? `<div class="rq-acct">${pills}</div>` : ""}</div>
         <div class="rq-when">${esc(whenWords(p.asked))}</div></div>`;
   }
 

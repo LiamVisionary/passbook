@@ -3446,6 +3446,12 @@ mod ui {
     const ADDDEVICE: &[u8] = include_bytes!("../../ui/adddevice.js");
     const PLAN: &[u8] = include_bytes!("../../ui/plan.js");
     const MARK: &[u8] = include_bytes!("../../ui/mark.png");
+    // The logo of the coding app a request comes from (app/ui/marks/SOURCES.md).
+    const MARK_CLAUDE_CODE: &[u8] = include_bytes!("../../ui/marks/claude-code.png");
+    const MARK_CODEX: &[u8] = include_bytes!("../../ui/marks/codex.png");
+    const MARK_HERMES: &[u8] = include_bytes!("../../ui/marks/hermes.png");
+    const MARK_OPENCLAW: &[u8] = include_bytes!("../../ui/marks/openclaw.png");
+    const MARK_AEON: &[u8] = include_bytes!("../../ui/marks/aeon.png");
 
     /// The port this window prefers, and why it is not simply left to the OS.
     ///
@@ -3700,6 +3706,11 @@ mod ui {
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
             "/plan.js" => ("200 OK", "text/javascript; charset=utf-8", PLAN),
             "/mark.png" => ("200 OK", "image/png", MARK),
+            "/marks/claude-code.png" => ("200 OK", "image/png", MARK_CLAUDE_CODE),
+            "/marks/codex.png" => ("200 OK", "image/png", MARK_CODEX),
+            "/marks/hermes.png" => ("200 OK", "image/png", MARK_HERMES),
+            "/marks/openclaw.png" => ("200 OK", "image/png", MARK_OPENCLAW),
+            "/marks/aeon.png" => ("200 OK", "image/png", MARK_AEON),
             _ => ("404 Not Found", "text/plain", b"not here"),
         };
         send(&mut stream, status, kind, body, method == "HEAD")

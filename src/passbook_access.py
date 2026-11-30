@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 from datetime import datetime, time as clock, timedelta, timezone
 from pathlib import Path
@@ -104,6 +105,9 @@ __all__ = [
     "agent_name",
     "agent_runtime",
     "agent_account",
+    "agent_picture",
+    "agent_kind",
+    "clean_picture",
     "AGENT_ENV_MARKERS",
     "without_agent_markers",
     "agents_mode",
@@ -508,6 +512,80 @@ def agent_account(environ: Mapping[str, str] | None = None) -> str:
             said = ""
     said = said.strip()
     return said if _EMAIL.match(said) else ""
+
+
+# An agent's own picture: a HivePunk, any NFT agent's art, an upload. Sent with a request
+# so its card shows the same face HivemindOS's chat shows for it. Decoration, and the
+# agent's own word like its name; small enough to travel with every refresh.
+PICTURE_MAX_BYTES = 96 * 1024
+_PICTURE_KINDS = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpeg", b"RIFF": "webp"}
+_AGENT_KIND = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+
+def picture_type(raw: bytes) -> str:
+    """png, jpeg or webp from the bytes themselves, or "" for anything else."""
+    for magic, kind in _PICTURE_KINDS.items():
+        if raw.startswith(magic) and (kind != "webp" or raw[8:12] == b"WEBP"):
+            return kind
+    return ""
+
+
+def agent_picture(environ: Mapping[str, str] | None = None) -> str:
+    """The agent's own picture as a data URI, from `PASSBOOK_AGENT_PICTURE`, or "".
+
+    A picture larger than PICTURE_MAX_BYTES is shrunk to 128 pixels where the system can
+    (macOS `sips`), and otherwise left out rather than sent.
+    """
+    import base64
+    import subprocess
+    import tempfile
+
+    environ = os.environ if environ is None else environ
+    path = str(environ.get("PASSBOOK_AGENT_PICTURE") or "").strip()
+    if not path:
+        return ""
+    try:
+        raw = Path(path).expanduser().read_bytes()
+    except OSError:
+        return ""
+    if len(raw) > PICTURE_MAX_BYTES and sys.platform == "darwin" and picture_type(raw):
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                small = Path(folder) / "picture.png"
+                subprocess.run(["/usr/bin/sips", "-Z", "128", "-s", "format", "png", str(Path(path).expanduser()),
+                                "--out", str(small)], capture_output=True, timeout=10, check=False)
+                raw = small.read_bytes() if small.exists() else raw
+        except (OSError, subprocess.SubprocessError):
+            pass
+    kind = picture_type(raw)
+    if not kind or len(raw) > PICTURE_MAX_BYTES:
+        return ""
+    return f"data:image/{kind};base64," + base64.b64encode(raw).decode("ascii")
+
+
+def agent_kind(environ: Mapping[str, str] | None = None) -> str:
+    """What sort of agent this is, for how its picture is framed (`hivepunkz`, `nft`), or ""."""
+    environ = os.environ if environ is None else environ
+    said = str(environ.get("PASSBOOK_AGENT_KIND") or "").strip().lower()
+    return said if _AGENT_KIND.match(said) else ""
+
+
+def clean_picture(value: Any) -> str:
+    """A picture a caller sent, kept only if it is what it says it is and small enough."""
+    import base64
+    import binascii
+
+    text = str(value or "")
+    head, sep, body = text.partition(";base64,")
+    if not sep or head not in ("data:image/png", "data:image/jpeg", "data:image/webp"):
+        return ""
+    if len(body) > (PICTURE_MAX_BYTES * 4) // 3 + 8:
+        return ""
+    try:
+        raw = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    return text if picture_type(raw) and head.endswith(picture_type(raw)) and len(raw) <= PICTURE_MAX_BYTES else ""
 
 
 def agent_label(name: str) -> str:

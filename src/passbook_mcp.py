@@ -586,7 +586,7 @@ def _tool_run_with_credentials(arguments: Mapping[str, Any],
         running = 90.0
     answer = _use_through_owner({
         "op": "spawn", "app": _client_name(state), "agent": _client_name(state),
-        "account": _account_here(),
+        "account": _account_here(), **_face_here(),
         "command": command, "keys": keys,
         "cwd": str(arguments.get("cwd") or ""),
         "reason": str(arguments.get("reason") or "")[:200],
@@ -614,7 +614,7 @@ def _tool_proxy_request(arguments: Mapping[str, Any],
     method = str(arguments.get("method") or "GET")
     answer = _use_through_owner({
         "op": "proxy", "app": _client_name(state), "agent": _client_name(state),
-        "account": _account_here(),
+        "account": _account_here(), **_face_here(),
         "url": url, "method": method,
         "headers": arguments.get("headers") or {},
         "body": arguments.get("body"),
@@ -657,6 +657,15 @@ def _account_here() -> str:
         return passbook_access.agent_account()
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _face_here() -> dict[str, str]:
+    """The picture and kind the agent behind this server set for itself, if any."""
+    try:
+        import passbook_access
+        return {"picture": passbook_access.agent_picture(), "agent_kind": passbook_access.agent_kind()}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _host_of(url: str) -> str:

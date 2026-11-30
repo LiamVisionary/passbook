@@ -1067,3 +1067,47 @@ def test_a_waiting_request_carries_the_account_and_where_it_comes_from(checked):
     assert waiting["account"] == "liam@example.com"
     assert waiting["where"].get("folder"), "the asking process's folder, from the system"
     assert set(waiting["where"]) == {"folder", "app", "profile", "remote"}
+
+
+# ── the agent's face ───────────────────────────────────────────────────────
+
+_PNG_1PX = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+    "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
+
+
+def test_an_agent_can_send_its_own_picture_and_kind(tmp_path):
+    """So a HivePunk or any NFT agent asks with its own face, as HivemindOS's chat draws it."""
+    import base64
+
+    picture = tmp_path / "pfp.png"
+    picture.write_bytes(_PNG_1PX)
+    sent = access.agent_picture({"PASSBOOK_AGENT_PICTURE": str(picture)})
+    assert sent == "data:image/png;base64," + base64.b64encode(_PNG_1PX).decode()
+    assert access.clean_picture(sent) == sent
+    assert access.agent_kind({"PASSBOOK_AGENT_KIND": "HivePunkz"}) == "hivepunkz"
+    assert access.agent_kind({"PASSBOOK_AGENT_KIND": "<script>"}) == ""
+
+    (tmp_path / "not.png").write_bytes(b"<svg onload=alert(1)>")
+    assert access.agent_picture({"PASSBOOK_AGENT_PICTURE": str(tmp_path / "not.png")}) == ""
+    assert access.clean_picture("data:image/png;base64," + base64.b64encode(b"<svg>").decode()) == ""
+    assert access.clean_picture("data:image/svg+xml;base64," + base64.b64encode(_PNG_1PX).decode()) == ""
+    assert access.clean_picture("javascript:alert(1)") == ""
+    big = "data:image/png;base64," + base64.b64encode(_PNG_1PX + b"\0" * (access.PICTURE_MAX_BYTES + 10)).decode()
+    assert access.clean_picture(big) == "", "too big to travel with every refresh"
+
+
+@pytestmark_broker
+def test_a_waiting_request_carries_the_agents_face(checked):
+    import base64
+
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    picture = "data:image/png;base64," + base64.b64encode(_PNG_1PX).decode()
+    box, thread = _background(lambda: passbook_broker._ask({
+        "op": "spawn", "app": "passbook-run", "agent": "Busy Bee", "picture": picture, "agent_kind": "hivepunkz",
+        "keys": ["ALPHA"], "reason": "draw a postcard", "command": [sys.executable, "-c", "print(1)"]}, timeout=30.0))
+    waiting = _waiting()
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+
+    assert waiting["picture"] == picture and waiting["agent_kind"] == "hivepunkz"

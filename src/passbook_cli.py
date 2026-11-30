@@ -8758,8 +8758,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
         mode = module.set_chat_answers(args.chat, policy)
         module.write_policy(policy)
         print({"off": "Requests are never answered in an agent's chat. PassBook, a phone or a host app answers.",
-               "once": "An agent's chat may allow a key once, for the command it shows. "
-                       "Anything longer is answered in PassBook."}[mode])
+               "once": "An agent's chat may allow a key once, for an hour or for a day. "
+                       "A week or longer is answered in PassBook, with Touch ID."}[mode])
         if mode != "off":
             print("A guarded key is never answered in chat.")
         return 0

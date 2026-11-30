@@ -1893,7 +1893,7 @@ def _not_a_persons_allow(transcript: str, tool_use_id: str) -> str:
 def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
                policy: Mapping[str, Any], agent: str = "", *, prompt: bool = False,
                command_sha: str = "", transcript: str = "",
-               tool_use_id: str = "", session: str = "") -> dict[str, Any] | None:
+               tool_use_id: str = "", session: str = "", question: bool = False) -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
         return None
@@ -1905,7 +1905,7 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
         pass
     ticket = secrets.token_urlsafe(24)
     now = time.time()
-    lasts = PROMPT_TICKET_SECONDS if prompt else TICKET_SECONDS
+    lasts = PROMPT_TICKET_SECONDS if (prompt or question) else TICKET_SECONDS
     with _PENDING_LOCK:
         for old in [name for name, held in _TICKETS.items() if held["expires"] <= now]:
             _TICKETS.pop(old, None)
@@ -1913,7 +1913,8 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                             "project": project, "agent": agent, "expires": now + lasts,
                             "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
                             "command_sha": command_sha, "transcript": transcript,
-                            "tool_use_id": tool_use_id, "session": session}
+                            "tool_use_id": tool_use_id, "session": session,
+                            "question": question, "created": now}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
@@ -1934,11 +1935,168 @@ def _prompt_ticket_for(chat: Mapping[str, Any], *, app: str, asked: list[str], w
         return ""
     now = time.time()
     found = [(held["expires"], name) for name, held in _TICKETS.items()
-             if held.get("prompt") and held.get("session") == session and held["expires"] > now
+             if (held.get("prompt") or held.get("question")) and held.get("session") == session
+             and held["expires"] > now
              and held["app"] == app and held["workspace"] == workspace and held["project"] == project
              and set(asked) <= set(held["keys"])
              and (not held.get("command_sha") or held["command_sha"] == str(chat.get("command_sha") or ""))]
     return max(found)[1] if found else ""
+
+
+# ── after the fact: who pressed Allow on Claude Code's prompt ──────────────
+#
+# Claude Code writes a PermissionRequest hook's answer into the transcript only
+# after the command it allowed has run (seen 2026-11-30: PassBook read the
+# transcript at 14:19:39 and the hook's answer, stamped 14:19:39.395, was written
+# after the result). So it usually cannot be refused in time. It is looked for
+# once the command has had time to finish, and an Allow a hook gave is written
+# into PassBook's record as such, with the key it let through.
+
+AFTER_THE_FACT_SECONDS = 20.0
+
+
+def _check_who_answered_later(held: Mapping[str, Any], *, asked: list[str], app: str,
+                              workspace: str, root: Path | None) -> None:
+    transcript, call = str(held.get("transcript") or ""), str(held.get("tool_use_id") or "")
+    if not transcript or not call:
+        return
+
+    def look() -> None:
+        why = _not_a_persons_allow(transcript, call)
+        if "a hook answered" in why:
+            _record("ask", asked, app=app, granted=False,
+                    reason="allowed by a hook, not in the chat: the key was used once", workspace=workspace,
+                    root=root)
+
+    timer = threading.Timer(AFTER_THE_FACT_SECONDS, look)
+    timer.daemon = True
+    timer.start()
+
+
+# ── durations, in Claude Code's question card ─────────────────────────────
+#
+# Liam, 2026-11-30: "we need the duration buttons too man". Claude Code's
+# permission card has Deny and Allow once and nothing else, and a hook cannot
+# add to it. Its question card (AskUserQuestion) takes buttons. So the hook stops
+# the agent's first `passbook run`, tells it to ask with that card, and when the
+# same command comes back reads the person's answer from the chat's transcript,
+# where an answer is written as soon as it is given. What it may grant follows
+# the window (Liam's choice): once, an hour or a day here; a week or longer is
+# answered in PassBook, with Touch ID.
+
+QUESTION_HEADER = "PassBook"
+QUESTION_ONCE = "Allow once"
+QUESTION_HOUR = "1 hour"
+QUESTION_WEEK = "1 week"
+QUESTION_NO = "Don't allow"
+CHAT_LONGEST_SECONDS = 7 * 86400  # the window asks for Touch ID from a week on
+_WORD_SPAN = re.compile(r"^\s*(an?|\d+)\s*(minute|min|hour|hr|day|week|wk|month)s?\b", re.IGNORECASE)
+_SPAN_UNIT = {"minute": 60, "min": 60, "hour": 3600, "hr": 3600, "day": 86400, "week": 604800,
+              "wk": 604800, "month": 30 * 86400}
+
+
+def question_said(label: str) -> tuple[str, int]:
+    """What an answer in the question card means: ("once"|"span"|"window"|"deny"|"", seconds)."""
+    said = str(label or "").strip()
+    low = said.lower().rstrip(".!")
+    if not low:
+        return "", 0
+    if low.startswith("allow once") or low in {"once", "just once", "yes"}:
+        return "once", 0
+    if low.startswith(("don't", "do not", "dont", "deny", "no", "never")):
+        return "deny", 0
+    if low.startswith(("until", "forever", "always")):
+        return "window", 0
+    match = _WORD_SPAN.match(low)
+    if not match:
+        return "", 0
+    count = 1 if match.group(1).lower() in {"a", "an"} else int(match.group(1))
+    seconds = count * _SPAN_UNIT[match.group(2).lower()]
+    if seconds <= 0:
+        return "", 0
+    return ("span", seconds) if seconds < CHAT_LONGEST_SECONDS else ("window", seconds)
+
+
+def _iso_seconds(stamp: Any) -> float:
+    import datetime
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _question_answer(held: Mapping[str, Any]) -> str:
+    """The person's answer to the PassBook question the agent asked for this ticket, or ""."""
+    path = _claude_transcript(str(held.get("transcript") or ""))
+    if path is None:
+        return ""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _TRANSCRIPT_TAIL))
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    since = float(held.get("created") or 0.0) - 1.0
+    keys = list(held.get("keys") or [])
+    asked: dict[str, list[str]] = {}  # tool_use id -> the PassBook questions it asked
+    said = ""
+    for line in tail.splitlines():
+        if "AskUserQuestion" not in line and "toolUseResult" not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, Mapping) or _iso_seconds(entry.get("timestamp")) < since:
+            continue
+        message = entry.get("message") if isinstance(entry.get("message"), Mapping) else {}
+        content = message.get("content") if isinstance(message.get("content"), list) else []
+        if entry.get("type") == "assistant":
+            for block in content:
+                if not (isinstance(block, Mapping) and block.get("type") == "tool_use"
+                        and block.get("name") == "AskUserQuestion"):
+                    continue
+                questions = (block.get("input") or {}).get("questions") or []
+                ours = [str(q.get("question") or "") for q in questions if isinstance(q, Mapping)
+                        and str(q.get("header") or "").strip() == QUESTION_HEADER
+                        and all(key in str(q.get("question") or "") for key in keys)]
+                if ours:
+                    asked[str(block.get("id"))] = ours
+        elif entry.get("type") == "user":
+            result = entry.get("toolUseResult") if isinstance(entry.get("toolUseResult"), Mapping) else {}
+            answers = result.get("answers") if isinstance(result.get("answers"), Mapping) else {}
+            for block in content:
+                if isinstance(block, Mapping) and block.get("type") == "tool_result" \
+                        and str(block.get("tool_use_id")) in asked:
+                    for question in asked[str(block.get("tool_use_id"))]:
+                        if answers.get(question):
+                            said = str(answers[question])
+    return said
+
+
+def _spend_question(held: Mapping[str, Any], *, asked: list[str], app: str, workspace: str,
+                    root: Path | None) -> str:
+    meaning, seconds = question_said(_question_answer(held))
+    if meaning == "deny":
+        _record("denied", asked, app=app, granted=False, reason="declined in Claude Code's question card",
+                workspace=workspace, root=root)
+        return "deny"
+    if meaning == "once":
+        _record("approve", asked, app=app, granted=True, reason="allowed in Claude Code's question card: once",
+                workspace=workspace, root=root)
+        return "approve"
+    if meaning == "span":
+        unlock = access.open_session(duration=seconds, keys=asked, app=app, agent=held.get("agent") or "",
+                                     reason="allowed in Claude Code's question card", approved_by="chat",
+                                     workspace=workspace, root=root)
+        _record("approve", asked, app=app, granted=True,
+                reason=f"allowed in Claude Code's question card: {access.describe_grant(unlock['duration_seconds'])}",
+                workspace=workspace, root=root)
+        return "approve"
+    # A week or longer, an answer that says nothing PassBook can read, or no answer:
+    # PassBook's window asks, where a long grant takes Touch ID.
+    return ""
 
 
 def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspace: str,
@@ -1959,6 +2117,8 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
         return ""
     if held.get("command_sha") and str(chat.get("command_sha") or "") != held["command_sha"]:
         return ""  # not the command the prompt showed
+    if held.get("question"):
+        return _spend_question(held, asked=asked, app=app, workspace=workspace, root=root)
     if held.get("prompt") and now < float(held.get("not_before") or 0.0):
         # Faster than anybody reads a prompt and presses Allow: a mode that ran the
         # command without showing it. The request goes to PassBook instead.
@@ -1971,6 +2131,7 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
         if why:
             _record("ask", asked, app=app, granted=False, reason=why, workspace=workspace, root=root)
             return ""
+        _check_who_answered_later(held, asked=asked, app=app, workspace=workspace, root=root)
     if str(chat.get("answer") or "") != "approve":
         _record("denied", asked, app=app, granted=False, reason="declined in the agent's chat",
                 workspace=workspace, root=root)
@@ -2106,17 +2267,56 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
     if not transcript or not _TOOL_USE_ID.match(tool_use_id) or not _TOOL_USE_ID.match(session):
         # Nothing to tell a person's Allow from a hook's by: the run asks in PassBook.
         return {"ok": True, "needed": True, "card": None}
+    command_said = str(payload.get("command_sha") or "")[:128]
+    status = (caller or {}).get("status", "unknown")
+    if payload.get("question"):
+        # The same command again, after the agent was told to ask: what did the person say?
+        with _PENDING_LOCK:
+            found = _prompt_ticket_for({"session": session, "command_sha": command_said}, app=app,
+                                       asked=asked, workspace=workspace, project=project)
+            held = _TICKETS.get(found) if found else None
+            if held is not None and not held.get("question"):
+                held = None
+        if held is not None:
+            label = _question_answer(held)
+            meaning, _seconds = question_said(label)
+            if meaning in ("once", "span"):
+                return {"ok": True, "needed": True, "step": "allow", "said": label}
+            with _PENDING_LOCK:
+                _TICKETS.pop(found, None)
+            if meaning == "deny":
+                _record("denied", asked, app=app, granted=False,
+                        reason="declined in Claude Code's question card", workspace=workspace, root=root)
+                return {"ok": True, "needed": True, "step": "deny", "said": label}
+            if meaning == "window":
+                _record("ask", asked, app=app, granted=False,
+                        reason=f"{label} asked for in Claude Code's question card: answered in PassBook, "
+                               "with Touch ID", workspace=workspace, root=root)
+                return {"ok": True, "needed": True, "step": "window", "said": label}
+            # Never asked, or not answered: Claude Code's own prompt, once.
+        else:
+            card = _chat_card(app, asked, reason, workspace, project, policy, agent, question=True,
+                              command_sha=command_said, transcript=str(transcript),
+                              tool_use_id=tool_use_id, session=session)
+            if card is None:
+                return {"ok": True, "needed": True, "card": None}
+            _record("ask", asked, app=app, granted=False,
+                    reason=f"{reason or 'asked'} [asked in Claude Code's question card] [{status} caller]",
+                    workspace=workspace, root=root)
+            card["account"] = _account_of(payload)
+            card["question"] = {"header": QUESTION_HEADER,
+                                "options": [QUESTION_ONCE, QUESTION_HOUR, QUESTION_WEEK, QUESTION_NO]}
+            return {"ok": True, "needed": True, "step": "question", "card": card}
     card = _chat_card(app, asked, reason, workspace, project, policy, agent, prompt=True,
-                      command_sha=str(payload.get("command_sha") or "")[:128],
+                      command_sha=command_said,
                       transcript=str(transcript), tool_use_id=tool_use_id, session=session)
     if card is None:
         return {"ok": True, "needed": True, "card": None}
-    status = (caller or {}).get("status", "unknown")
     _record("ask", asked, app=app, granted=False,
             reason=f"{reason or 'asked'} [asked in Claude Code's prompt] [{status} caller]",
             workspace=workspace, root=root)
     card["account"] = _account_of(payload)
-    return {"ok": True, "needed": True, "card": card}
+    return {"ok": True, "needed": True, "step": "prompt", "card": card}
 
 
 def _card_answer(card: Mapping[str, Any]) -> dict[str, Any]:
@@ -3636,7 +3836,7 @@ def _carried_chat() -> dict[str, str] | None:
 def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str = "",
                agent: str = "", command: Sequence[str] | None = None,
                environ: Mapping[str, str] | None = None,
-               transcript: str = "", tool_use_id: str = "", session: str = "",
+               transcript: str = "", tool_use_id: str = "", session: str = "", question: bool = False,
                root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """The hook's question: would these keys wait on the owner, and may the chat answer?
 
@@ -3647,6 +3847,7 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
         "project": project, "workspace": _here(root), "agent": agent,
         "command_sha": command_sha(command) if command else "",
         "transcript": transcript, "tool_use_id": tool_use_id, "session": session,
+        "question": bool(question),
     }
     if agent:
         payload.update(account=access.agent_account(environ), picture=access.agent_picture(environ),

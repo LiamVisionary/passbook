@@ -5722,10 +5722,10 @@ Use the copy button to put it on the clipboard."
           <div class="grow"><div><strong>Answering in the agent\u2019s own chat</strong></div>
             <div class="sub">${{
               off: "The question appears here, on your phone and in HivemindOS. Never in the chat.",
-              once: "The chat that asked shows the question, and Allow there runs that one command with the key. Anything longer is answered here.",
+              once: "The chat that asked shows the question: once, an hour or a day is answered there. A week or longer is answered here, with Touch ID.",
             }[a.chat || "once"]} A guarded key is always answered here.</div></div>
           <div class="seg">
-            ${[["off", "Never"], ["once", "Once, in the chat"]].map(([id, label]) =>
+            ${[["off", "Never"], ["once", "In the chat"]].map(([id, label]) =>
               `<button data-chat="${id}" aria-pressed="${(a.chat || "once") === id}" ${busy ? "disabled" : ""}>${label}</button>`).join("")}
           </div>
         </div>

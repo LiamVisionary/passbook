@@ -191,12 +191,14 @@ def test_spans_are_said_the_way_a_person_says_them():
 def test_what_a_chat_answer_may_grant_is_the_owners_setting():
     spans = lambda policy: [choice["for"] for choice in access.chat_choices(policy)]  # noqa: E731
 
-    assert spans({}) == [""], "a chat may allow once, and nothing longer"
+    # Liam, 2026-11-30: duration buttons in the chat, "Like the window": what the window
+    # gives without Touch ID (once, an hour). A week or longer is the window's, with Touch ID.
+    assert spans({}) == ["", "1h"], "once or an hour; nothing that needs Touch ID"
     assert spans({"chat": "off"}) == []
-    assert spans({"chat": "anything else"}) == [""]
+    assert spans({"chat": "anything else"}) == ["", "1h"]
     # Liam, 2026-11-30: "Allow once" in chat, Touch ID in PassBook for anything longer.
     # Settings saved when a chat could grant an hour or more now mean once.
-    assert spans({"chat": "short"}) == [""] and spans({"chat": "full"}) == [""]
+    assert spans({"chat": "short"}) == ["", "1h"] and spans({"chat": "full"}) == ["", "1h"]
     assert access.chat_answers({"chat": "full"}) == "once"
     assert access.set_chat_answers("short", {}) == "once"
     with pytest.raises(ValueError):
@@ -405,7 +407,7 @@ def test_a_chat_that_can_ask_gets_a_card_instead_of_a_wait(checked):
     assert answer["ok"] is False and answer["code"] == "needs-approval"
     card = answer["approval"]
     assert card["app"] == "agent" and card["keys"] == ["ALPHA"] and card["ticket"]
-    assert [choice["for"] for choice in card["choices"]] == [""]
+    assert [choice["for"] for choice in card["choices"]] == ["", "1h"]
     assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing was queued twice"
 
 
@@ -424,13 +426,17 @@ def test_a_chat_answer_is_spent_once_and_recorded(checked):
 
 
 @pytestmark_broker
-def test_a_chat_answer_is_once_whatever_it_asks_for(checked):
-    """Asking for a month, or an hour, through a chat gets this one use and no more."""
-    for asked in ("30d", "1h", "forever"):
+def test_a_chat_answer_gives_what_the_window_gives_without_touch_id(checked):
+    """Asking for a month or for ever through a chat gets this one use; an hour is an hour."""
+    for asked in ("30d", "forever"):
         card = _use(chat={"offer": True})["approval"]
         ran = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": asked})
         assert ran.get("ok") is True, asked
         assert access.sessions() == [], f"{asked} through a chat left nothing open"
+    card = _use(chat={"offer": True})["approval"]
+    _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "1h"})
+    held = access.sessions()
+    assert held and held[0]["approved_by"] == "chat" and held[0]["duration_seconds"] == 3600
 
 
 @pytestmark_broker
@@ -439,7 +445,7 @@ def test_an_old_any_length_setting_is_once_and_off_is_never(checked):
     policy["chat"] = "full"  # as saved before 1.10.44
     access.write_policy(policy)
     card = _use(chat={"offer": True})["approval"]
-    assert [choice["for"] for choice in card["choices"]] == [""]
+    assert [choice["for"] for choice in card["choices"]] == ["", "1h"]
     _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "forever"})
     assert access.sessions() == []
 
@@ -569,7 +575,7 @@ def test_the_question_is_drawn_in_the_chat_and_the_answer_runs_the_command(check
     assert "agent is asking to use this key" in card["message"]
     assert "ALPHA" in card["message"] and "deploy the site" in card["message"]
     assert "a-value" not in json.dumps(card)
-    assert card["requestedSchema"]["properties"]["answer"]["enum"] == ["Allow once", "Don't allow"]
+    assert card["requestedSchema"]["properties"]["answer"]["enum"] == ["Allow once", "Allow for 1 hour", "Don't allow"]
     assert access.sessions() == [], "once leaves nothing open"
 
 
@@ -1168,7 +1174,7 @@ def _run_in_chat(chat: str = _CHAT, argv=_PROMPTED_ARGV, timeout: float = 40.0) 
 def test_an_allow_in_claude_codes_prompt_runs_that_command_once(claude_chat, checked):
     access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
     card = _prompt_ticket(claude_chat)
-    assert card["keys"] == ["ALPHA"] and card["asker"] and [c["for"] for c in card["choices"]] == [""]
+    assert card["keys"] == ["ALPHA"] and card["asker"] and [c["for"] for c in card["choices"]] == ["", "1h"]
     assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing waits in PassBook"
     time.sleep(passbook_broker.PROMPT_NOT_BEFORE + 0.2)  # the person reads it and presses Allow
 
@@ -1345,6 +1351,132 @@ def test_no_ticket_without_a_claude_code_transcript(claude_chat, checked, tmp_pa
         assert answer["needed"] is True and answer["card"] is None, (transcript, call)
 
 
+# ── durations, in Claude Code's question card ─────────────────────────────
+#
+# Liam, 2026-11-30: "we need the duration buttons too man", and "Like the window":
+# once, an hour or a day straight from the chat; a week or longer in PassBook, with Touch ID.
+
+
+def _question(transcript: Path, keys=("ALPHA",)) -> dict:
+    answer = passbook_broker.chat_offer(list(keys), app="passbook-run", reason="a job", project=passbook.project(),
+                                        agent="claude-code", command=_PROMPTED_ARGV, transcript=str(transcript),
+                                        tool_use_id=_CALL, session=_CHAT, question=True)
+    assert answer and answer.get("ok"), answer
+    return answer
+
+
+def _answered(transcript: Path, said: str, keys=("ALPHA",), header="PassBook") -> None:
+    """The agent asked with Claude Code's question card and the person picked `said`."""
+    question = f"🔑 Let Claude Code use {', '.join(keys)}? For: a job"
+    _note(transcript, {"type": "assistant", "timestamp": _now(), "message": {"content": [{
+        "type": "tool_use", "id": "toolu_01Asked", "name": "AskUserQuestion",
+        "input": {"questions": [{"question": question, "header": header, "multiSelect": False,
+                                 "options": [{"label": "Allow once"}, {"label": "1 hour"}]}]}}]}})
+    _note(transcript, {"type": "user", "timestamp": _now(),
+                       "toolUseResult": {"questions": [], "answers": {question: said}},
+                       "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01Asked",
+                                                "content": f'Your questions have been answered: "{question}"="{said}"'}]}})
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def test_what_an_answer_in_the_question_card_means():
+    said = passbook_broker.question_said
+    assert said("Allow once") == ("once", 0)
+    assert said("1 hour") == ("span", 3600)
+    assert said("a day") == ("span", 86400) and said("2 days") == ("span", 172800)
+    assert said("1 week")[0] == "window" and said("30 days")[0] == "window" and said("until I end it")[0] == "window"
+    assert said("Don't allow") == ("deny", 0) and said("no") == ("deny", 0)
+    assert said("") == ("", 0) and said("whatever you think") == ("", 0)
+
+
+@pytestmark_broker
+def test_the_first_run_is_turned_into_a_question_card(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    first = _question(claude_chat)
+    assert first["step"] == "question" and first["card"]["keys"] == ["ALPHA"]
+    assert first["card"]["question"]["options"] == ["Allow once", "1 hour", "1 week", "Don't allow"]
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing waits in PassBook"
+
+
+@pytestmark_broker
+def test_an_hour_picked_in_the_question_card_is_an_hour(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    assert _question(claude_chat)["step"] == "question"
+    _answered(claude_chat, "1 hour")
+
+    again = _question(claude_chat)
+    assert again["step"] == "allow" and again["said"] == "1 hour"
+    ran = _run_in_chat()
+
+    assert ran.stdout.strip() == f"held {len('a-value')}", ran.stderr
+    held = access.sessions()
+    assert held and held[0]["approved_by"] == "chat" and held[0]["duration_seconds"] == 3600
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("allowed in Claude Code's question card: for 1 hour" in reason for reason in rows)
+
+
+@pytestmark_broker
+def test_once_picked_in_the_question_card_leaves_nothing_open(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "Allow once")
+    assert _question(claude_chat)["step"] == "allow"
+
+    assert _run_in_chat().stdout.strip() == f"held {len('a-value')}"
+    assert access.sessions() == []
+
+
+@pytestmark_broker
+def test_dont_allow_in_the_question_card_runs_nothing(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "Don't allow")
+
+    again = _question(claude_chat)
+
+    assert again["step"] == "deny"
+    rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+    assert any("declined in Claude Code's question card" in reason for reason in rows)
+
+
+@pytestmark_broker
+def test_a_week_picked_in_the_question_card_is_answered_in_passbook(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "1 week")
+
+    again = _question(claude_chat)
+    assert again["step"] == "window"
+    ran = _run_in_chat()
+
+    assert ran.stdout.strip() == "held 0" and "did not answer in time" in ran.stderr
+    assert access.sessions() == [], "a week is never granted from the chat"
+
+
+@pytestmark_broker
+def test_a_question_nobody_answered_falls_back_to_the_permission_card(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+
+    again = _question(claude_chat)
+
+    assert again["step"] == "prompt" and again["card"]["ticket"]
+
+
+@pytestmark_broker
+def test_a_question_not_headed_passbook_or_for_other_keys_is_not_an_answer(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "1 hour", header="Something")
+    _answered(claude_chat, "1 hour", keys=("BETA",))
+
+    assert _question(claude_chat)["step"] == "prompt"
+
+
 # ── a presence check asks for nothing ──────────────────────────────────────
 #
 # Liam, 2026-11-30: 'i often get "presence check wants to use 582 keys" why?' Because
@@ -1386,3 +1518,18 @@ def test_a_check_of_only_missing_names_opens_nothing(sealed_checked):
 
     assert "NOT_A_KEY: missing" in done.stdout
     assert _presence_rows() == [], "an empty list of keys is not every key"
+
+
+def test_an_allow_a_hook_gave_is_recorded_after_the_command_ran(claude_chat, monkeypatch):
+    """Claude Code writes a hook's answer into the transcript after the command it allowed
+    has run (seen 2026-11-30, 14:19:39), so it is looked for afterwards and recorded."""
+    seen = []
+    monkeypatch.setattr(passbook_broker, "AFTER_THE_FACT_SECONDS", 0.05)
+    monkeypatch.setattr(passbook_broker, "_record", lambda op, keys, **said: seen.append((op, keys, said)))
+    passbook_broker._check_who_answered_later({"transcript": str(claude_chat), "tool_use_id": _CALL},
+                                              asked=["ALPHA"], app="passbook-run", workspace="main", root=None)
+    _hook_allowed(claude_chat)  # written after the run, as Claude Code does
+    deadline = time.monotonic() + 3
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert seen and seen[0][1] == ["ALPHA"] and "allowed by a hook, not in the chat" in seen[0][2]["reason"]

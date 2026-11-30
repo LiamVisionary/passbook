@@ -1860,9 +1860,9 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
 # an agent set on cheating could produce the same answer itself. The window's
 # answer cannot be made that way, and Touch ID there cannot be made at all.
 #
-# So a chat may allow a key ONCE, for the command it showed, and nothing longer
-# (Liam, 2026-11-30: "Allow once" in chat, Touch ID for anything longer). Longer
-# is the window's to answer; it asks for Touch ID from a week on. Every
+# So a chat may give what the window gives without Touch ID: once, an hour, a
+# day (Liam, 2026-11-30: duration buttons in the chat, "Like the window"). A week
+# or longer is the window's to answer, with Touch ID. Every
 # chat answer is recorded as one. The owner's setting is whether chats are asked:
 #
 #   off     the chat is never asked; the window, a phone or the host app answers
@@ -1888,10 +1888,15 @@ def set_chat_answers(mode: str, policy: MutableMapping[str, Any]) -> str:
 
 
 def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The spans a chat answer may pick: once, or nothing when chats are not asked."""
+    """The spans a chat answer may pick: what the window gives without Touch ID (once, an hour).
+
+    Liam, 2026-11-30, choosing duration buttons in the chat: "Like the window". The
+    window asks for Touch ID from a week on, so a chat may give anything shorter.
+    """
     if chat_answers(policy) == "off":
         return []
-    return [dict(choice) for choice in GRANT_CHOICES if not choice["for"]]
+    return [dict(choice) for choice in GRANT_CHOICES
+            if not choice["for"] or (choice["for"] != GRANT_FOREVER and _seconds(choice["for"]) < 7 * 86400)]
 
 
 # ── approved agents ────────────────────────────────────────────────────────

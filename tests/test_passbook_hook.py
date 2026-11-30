@@ -95,7 +95,7 @@ def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
     assert shown["timeout"] == 60000
     reason = out["permissionDecisionReason"]
     assert "\n" not in reason and len(reason) <= 90, "Claude Code runs lines together and fades the third"
-    assert "once" in reason and "never sees" in reason
+    assert reason == "PassBook: the agent never sees the key.", "the title already says once"
     asked = broker.asked[0]
     assert asked["keys"] == ["PEXELS_API_KEY"] and asked["agent"] == "claude-code"
     assert asked["app"] == "passbook-run" and asked["command"] == ["curl", "https://api.pexels.com"]
@@ -152,3 +152,33 @@ def test_it_never_fails_the_agents_command(monkeypatch):
     assert hook.main(io.StringIO(json.dumps(_event("passbook run --only A -- make"))), out) == 0
     assert out.getvalue() == ""
     assert hook.main(io.StringIO("not json"), out) == 0 and out.getvalue() == ""
+
+
+def test_the_first_time_the_agent_is_told_to_ask_with_the_question_card():
+    card = {**_CARD, "step": "question", "card": {**_CARD["card"], "question": {
+        "header": "PassBook", "options": ["Allow once", "1 hour", "1 week", "Don't allow"]}}}
+    said = hook.decide(_event("passbook run --reason 'fetch a photo' --only PEXELS_API_KEY -- curl x"),
+                       broker=_Broker(card))
+    out = said["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny", "the command waits for the answer"
+    reason = out["permissionDecisionReason"]
+    asked = json.loads(reason[reason.index("{"):reason.rindex("}") + 1])
+    question = asked["questions"][0]
+    assert question["header"] == "PassBook" and "PEXELS_API_KEY" in question["question"]
+    assert "fetch a photo" in question["question"]
+    assert [option["label"] for option in question["options"]] == ["Allow once", "1 hour", "1 week", "Don't allow"]
+    assert "same command again" in reason and "T1cket" not in reason
+
+
+@pytest.mark.parametrize("step, said, decision", [
+    ("allow", "1 hour", "allow"), ("deny", "Don't allow", "deny"), ("window", "1 week", "allow")])
+def test_the_answer_decides_the_second_run(step, said, decision):
+    out = hook.decide(_event("passbook run --only PEXELS_API_KEY -- curl x"),
+                      broker=_Broker({"ok": True, "needed": True, "step": step, "said": said}))["hookSpecificOutput"]
+    assert out["permissionDecision"] == decision and said in out["permissionDecisionReason"]
+
+
+def test_the_hook_says_it_can_ask_with_the_question_card():
+    broker = _Broker(_CARD)
+    hook.decide(_event("passbook run --only PEXELS_API_KEY -- curl x"), broker=broker)
+    assert broker.asked[0]["question"] is True

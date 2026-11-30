@@ -156,8 +156,8 @@ def _flat(value: Any, path: str, out: dict[str, str]) -> None:
 # (Liam, 2026-11-30: "how will most end users know??").
 _MODE_WORDS = {"always": "use it without asking", "ask": "ask me first", "window": "only at set times",
                "never": "never", "(none)": "the usual"}
-_CHAT_WORDS = {"off": "never", "once": "once, in the chat", "short": "once, in the chat",
-               "full": "once, in the chat", "(none)": "once, in the chat"}
+_CHAT_WORDS = {"off": "never", "once": "in the chat", "short": "in the chat",
+               "full": "in the chat", "(none)": "in the chat"}
 _READS_WORDS = {"open": "apps may read values", "sealed": "only into commands PassBook runs",
                 "(none)": "apps may read values"}
 _GUARD_WORDS = {"commands": "commands it may go into", "destinations": "sites it may be sent to"}

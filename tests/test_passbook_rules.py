@@ -47,7 +47,7 @@ def test_a_waiting_change_is_said_as_what_it_changes_and_holds_no_value():
     assert "Reading values: only into commands PassBook runs → apps may read values" in said
     assert "STRIPE_KEY, sites it may be sent to: api.stripe.com → none" in said
     assert "agent: ask me first → use it without asking" in said
-    assert rules.changes({"chat": "once"}, {"chat": "off"}) == ["Answering in an agent's chat: once, in the chat → never"]
+    assert rules.changes({"chat": "once"}, {"chat": "off"}) == ["Answering in an agent's chat: in the chat → never"]
     assert rules.changes(before, before) == []
 
 

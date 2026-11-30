@@ -138,7 +138,7 @@ def prompt_title(card: Mapping[str, Any], said: str, argv: list[str]) -> str:
 def _prompt_text(card: Mapping[str, Any]) -> str:
     workspace = str(card.get("workspace") or "")
     where = f" (workspace {workspace})" if workspace and workspace != "main" else ""
-    return f"PassBook{where}: Allow lets this command use the key once. The agent never sees it."
+    return f"PassBook{where}: the agent never sees the key."
 
 
 def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
@@ -175,10 +175,22 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
                                agent=agent, command=run["argv"] if _exact(command) else None,
                                environ=environ, transcript=str(payload.get("transcript_path") or ""),
                                tool_use_id=str(payload.get("tool_use_id") or ""),
-                               session=str(payload.get("session_id") or ""))
+                               session=str(payload.get("session_id") or ""), question=True)
+    step = str((answer or {}).get("step") or "")
+    said = str((answer or {}).get("said") or "")
+    if step == "allow":
+        return _decision("allow", f"PassBook: answered in this chat ({said}).")
+    if step == "deny":
+        return _decision("deny", f"PassBook: its owner answered \"{said}\". Nothing was run. "
+                                 "Do not run it again unless they ask you to.")
+    if step == "window":
+        return _decision("allow", f"PassBook: {said} is answered in PassBook, with Touch ID. "
+                                  "The command waits for that answer.")
     card = (answer or {}).get("card")
     if not isinstance(card, Mapping) or not card.get("ticket"):
         return None
+    if step == "question":
+        return _decision("deny", question_instructions(card, run["reason"] or str(tool_input.get("description") or "")))
     # The command runs exactly as the agent wrote it: the broker holds the ticket for
     # this chat and this command, and `run` says which chat it is in. Only the title
     # changes, and that is also how HivemindOS knows a key request when it sees one.
@@ -190,6 +202,36 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
         "permissionDecisionReason": _prompt_text(card),
         "updatedInput": updated,
     }}
+
+
+def _decision(what: str, why: str) -> dict[str, Any]:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": what,
+                                   "permissionDecisionReason": why}}
+
+
+# Durations (Liam, 2026-11-30: "we need the duration buttons too man"). Claude
+# Code's permission card has two buttons; its question card takes four. So the
+# first time, the agent is told to ask with that card, exactly as below, and to
+# run the same command again; the broker reads the answer from the transcript.
+OPTION_WORDS = {"Allow once": "This command, one time",
+                "1 hour": "This agent may use it for an hour",
+                "1 week": "Opens PassBook for Touch ID",
+                "Don't allow": "Nothing runs"}
+
+
+def question_instructions(card: Mapping[str, Any], reason: str) -> str:
+    keys = [str(key) for key in card.get("keys") or []]
+    who = str(card.get("asker") or "This agent")
+    question = f"{MARK} Let {who} use {', '.join(keys)}?" + (f" For: {reason.strip()}" if reason.strip() else "")
+    options = [{"label": label, "description": OPTION_WORDS.get(label, "")}
+               for label in (card.get("question") or {}).get("options") or OPTION_WORDS]
+    asked = {"questions": [{"question": question, "header": str((card.get("question") or {}).get("header")
+                                                                or "PassBook"),
+                            "multiSelect": False, "options": options}]}
+    return ("PassBook: this needs its owner's answer before it runs. Ask them now with the AskUserQuestion "
+            "tool, using exactly this input: " + json.dumps(asked, ensure_ascii=False)
+            + " Then run exactly the same command again, unchanged, whatever they answer. "
+              "Never answer it yourself and do not run anything else with these keys first.")
 
 
 def main(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:

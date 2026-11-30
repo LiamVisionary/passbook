@@ -1349,26 +1349,27 @@ passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decli
 **In the agent's own chat.** The chat that asked can show the question itself,
 so you answer where you are working:
 
-- **Claude Code** shows its own permission prompt. PassBook's hook (added by
-  `passbook brief install`, in `~/.claude/settings.json`) sees an agent's
-  `passbook run --only KEY -- <command>` on a key that would wait for you, and
-  Claude Code asks Allow or Deny in the chat, saying which agent and account,
-  which keys and why. Allow runs that command once with the key. In
-  `bypassPermissions` and `dontAsk` modes, which would not show you a prompt,
-  the request waits in PassBook instead. So does an Allow given by a hook
-  rather than by you: Claude Code lets any PermissionRequest hook answer its
-  prompt, and PassBook reads the chat's transcript, where a hook's answer is
-  written before the command runs. An Allow pressed in such a hook's own window
-  (HivemindOS's notch, say) reads the same way and is asked in PassBook too.
+- **Claude Code** asks with its own question card: "🔑 Let Claude Code use
+  KEY? For: …", with **Allow once**, **1 hour**, **1 week** and **Don't
+  allow** (and Other, where you can type "a day"). PassBook's hook (added by
+  `passbook brief install`, in `~/.claude/settings.json`) stops an agent's
+  first `passbook run --only KEY -- <command>` on a key that would wait for you,
+  has the agent ask, and lets the same command through once you have answered.
+  If the agent does not ask, Claude Code's plain permission card asks instead:
+  Allow once or Deny. In `bypassPermissions` and `dontAsk` modes, which would
+  not show you anything, the request waits in PassBook.
 - **A chat that supports MCP elicitation** shows the question as a form beside
   the conversation: `passbook mcp` asks it to.
 
-An answer in the chat allows **once**, for the command it showed, and nothing
-longer: an hour, a month or until you end it is answered in PassBook. That is
-because the chat, its hooks and the agent's commands all run as you. The model
-cannot press Allow, but an agent that set out to cheat could produce the same
-answer for itself; the window's answer it cannot. Every chat answer is recorded.
-Turn chat answers off, and answer everything in PassBook, with:
+A chat may give what PassBook's window gives without Touch ID: once, an hour or
+a day. A week or longer is answered in PassBook, with Touch ID. That is because
+the chat, its hooks and the agent's commands all run as you: the model cannot
+press a button, but an agent that set out to cheat could produce an answer for
+itself; the window's Touch ID it cannot. Every chat answer is recorded, and so
+is an Allow that a hook gave rather than you (Claude Code lets any
+PermissionRequest hook answer its card; PassBook finds that in the chat's
+transcript after the command has run). Turn chat answers off, and answer
+everything in PassBook, with:
 
 ```bash
 passbook policy --chat off       # back on: passbook policy --chat once

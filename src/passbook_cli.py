@@ -3398,6 +3398,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         command.pop(0)
     if not command:
         return _fail("Nothing to run.", "Usage: passbook-run -- your-command --flags")
+    try:
+        # An Allow in Claude Code's own prompt (passbook_hook.py) left a ticket in this
+        # command's environment. Taken out here, before anything is started that could
+        # inherit it, and spent on this run's first call to the broker.
+        import passbook_broker
+
+        passbook_broker.carry_chat_ticket(command)
+    except Exception:  # noqa: BLE001 - without it the run asks in PassBook, as before
+        pass
     who = caller("passbook-run", args)
     said, reason = _run_reason(args, command)
     # Where this command is about to put a key, worked out before it runs and
@@ -5710,6 +5719,8 @@ def cmd_brief(args: argparse.Namespace) -> int:
         mark = "current" if entry["current"] else ("out of date" if entry["briefed"] else "not briefed")
         tools = "tools" if entry.get("mcp") else ("no tools" if entry.get("mcp_possible")
                                                   else "brief only")
+        if entry.get("prompt") is not None:
+            tools += ", prompt" if entry["prompt"] else ", no prompt"
         print(f"{entry['label']:<18} {mark:<12} {tools:<11} {entry['path']}")
     stale = [e for e in found if not e["current"]]
     if stale:
@@ -5735,6 +5746,9 @@ def cmd_brief_install(args: argparse.Namespace) -> int:
         for entry in brief.register(runtimes):
             where = entry["path"] or "—"
             print(f"  {entry['state']:<20} {where}")
+    if not getattr(args, "no_prompt", False):
+        for entry in brief.register_hook(runtimes):
+            print(f"\nClaude Code's prompt:\n  {entry['state']:<20} {entry['path']}")
     print(f"\n{len(runtimes)} runtime(s). Agents read this at the start of a session, "
           f"so open a new one to pick it up.")
     return 0
@@ -5754,6 +5768,9 @@ def cmd_brief_remove(args: argparse.Namespace) -> int:
     for entry in brief.register(runtimes, remove=True):
         if entry["state"] == "unregistered":
             print(f"  removed  {entry['path']} (MCP server)")
+    for entry in brief.register_hook(runtimes, remove=True):
+        if entry["state"] == "unregistered":
+            print(f"  removed  {entry['path']} (Claude Code's prompt)")
     if not gone:
         print("Brief removed where present.")
     return 0
@@ -8674,8 +8691,8 @@ def cmd_policy(args: argparse.Namespace) -> int:
             print("Reads are open. Callers may read values directly again.")
         return 0
 
-    loosening = ("Letting a chat grant more" if getattr(args, "chat", "") in ("short", "full")
-                 and module.CHAT_MODES.index(args.chat) > module.CHAT_MODES.index(module.chat_answers(policy))
+    loosening = ("Letting a chat answer" if getattr(args, "chat", "") and args.chat != "off"
+                 and module.chat_answers(policy) == "off"
                  else "Opening reads" if getattr(args, "reads", "") == "open"
                  else "Answering without asking" if args.mode == "always" else "")
     if loosening:
@@ -8688,12 +8705,12 @@ def cmd_policy(args: argparse.Namespace) -> int:
         if args.app or args.key or args.mode:
             return _fail("--chat is one setting for the whole store. Nothing was changed.",
                          f"Run it alone:  passbook policy --chat {args.chat}")
-        module.set_chat_answers(args.chat, policy)
+        mode = module.set_chat_answers(args.chat, policy)
         module.write_policy(policy)
         print({"off": "Requests are never answered in an agent's chat. PassBook, a phone or a host app answers.",
-               "short": "An agent's chat may allow a key once or for an hour. Anything longer is answered in PassBook.",
-               "full": "An agent's chat may grant anything PassBook's own window can."}[args.chat])
-        if args.chat != "off":
+               "once": "An agent's chat may allow a key once, for the command it shows. "
+                       "Anything longer is answered in PassBook."}[mode])
+        if mode != "off":
             print("A guarded key is never answered in chat.")
         return 0
 
@@ -9168,6 +9185,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 written = brief.install(runtimes)
                 if not getattr(args, "no_mcp", False):
                     brief.register(runtimes)
+                    brief.register_hook(runtimes)
                 changed = [w for w in written if w["state"] in ("briefed", "updated")]
                 if changed:
                     print(f"\nagents:    briefed {len(changed)} runtime(s) — "
@@ -10113,11 +10131,18 @@ def build_parser() -> argparse.ArgumentParser:
                                help="comma-separated runtime ids instead of every one found")
     brief_install.add_argument("--no-mcp", action="store_true",
                                help="write the brief but do not register the MCP server")
+    brief_install.add_argument("--no-prompt", action="store_true",
+                               help="do not add the hook that asks in Claude Code's own permission prompt")
     brief_install.set_defaults(json=False, func=cmd_brief_install)
 
     brief_remove = brief_subs.add_parser("remove", help="take the brief back out")
     brief_remove.add_argument("--only", default="")
     brief_remove.set_defaults(json=False, func=cmd_brief_remove)
+
+    hook_cmd = subs.add_parser(
+        "hook", help="Claude Code's PreToolUse hook: asks for a key in its own permission prompt")
+    hook_cmd.add_argument("runtime", choices=["claude-code"])
+    hook_cmd.set_defaults(func=lambda _args: __import__("passbook_hook").main())
 
     update_cmd = subs.add_parser("update", help="move this copy to the newest release")
     update_cmd.add_argument("--check", action="store_true",
@@ -10659,9 +10684,10 @@ def build_parser() -> argparse.ArgumentParser:
     policy_cmd.add_argument("--reads", choices=["open", "sealed"], default="",
                             help="the whole store's switch: whether callers the broker did not "
                                  "start may receive values (cannot be narrowed by --app or --key)")
-    policy_cmd.add_argument("--chat", choices=["off", "short", "full"], default="",
-                            help="what an answer given in an agent's own chat may grant: nothing, "
-                                 "once or an hour (the default), or anything the window can")
+    policy_cmd.add_argument("--chat", choices=["off", "once", "short", "full"], default="",
+                            help="whether an agent's own chat may answer: off, or once (the default) for "
+                                 "the command it shows; longer is answered in PassBook. "
+                                 "short and full are older names for once")
     policy_cmd.add_argument("--learn", action="store_true",
                             help="derive a starting policy from what the record shows apps have asked for")
     policy_cmd.add_argument("--accept", action="store_true",
@@ -10739,6 +10765,11 @@ def main(argv: list[str] | None = None) -> int:
     known = aliases()
     if invoked in known:
         argv.insert(0, known[invoked])
+    # Claude Code runs this before every Bash command that names PassBook, and waits
+    # on it: answered before anything else here runs (passbook_hook.py).
+    if argv[:2] == ["hook", "claude-code"]:
+        import passbook_hook
+        return passbook_hook.main()
     # `uv tool install` runs nothing, so the first command anybody types is the
     # first time PassBook executes on this machine. Doing it here rather than
     # only in `install` is what makes "the agents know" true however PassBook
@@ -10753,7 +10784,7 @@ def main(argv: list[str] | None = None) -> int:
     # thing to have writing into agent config files. A daemon quietly editing
     # ~/.claude/CLAUDE.md minutes after the terminal closed is exactly the
     # behaviour that makes people uninstall something.
-    _SILENT = {"brief", "broker", "mcp", "integration", "connect", "disconnect"}
+    _SILENT = {"brief", "broker", "mcp", "integration", "connect", "disconnect", "hook"}
     if not os.environ.get("PASSBOOK_NO_BRIEF") and not (argv and argv[0] in _SILENT):
         brief = _brief()
         if brief is not None:

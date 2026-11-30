@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rizzma, Inc.
+"""PassBook's Claude Code hook: a `passbook run` on a key set to ask becomes Claude
+Code's own permission prompt, in the chat that asked.
+
+The broker's half (what a prompt ticket may do) is held in
+test_passbook_owner_answers.py. These hold the hook's half: which commands it
+speaks up for, what the prompt says, and that it says nothing at all whenever it
+cannot be sure, so Claude Code carries on as it would without it.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import passbook_hook as hook  # noqa: E402
+
+
+@pytest.mark.parametrize("line, keys, argv", [
+    ("passbook run --only A -- curl x", ["A"], ["curl", "x"]),
+    ("passbook run --only A,B --reason 'deploy it' -- wrangler deploy", ["A", "B"], ["wrangler", "deploy"]),
+    ("passbook run --only=A --only B npm test", ["A", "B"], ["npm", "test"]),
+    ("cd site && /Users/me/.local/bin/passbook run --only A -- make && echo done", ["A"], ["make"]),
+    ("passbook-run --only A -- curl x | jq .", ["A"], ["curl", "x"]),
+    ("FOO=1 passbook run --capture --only A -- curl x > out.json", ["A"], ["curl", "x"]),
+])
+def test_it_reads_the_run_out_of_a_shell_line(line, keys, argv):
+    found = hook.find_run(line)
+    assert found and found["keys"] == keys and found["argv"] == argv
+
+
+def test_it_reads_the_reason_and_app():
+    found = hook.find_run('passbook run --app deployer --why "ship the site" --only A -- npx wrangler')
+    assert found["app"] == "deployer" and found["reason"] == "ship the site"
+
+
+@pytest.mark.parametrize("line", [
+    "passbook list", "echo passbook run", "passbook run 'unbalanced", "grep -r 'passbook run' .",
+])
+def test_it_leaves_other_commands_alone(line):
+    found = hook.find_run(line)
+    assert found is None or not found["keys"]
+
+
+class _Broker:
+    def __init__(self, answer):
+        self.answer = answer
+        self.asked: list[dict] = []
+
+    def chat_offer(self, keys, **said):
+        self.asked.append({"keys": keys, **said})
+        return self.answer
+
+
+@pytest.fixture(autouse=True)
+def _nothing_leaks_into_this_process(monkeypatch):
+    """Found by the full suite: the hook once set PASSBOOK_AGENT in its own process, and
+    every test after it ran as an agent. Whatever it says about itself stays in its question."""
+    monkeypatch.delenv("PASSBOOK_AGENT", raising=False)
+    yield
+    assert "PASSBOOK_AGENT" not in __import__("os").environ
+
+
+_CARD = {"ok": True, "needed": True, "card": {
+    "ticket": "T1cket_-", "keys": ["PEXELS_API_KEY"], "asker": "Claude Code", "account": "me@example.com",
+    "reason": "fetch a photo [unsigned caller]", "workspace": "main", "choices": [{"for": ""}]}}
+
+
+def _event(command: str, **extra) -> dict:
+    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "permission_mode": "auto",
+            "cwd": str(Path.cwd()), "tool_input": {"command": command, "description": "Fetch", "timeout": 60000},
+            **extra}
+
+
+def test_a_key_that_would_wait_becomes_claude_codes_own_prompt():
+    broker = _Broker(_CARD)
+    line = "passbook run --reason 'fetch a photo' --only PEXELS_API_KEY -- curl https://api.pexels.com"
+
+    said = hook.decide(_event(line), broker=broker)
+
+    out = said["hookSpecificOutput"]
+    assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "ask"
+    reason = out["permissionDecisionReason"]
+    assert "Claude Code (me@example.com)" in reason and "PEXELS_API_KEY" in reason
+    assert "For: fetch a photo" in reason and "[unsigned caller]" not in reason
+    assert "once" in reason
+    command = out["updatedInput"]["command"]
+    assert command == f"export PASSBOOK_CHAT_TICKET=T1cket_-\n{line}", "Allow runs exactly what was shown"
+    assert out["updatedInput"]["description"] == "Fetch" and out["updatedInput"]["timeout"] == 60000
+    asked = broker.asked[0]
+    assert asked["keys"] == ["PEXELS_API_KEY"] and asked["agent"] == "claude-code"
+    assert asked["app"] == "passbook-run" and asked["command"] == ["curl", "https://api.pexels.com"]
+
+
+def test_a_command_with_expansions_is_not_bound_to_words_it_cannot_know():
+    broker = _Broker(_CARD)
+    hook.decide(_event('passbook run --only PEXELS_API_KEY -- curl "$URL"'), broker=broker)
+    assert broker.asked[0]["command"] is None
+
+
+def test_long_key_lists_fold():
+    card = {**_CARD, "card": {**_CARD["card"], "keys": [f"K{n}" for n in range(8)]}}
+    said = hook.decide(_event("passbook run --only K0,K1,K2,K3,K4,K5,K6,K7 -- make"), broker=_Broker(card))
+    assert "K0, K1, K2, K3, K4 +3 more" in said["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("event", [
+    _event("passbook run --only A -- make", permission_mode="bypassPermissions"),
+    _event("passbook run --only A -- make", permission_mode="dontAsk"),
+    {**_event("passbook run --only A -- make"), "tool_name": "Read"},
+    {**_event("passbook run --only A -- make"), "hook_event_name": "PostToolUse"},
+    _event("passbook run -- make"),
+    _event("export PASSBOOK_CHAT_TICKET=x\npassbook run --only A -- make"),
+    _event("ls -la"),
+])
+def test_it_says_nothing_when_it_should_not_ask(event):
+    broker = _Broker(_CARD)
+    assert hook.decide(event, broker=broker) is None
+
+
+@pytest.mark.parametrize("answer", [
+    None,
+    {"ok": True, "needed": False},
+    {"ok": True, "needed": True, "card": None},
+])
+def test_it_says_nothing_when_passbook_would_not_ask_in_chat(answer):
+    assert hook.decide(_event("passbook run --only A -- make"), broker=_Broker(answer)) is None
+
+
+def test_it_never_fails_the_agents_command(monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("anything at all")
+
+    monkeypatch.setattr(hook, "decide", broken)
+    out = io.StringIO()
+    assert hook.main(io.StringIO(json.dumps(_event("passbook run --only A -- make"))), out) == 0
+    assert out.getvalue() == ""
+    assert hook.main(io.StringIO("not json"), out) == 0 and out.getvalue() == ""

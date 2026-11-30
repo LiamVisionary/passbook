@@ -61,6 +61,7 @@ passbook-guard = "passbook_cli:main"
 passbook-pair = "passbook_cli:main"
 passbook-harden = "passbook_cli:main"
 passbook-history = "passbook_cli:main"
+passbook-hook = "passbook_cli:main"
 passbook-install = "passbook_cli:main"
 passbook-integration = "passbook_cli:main"
 passbook-join = "passbook_cli:main"
@@ -161,6 +162,7 @@ py-modules = [
     "passbook_focus",
     "passbook_grant",
     "passbook_harden",
+    "passbook_hook",
     "passbook_identity",
     "passbook_integrations",
     "passbook_join",

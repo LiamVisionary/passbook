@@ -538,11 +538,12 @@ fn set_mode(app: String, key: String, mode: String) -> Result<Value, String> {
     state()
 }
 
-/// What an answer given in an agent's own chat may grant: nothing, once or an
-/// hour, or anything this window can. One setting for the whole store.
+/// Whether an agent's own chat may answer a request: never, or once for the
+/// command it shows. Anything longer is answered in this window. One setting
+/// for the whole store. "short" and "full" are older names for "once".
 #[tauri::command(async)]
 fn set_chat_answers(mode: String) -> Result<Value, String> {
-    if !matches!(mode.as_str(), "off" | "short" | "full") {
+    if !matches!(mode.as_str(), "off" | "once" | "short" | "full") {
         return Err("That is not a setting for answering in chat.".into());
     }
     run(&["policy", "--chat", mode.as_str()])?;

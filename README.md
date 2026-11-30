@@ -1346,19 +1346,32 @@ passbook approve                         # what is waiting
 passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decline
 ```
 
-**In the agent's own chat.** A chat program that supports MCP elicitation shows
-the question itself, as a form beside the conversation: `passbook mcp` asks it
-to. The model does not see the form and cannot fill it in. Because the answer
-still travels through the program that asked, how much it may grant is your
-setting, **Answering in the agent's own chat**:
+**In the agent's own chat.** The chat that asked can show the question itself,
+so you answer where you are working:
+
+- **Claude Code** shows its own permission prompt. PassBook's hook (added by
+  `passbook brief install`, in `~/.claude/settings.json`) sees an agent's
+  `passbook run --only KEY -- <command>` on a key that would wait for you, and
+  Claude Code asks Allow or Deny in the chat, saying which agent and account,
+  which keys and why. Allow runs that command once with the key. In
+  `bypassPermissions` and `dontAsk` modes, which would not show you a prompt,
+  the request waits in PassBook instead.
+- **A chat that supports MCP elicitation** shows the question as a form beside
+  the conversation: `passbook mcp` asks it to.
+
+An answer in the chat allows **once**, for the command it showed, and nothing
+longer: an hour, a month or until you end it is answered in PassBook. That is
+because the chat, its hooks and the agent's commands all run as you. The model
+cannot press Allow, but an agent that set out to cheat could produce the same
+answer for itself; the window's answer it cannot. Every chat answer is recorded.
+Turn chat answers off, and answer everything in PassBook, with:
 
 ```bash
-passbook policy --chat off | short | full
+passbook policy --chat off       # back on: passbook policy --chat once
 ```
 
-`short` is the default: once, or an hour. `full` lets a chat grant anything the
-window can. A guarded key is never asked about in chat. A chat that cannot show
-the form changes nothing: the request waits in PassBook as before.
+A guarded key is never asked about in chat. A chat that cannot show the
+question changes nothing: the request waits in PassBook as before.
 
 **The agent cannot answer for you.** An approval that comes from inside the
 session that asked is refused and recorded: the agent's own

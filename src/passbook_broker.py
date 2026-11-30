@@ -1776,13 +1776,29 @@ def _managed_owned_names(workspace: str, root: Path | None) -> set[str]:
 # file hands back a card and a ticket. The server shows the card, and repeats
 # the same call with the ticket and the person's answer.
 #
-# The ticket is the only thing that makes a chat answer different from an agent
-# approving itself: it exists only in the reply to the call that was refused, it
-# works once, for those keys, for five minutes. What it may grant is the owner's
-# setting (`access.chat_answers`), and a guarded key is never offered at all.
-# An answer that names more than the setting allows is taken as "once".
+# What a ticket is NOT is proof that a person answered. The 1.10.36 note here
+# said it was "the only thing that makes a chat answer different from an agent
+# approving itself", and that was wrong: any process running as the owner can
+# offer to ask in chat, receive the ticket and spend it (the suite's own
+# `test_a_chat_answer_is_spent_once_and_recorded` does exactly that, with the
+# owner check on). The chat, its hooks and the agent's commands are one user.
+# So what a chat answer may grant is bounded instead: once, for those keys, and
+# for a prompt ticket the command that was shown (Liam, 2026-11-30: "Allow once"
+# in chat, Touch ID in PassBook for anything longer). A guarded key is never
+# offered, and `passbook policy --chat off` stops chats being asked at all.
+#
+# Two kinds of ticket:
+#   * an MCP card's, handed back to the MCP server, which draws the form;
+#   * a prompt's, minted for PassBook's Claude Code hook (passbook_hook.py),
+#     which shows Claude Code's own permission prompt and puts the ticket in
+#     the approved command's environment. Claude Code waits on the person for
+#     as long as they take, so it lives longer; and it is not accepted sooner
+#     than a person could read the prompt and press Allow, which is what a
+#     permission mode that skips prompts would look like.
 
 TICKET_SECONDS = 300.0
+PROMPT_TICKET_SECONDS = 1800.0
+PROMPT_NOT_BEFORE = 1.5
 _TICKETS: dict[str, dict[str, Any]] = {}
 
 
@@ -1795,7 +1811,8 @@ class _NeedsAnswer(Exception):
 
 
 def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
-               policy: Mapping[str, Any], agent: str = "") -> dict[str, Any] | None:
+               policy: Mapping[str, Any], agent: str = "", *, prompt: bool = False,
+               command_sha: str = "") -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
         return None
@@ -1807,25 +1824,42 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
         pass
     ticket = secrets.token_urlsafe(24)
     now = time.time()
+    lasts = PROMPT_TICKET_SECONDS if prompt else TICKET_SECONDS
     with _PENDING_LOCK:
         for old in [name for name, held in _TICKETS.items() if held["expires"] <= now]:
             _TICKETS.pop(old, None)
         _TICKETS[ticket] = {"app": app, "keys": sorted(asked), "workspace": workspace,
-                            "project": project, "agent": agent, "expires": now + TICKET_SECONDS}
+                            "project": project, "agent": agent, "expires": now + lasts,
+                            "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
+                            "command_sha": command_sha}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
-            "expires_in": int(TICKET_SECONDS)}
+            "expires_in": int(lasts)}
 
 
 def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspace: str,
                  project: str, policy: Mapping[str, Any], root: Path | None) -> str:
-    """Spend a ticket. Returns "approve", "deny", or "" when it does not cover this."""
+    """Spend a ticket. Returns "approve", "deny", or "" when it does not cover this.
+
+    A ticket that does not cover this call is spent all the same: whatever held
+    it gets one try, and a near miss does not leave it lying about for another.
+    """
     with _PENDING_LOCK:
         held = _TICKETS.pop(str(chat.get("ticket") or ""), None)
-    if (not held or held["expires"] <= time.time() or held["app"] != app
+    now = time.time()
+    if (not held or held["expires"] <= now or held["app"] != app
             or held["workspace"] != workspace or held["project"] != project
             or not set(asked) <= set(held["keys"])):
+        return ""
+    if held.get("command_sha") and str(chat.get("command_sha") or "") != held["command_sha"]:
+        return ""  # not the command the prompt showed
+    if held.get("prompt") and now < float(held.get("not_before") or 0.0):
+        # Faster than anybody reads a prompt and presses Allow: a mode that ran the
+        # command without showing it. The request goes to PassBook instead.
+        _record("ask", asked, app=app, granted=False,
+                reason="Claude Code ran the command before anyone could answer its prompt",
+                workspace=workspace, root=root)
         return ""
     if str(chat.get("answer") or "") != "approve":
         _record("denied", asked, app=app, granted=False, reason="declined in the agent's chat",
@@ -1841,7 +1875,8 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
                                      reason="approved in the agent's chat", approved_by="chat",
                                      workspace=workspace, root=root)
         span = access.describe_grant(unlock["duration_seconds"])
-    _record("approve", asked, app=app, granted=True, reason=f"answered in the agent's chat: {span}",
+    where = "allowed in Claude Code's prompt" if held.get("prompt") else "answered in the agent's chat"
+    _record("approve", asked, app=app, granted=True, reason=f"{where}: {span}",
             workspace=workspace, root=root)
     return "approve"
 
@@ -1923,6 +1958,48 @@ def _account_of(payload: Mapping[str, Any]) -> str:
     """The account a caller says its agent is signed in to, if it is shaped like one."""
     said = str(payload.get("account") or "").strip()
     return said if access._EMAIL.match(said) else ""
+
+
+def _chat_offer(payload: Mapping[str, Any], root: Path | None,
+                caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """For PassBook's Claude Code hook, before a `passbook run` is allowed to start.
+
+    Says whether any of these keys would wait on the owner and, when the owner
+    lets a chat answer, mints a prompt ticket for exactly them. Nothing is
+    queued: the question is asked in Claude Code's prompt, and if it is never
+    answered there the run that follows asks in PassBook as it always has.
+    """
+    try:
+        workspace = _workspace_environ(str(payload.get("workspace") or ""), root)["HIVE_WORKSPACE"]
+    except ValueError:
+        return {"ok": False, "error": "invalid workspace"}
+    project = str(payload.get("project") or "")
+    app = str(payload.get("app") or "").strip() or "unknown"
+    agent = _agent_of(payload)
+    wanted = [str(k).strip() for k in (payload.get("keys") or []) if str(k).strip()]
+    policy = read_policy(root)
+    protected = _managed_owned_names(workspace, root)
+    asked = []
+    for key in wanted:
+        if key in protected:
+            continue
+        verdict = access.decide_key(app, key, policy, root=root,
+                                    workspace=workspace, project=project, agent=agent)
+        if verdict["outcome"] == "ask":
+            asked.append(key)
+    if not asked:
+        return {"ok": True, "needed": False}
+    reason = str(payload.get("reason") or "")[:200]
+    card = _chat_card(app, asked, reason, workspace, project, policy, agent, prompt=True,
+                      command_sha=str(payload.get("command_sha") or "")[:128])
+    if card is None:
+        return {"ok": True, "needed": True, "card": None}
+    status = (caller or {}).get("status", "unknown")
+    _record("ask", asked, app=app, granted=False,
+            reason=f"{reason or 'asked'} [asked in Claude Code's prompt] [{status} caller]",
+            workspace=workspace, root=root)
+    card["account"] = _account_of(payload)
+    return {"ok": True, "needed": True, "card": card}
 
 
 def _card_answer(card: Mapping[str, Any]) -> dict[str, Any]:
@@ -2277,10 +2354,15 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
               "why": {key: pinned["why"] for key in sorted(wanted)}})
         return
 
+    chat = payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None
     allowed, refused = _decide_many(
         wanted, app=app, policy=policy, root=root,
         workspace=workspace, project=project, reason=reason, caller=caller,
         agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
+        # Only a ticket rides on a streamed run (the run after an Allow in Claude Code's
+        # prompt). An offer would need a card handed back, and this answer is a stream.
+        chat={"ticket": chat.get("ticket"), "answer": chat.get("answer"), "remember": "",
+              "command_sha": chat.get("command_sha")} if chat and chat.get("ticket") else None,
         # A run that has gone quiet reads as a hung command. Say what it is waiting
         # for, on stderr, so a person sees it and an agent can tell its owner.
         waiting=lambda keys: send({"t": "err", "d": (
@@ -2807,19 +2889,19 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     operation = str(payload.get("op") or "").strip().lower()
     if operation == "ping":
         return {"ok": True, "pid": os.getpid(), "spec_version": SPEC_VERSION,
-                "managed_integrations": 1, "web_links": 1, "capture": 1,
+                "managed_integrations": 1, "web_links": 1, "capture": 1, "prompt_tickets": 1,
                 "version": _RUNNING_VERSION}
     if operation == "managed":
         import passbook_integrations
         return passbook_integrations.handle(payload, store_root(root), sys.modules[__name__])
     if operation in {"status", "unlock", "seal_values", "confirm", "signin", "vault",
-                     "spawn", "proxy", "request"}:
+                     "spawn", "proxy", "request", "chat_offer"}:
         try:
             selected = _workspace_environ(str(payload.get("workspace") or ""), root)
         except ValueError:
             return {"ok": False, "error": "invalid workspace"}
         payload = {**payload, "workspace": selected["HIVE_WORKSPACE"]}
-    if operation in {"request", "spawn", "proxy", "unlock"}:
+    if operation in {"request", "spawn", "proxy", "unlock", "chat_offer"}:
         refusal = _managed_refusal(payload, root)
         if refusal is not None:
             return refusal
@@ -2900,6 +2982,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _spawn(payload, root, caller)
     if operation == "proxy":
         return _proxy(payload, root, caller)
+    if operation == "chat_offer":
+        return _chat_offer(payload, root, caller)
     if operation == "rules":
         return _rules_op(payload, root, caller)
     if operation == "ledger":
@@ -2954,6 +3038,17 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         else:
             asked.append(key)
 
+    chat = payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None
+    if asked and chat and chat.get("ticket"):
+        # The run after an Allow in Claude Code's own prompt (passbook_hook.py).
+        said = _chat_answer(chat, app=app, asked=asked, workspace=asking_workspace,
+                            project=asking_project, policy=policy, root=root)
+        if said == "approve":
+            allowed.extend(asked)
+            asked = []
+        elif said == "deny":
+            refused.extend((key, "declined") for key in asked)
+            asked = []
     if asked:
         # One prompt for the whole batch. Asking per key would train anyone into
         # approving without reading, which is worse than not asking at all.
@@ -3381,6 +3476,64 @@ def offers_capture(*, root: Path | None = None) -> bool:
     return bool(answer and answer.get("ok") and answer.get("capture"))
 
 
+# ── the ticket an Allow in Claude Code's prompt left for this run ──────────
+#
+# PassBook's hook (passbook_hook.py) shows Claude Code's own permission prompt
+# and, when the person allows the command, Claude Code runs it with this ticket
+# in its environment. `run` takes it out before anything else can inherit it and
+# spends it on its first call to the broker.
+
+CHAT_TICKET_ENV = "PASSBOOK_CHAT_TICKET"
+_CARRIED: dict[str, str] = {}
+
+
+def command_sha(argv: Sequence[str]) -> str:
+    """What a prompt ticket is bound to: the exact argument list it showed."""
+    import hashlib
+    return hashlib.sha256(json.dumps([str(part) for part in argv]).encode("utf-8")).hexdigest()
+
+
+def carry_chat_ticket(command: Sequence[str]) -> bool:
+    """Take a ticket out of this process's environment and hold it for this run."""
+    ticket = os.environ.pop(CHAT_TICKET_ENV, "").strip()
+    _CARRIED.clear()
+    if ticket:
+        _CARRIED.update(ticket=ticket, command_sha=command_sha(command))
+    return bool(ticket)
+
+
+def _carried_chat() -> dict[str, str] | None:
+    """The carried ticket as a chat answer, once. A second call gets nothing."""
+    if not _CARRIED.get("ticket"):
+        return None
+    said = {"ticket": _CARRIED["ticket"], "answer": "approve", "remember": "",
+            "command_sha": _CARRIED.get("command_sha", "")}
+    _CARRIED.clear()
+    return said
+
+
+def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str = "",
+               agent: str = "", command: Sequence[str] | None = None,
+               environ: Mapping[str, str] | None = None,
+               root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
+    """The hook's question: would these keys wait on the owner, and may the chat answer?
+
+    None when there is no broker, or one too old to know the question.
+    """
+    payload: dict[str, Any] = {
+        "op": "chat_offer", "app": app, "keys": list(keys), "reason": reason,
+        "project": project, "workspace": _here(root), "agent": agent,
+        "command_sha": command_sha(command) if command else "",
+    }
+    if agent:
+        payload.update(account=access.agent_account(environ), picture=access.agent_picture(environ),
+                       agent_kind=access.agent_kind(environ))
+    answer = _ask(payload, root=root, timeout=timeout)
+    if not isinstance(answer, dict) or not answer.get("ok"):
+        return None
+    return answer
+
+
 def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
                     cwd: str = "", reason: str = "", project: str = "", workspace: str = "",
                     out=None, err=None, root: Path | None = None,
@@ -3412,6 +3565,9 @@ def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
     }
     if capture is not None:
         payload["capture"] = dict(capture)
+    carried = _carried_chat()
+    if carried:
+        payload["chat"] = carried
     try:
         # No overall deadline: the child decides how long this takes, and a
         # timeout here would kill a legitimate build at an arbitrary minute.
@@ -3511,6 +3667,8 @@ def request_through_broker(
         "account": access.agent_account() if _agent_here() else "",
         "picture": access.agent_picture() if _agent_here() else "",
         "agent_kind": access.agent_kind() if _agent_here() else "",
+        # The run after an Allow in Claude Code's prompt carries its ticket here, once.
+        **({"chat": carried} if (carried := _carried_chat()) else {}),
         # As long as a person has to answer, and a little more. The fixed two minutes
         # gave up before a phone's three were over, and that read as "no broker".
     }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))

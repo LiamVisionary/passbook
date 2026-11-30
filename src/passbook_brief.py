@@ -180,9 +180,10 @@ to prevent. Ask for a sign-in only when `passbook vault` says locked; a
 service's auth error never means a locked vault.
 
 **A key may wait for its owner** to allow it; the command then runs or says why
-not. `declined` and `no answer in time` are answers: report them and stop. Never
-answer a request yourself (`passbook approve`, `passbook unlock`): it is refused
-and recorded.
+not. `declined` and `no answer in time` are answers: report them and stop. In
+Claude Code, `passbook run --only` asks in this chat's permission prompt. Never
+answer a request yourself (`passbook approve`, `passbook unlock`, a
+`PASSBOOK_CHAT_TICKET` of your own): every answer is recorded.
 
 An agent that speaks MCP should use the server: `passbook mcp` on stdio.
 `list_credentials` gives names, `run_with_credentials` runs a command holding
@@ -271,6 +272,7 @@ def status(root: Path | None = None) -> list[dict[str, object]]:
             "briefed": has, "current": has and body in text,
             "mcp_possible": bool(runtime.mcp),
             "mcp": registered(runtime, root),
+            "prompt": hooked(root) if runtime.id == "claude" else None,
         })
     return found
 
@@ -446,6 +448,106 @@ def registered(runtime: Runtime, root: Path | None = None) -> bool:
     return isinstance(data, dict) and SERVER_NAME in (data.get("mcpServers") or {})
 
 
+# ── Claude Code's permission prompt ─────────────────────────────────────────
+#
+# A PreToolUse hook on Bash (passbook_hook.py) that turns a `passbook run` on a
+# key set to ask into Claude Code's own Allow/Deny prompt, in the chat that
+# asked. Claude Code reads hooks from ~/.claude/settings.json, which holds the
+# person's own hooks and permissions too: only PassBook's one entry is ever
+# added or taken out, a backup is taken first and the write is atomic.
+
+CLAUDE_SETTINGS = ".claude/settings.json"
+HOOK_ARGS = ("hook", "claude-code")
+
+
+def hook_entry(command: str = "") -> dict[str, object]:
+    import shutil
+
+    resolved = command or shutil.which("passbook") or "passbook"
+    return {"type": "command", "command": f'"{resolved}" {" ".join(HOOK_ARGS)}', "timeout": 10}
+
+
+def _is_ours(group: object) -> bool:
+    hooks = group.get("hooks") if isinstance(group, dict) else None
+    return isinstance(hooks, list) and any(
+        isinstance(h, dict) and str(h.get("command") or "").endswith(" ".join(HOOK_ARGS))
+        and "passbook" in str(h.get("command") or "") for h in hooks)
+
+
+def _hook_register(path: Path, entry: dict[str, object], *, remove: bool) -> str:
+    import json
+
+    try:
+        original = path.read_text(encoding="utf-8") if path.is_file() else ""
+        data = json.loads(original) if original.strip() else {}
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return f"left alone: {error}"
+    if not isinstance(data, dict):
+        return "left alone: not a JSON object"
+    hooks = data.get("hooks")
+    if hooks is not None and not isinstance(hooks, dict):
+        return "left alone: hooks is not an object"
+    groups = (hooks or {}).get("PreToolUse")
+    if groups is not None and not isinstance(groups, list):
+        return "left alone: PreToolUse is not a list"
+    groups = list(groups or [])
+    ours = {"matcher": "Bash", "hooks": [entry]}
+    kept = [group for group in groups if not _is_ours(group)]
+    if remove:
+        if len(kept) == len(groups):
+            return "not registered"
+        updated = kept
+    else:
+        if ours in groups and len(kept) == len(groups) - 1:
+            return "already registered"
+        updated = kept + [ours]
+    hooks = dict(hooks or {})
+    if updated:
+        hooks["PreToolUse"] = updated
+    else:
+        hooks.pop("PreToolUse", None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    indent = 2 if "\n  " in original or not original else None
+    rendered = json.dumps(data, indent=indent, ensure_ascii=False)
+    try:
+        if original:
+            path.with_suffix(path.suffix + BACKUP_SUFFIX).write_text(original, encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(path, rendered + "\n")
+    except OSError as error:
+        return f"not written: {error}"
+    return "unregistered" if remove else "registered"
+
+
+def register_hook(runtimes: Iterable[Runtime], *, root: Path | None = None,
+                  command: str = "", remove: bool = False) -> list[dict[str, str]]:
+    """Add (or take out) the prompt hook, for Claude Code only. Others are not listed."""
+    done = []
+    for runtime in runtimes:
+        if runtime.id != "claude":
+            continue
+        path = (root or home()) / CLAUDE_SETTINGS
+        done.append({"id": runtime.id, "path": str(path),
+                     "state": _hook_register(path, hook_entry(command), remove=remove)})
+    return done
+
+
+def hooked(root: Path | None = None) -> bool:
+    """Is the prompt hook in Claude Code's settings right now?"""
+    import json
+
+    path = (root or home()) / CLAUDE_SETTINGS
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    groups = ((data.get("hooks") or {}).get("PreToolUse") or []) if isinstance(data, dict) else []
+    return isinstance(groups, list) and any(_is_ours(group) for group in groups)
+
+
 # ── the first time PassBook runs at all ─────────────────────────────────────
 
 MARKER = "agents-briefed"
@@ -483,6 +585,7 @@ def brief_once(*, root: Path | None = None, store_root: Path | None = None) -> l
     written = install(runtimes, root=root) if runtimes else []
     if runtimes:
         register(runtimes, root=root)
+        register_hook(runtimes, root=root)
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(digest + "\n", encoding="utf-8")

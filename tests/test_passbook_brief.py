@@ -176,8 +176,10 @@ def test_the_brief_is_short_enough_to_carry_everywhere():
     agents filed a service's 401 under "locked" and asked the owner to sign in
     to a vault that was open, about ten times across sessions. Raised once more
     when a key could wait for its owner: the command that answers a request is
-    one an agent finds by itself, and the brief is where it is told not to."""
-    assert len(brief.block()) < 3300, len(brief.block())
+    one an agent finds by itself, and the brief is where it is told not to.
+    And in 1.10.44, for the one line that says Claude Code asks in its own
+    permission prompt, which is what makes an agent use `run --only` there."""
+    assert len(brief.block()) < 3400, len(brief.block())
 
 
 def test_the_brief_forbids_listing_process_environments():
@@ -597,3 +599,64 @@ def test_the_broker_and_the_mcp_server_never_brief(tmp_path, briefing_enabled):
     from passbook_cli import main
     source = inspect.getsource(main)
     assert '"broker"' in source and '"mcp"' in source and "_SILENT" in source
+
+
+# ── the hook that asks in Claude Code's own prompt ──────────────────────────
+
+SETTINGS = {
+    "permissions": {"allow": ["Bash(npm test:*)"]},
+    "hooks": {
+        "PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "/x/block-env-dumps.py"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "/x/turn-end"}]}],
+    },
+}
+
+
+@pytest.fixture
+def claude_settings(configured):
+    (configured / ".claude/settings.json").write_text(json.dumps(SETTINGS, indent=2) + "\n", encoding="utf-8")
+    return configured
+
+
+def test_the_prompt_hook_is_added_beside_the_persons_own(claude_settings):
+    done = brief.register_hook(_runtimes("claude", "codex"), root=claude_settings, command="/bin/passbook")
+    assert [entry["id"] for entry in done] == ["claude"], "only Claude Code has this prompt"
+    data = json.loads((claude_settings / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert data["permissions"] == SETTINGS["permissions"]
+    assert data["hooks"]["Stop"] == SETTINGS["hooks"]["Stop"]
+    groups = data["hooks"]["PreToolUse"]
+    assert groups[0] == SETTINGS["hooks"]["PreToolUse"][0]
+    assert groups[1] == {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": '"/bin/passbook" hook claude-code', "timeout": 10}]}
+    assert brief.hooked(claude_settings)
+
+
+def test_the_prompt_hook_is_added_once_and_follows_the_command(claude_settings):
+    brief.register_hook(_runtimes("claude"), root=claude_settings, command="/bin/passbook")
+    again = brief.register_hook(_runtimes("claude"), root=claude_settings, command="/bin/passbook")
+    assert again[0]["state"] == "already registered"
+    brief.register_hook(_runtimes("claude"), root=claude_settings, command="/new/passbook")
+    groups = json.loads((claude_settings / ".claude/settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    ours = [g for g in groups if "hook claude-code" in g["hooks"][0]["command"]]
+    assert len(ours) == 1 and ours[0]["hooks"][0]["command"].startswith('"/new/passbook"')
+
+
+def test_taking_the_prompt_hook_out_leaves_the_settings_as_they_were(claude_settings):
+    brief.register_hook(_runtimes("claude"), root=claude_settings, command="/bin/passbook")
+    assert (claude_settings / (".claude/settings.json" + brief.BACKUP_SUFFIX)).is_file()
+    brief.register_hook(_runtimes("claude"), root=claude_settings, remove=True)
+    data = json.loads((claude_settings / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert data == SETTINGS
+    assert not brief.hooked(claude_settings)
+
+
+def test_settings_it_cannot_read_are_left_alone(configured):
+    path = configured / ".claude/settings.json"
+    path.write_text("{ not json", encoding="utf-8")
+    done = brief.register_hook(_runtimes("claude"), root=configured)
+    assert done[0]["state"].startswith("left alone") and path.read_text(encoding="utf-8") == "{ not json"
+
+
+def test_no_settings_file_yet_is_made(configured):
+    brief.register_hook(_runtimes("claude"), root=configured, command="/bin/passbook")
+    assert brief.hooked(configured)

@@ -146,9 +146,11 @@ GRANT_CHOICES = (
     {"id": GRANT_FOREVER, "for": GRANT_FOREVER, "label": "Until I end it"},
 )
 # What an answer given inside the agent's own chat may grant. See `chat_answers`.
-CHAT_MODES = ("off", "short", "full")
-DEFAULT_CHAT_MODE = "short"
-CHAT_SHORT_SECONDS = 3600
+CHAT_MODES = ("off", "once")
+DEFAULT_CHAT_MODE = "once"
+# Settings written before 1.10.44, when a chat could also grant an hour or more.
+# Both now mean `once`: anything longer is answered in PassBook's window.
+_CHAT_LEGACY = {"short": "once", "full": "once"}
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DURATION = re.compile(r"^\s*(\d+)\s*([smhd])?\s*$", re.IGNORECASE)
@@ -1851,16 +1853,20 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
 
 # ── answering in the agent's own chat ──────────────────────────────────────
 #
-# A chat program that speaks MCP can show the question itself, as a form beside
-# the conversation, and that is the easiest place to answer it. It is also the
-# weakest: the answer travels through the program that asked. The model cannot
-# press the button, but the program around it could send any answer it liked.
+# A chat program can show the question itself, beside the conversation, and
+# that is the easiest place to answer it: an MCP form, or Claude Code's own
+# permission prompt raised by PassBook's hook (passbook_hook.py). It is also the
+# weakest: the chat, its hooks and the agent's commands all run as the owner, so
+# an agent set on cheating could produce the same answer itself. The window's
+# answer cannot be made that way, and Touch ID there cannot be made at all.
 #
-# So how much a chat answer may grant is the owner's setting, not the caller's:
+# So a chat may allow a key ONCE, for the command it showed, and nothing longer
+# (Liam, 2026-11-30: "Allow once" in chat, Touch ID for anything longer). Longer
+# is the window's to answer; it asks for Touch ID from a week on. Every
+# chat answer is recorded as one. The owner's setting is whether chats are asked:
 #
 #   off     the chat is never asked; the window, a phone or the host app answers
-#   short   the chat may allow once or for an hour, and nothing longer (default)
-#   full    the chat may grant anything the window can
+#   once    the chat may allow this one use (default)
 #
 # A guarded key is never answered in chat under any setting. A guard exists for
 # the keys where a wrong yes costs money.
@@ -1868,11 +1874,13 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
 
 def chat_answers(policy: Mapping[str, Any]) -> str:
     said = str(policy.get("chat") or "").strip().lower()
+    said = _CHAT_LEGACY.get(said, said)
     return said if said in CHAT_MODES else DEFAULT_CHAT_MODE
 
 
 def set_chat_answers(mode: str, policy: MutableMapping[str, Any]) -> str:
     wanted = str(mode).strip().lower()
+    wanted = _CHAT_LEGACY.get(wanted, wanted)
     if wanted not in CHAT_MODES:
         raise ValueError(f"chat must be one of {', '.join(CHAT_MODES)}")
     policy["chat"] = wanted
@@ -1880,15 +1888,10 @@ def set_chat_answers(mode: str, policy: MutableMapping[str, Any]) -> str:
 
 
 def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The spans a chat answer may pick, in the order they are offered."""
-    mode = chat_answers(policy)
-    if mode == "off":
+    """The spans a chat answer may pick: once, or nothing when chats are not asked."""
+    if chat_answers(policy) == "off":
         return []
-    if mode == "full":
-        return [dict(choice) for choice in GRANT_CHOICES]
-    return [dict(choice) for choice in GRANT_CHOICES
-            if not choice["for"] or (choice["for"] != GRANT_FOREVER
-                                     and _seconds(choice["for"]) <= CHAT_SHORT_SECONDS)]
+    return [dict(choice) for choice in GRANT_CHOICES if not choice["for"]]
 
 
 # ── approved agents ────────────────────────────────────────────────────────

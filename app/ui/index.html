@@ -2232,6 +2232,7 @@ Use the copy button to put it on the clipboard."
         focusReq.error = WIDE_NEEDS_PASSWORD; paintFocusedRequest(); return;
       }
       focusReq.busy = true; focusReq.error = ""; paintFocusedRequest();
+      const before = state?.broker?.pending || [];
       try {
         const next = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking,
                                                password: password || null });
@@ -2239,7 +2240,9 @@ Use the copy button to put it on the clipboard."
         // Said back first, on the card itself; then the card leaves and the page shows the rest.
         settling = true;
         focusReq.busy = false;
-        focusReq.done = { approve, words: answerWords(shown, approve, approve ? span : "") };
+        const words = answerWords(shown, approve, approve ? span : "");
+        words.line += settledAlong(shown, approve ? span : "", before, next);
+        focusReq.done = { approve, words };
         paintFocusedRequest();
         await pause(1150);
         state = next; notice = "";
@@ -5744,6 +5747,17 @@ Use the copy button to put it on the clipboard."
                : span === "forever" ? `${who} can use ${what} until you end it in Permissions.`
                : `${who} can use ${what} for ${label.toLowerCase()} without asking again.` };
   }
+  /** Other requests a standing answer settled (passbook_broker._settle_covered): what was on the list
+   *  before the answer, for keys this answer covers, and is gone after it. Said on the answered card. */
+  function settledAlong(p, span, before, next) {
+    if (!span) return "";
+    const after = new Set((next?.broker?.pending || []).map((each) => each.id));
+    const covered = new Set(p.keys || []);
+    const gone = (before || []).filter((each) => each.id !== p.id && !after.has(each.id)
+      && (!each.kind || each.kind === "read") && (each.keys || []).every((k) => covered.has(k)));
+    return gone.length ? ` ${gone.length === 1 ? "1 other request" : `${gone.length} other requests`} for `
+      + `${covered.size === 1 ? "this key" : "these keys"} ${gone.length === 1 ? "was" : "were"} settled too.` : "";
+  }
   function doneHtml(words, approve) {
     return `<div class="donebox"><span class="donemark${approve ? "" : " no"}"><svg viewBox="0 0 24 24" aria-hidden="true">
         ${approve ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg></span>
@@ -5774,6 +5788,7 @@ Use the copy button to put it on the clipboard."
     if (wide && wideProof(p) === "password" && !password) { notice = WIDE_NEEDS_PASSWORD; paint(); return; }
     settling = true;
     card.querySelectorAll("button").forEach((each) => { each.disabled = true; });
+    const before = state?.broker?.pending || [];
     try {
       const next = await invoke("resolve", { id, approve, remember: span, asking: approve ? button.dataset.asking : "",
                                              password: password || null });
@@ -5781,7 +5796,9 @@ Use the copy button to put it on the clipboard."
       card.style.maxHeight = `${card.scrollHeight}px`;
       card.classList.add("settled");
       if (!approve) card.classList.add("no");
-      card.innerHTML = doneHtml(answerWords(p, approve, span), approve);
+      const words = answerWords(p, approve, span);
+      words.line += settledAlong(p, approve ? span : "", before, next);
+      card.innerHTML = doneHtml(words, approve);
       card.style.maxHeight = `${card.scrollHeight}px`;
       await pause(1100);
       card.classList.add("gone");

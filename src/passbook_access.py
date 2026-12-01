@@ -471,11 +471,15 @@ def without_agent_markers(environ: Mapping[str, str] | None = None) -> dict[str,
 
 
 _AGENT_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
+# One agent that goes by two names. Codex's MCP client calls itself `codex-mcp-client`, and the
+# commands its shell runs are `codex`; a yes to one was not a yes to the other (seen 2026-12-01).
+_AGENT_ALIASES = {"codex-mcp-client": "codex"}
 
 
 def agent_name(text: Any) -> str:
-    """An agent's name as it is stored and matched: short, one line, nothing odd."""
-    return " ".join(_AGENT_NAME.sub(" ", str(text or "")).split())[:60]
+    """An agent's name as it is stored and matched: short, one line, nothing odd, one per agent."""
+    name = " ".join(_AGENT_NAME.sub(" ", str(text or "")).split())[:60]
+    return _AGENT_ALIASES.get(name.lower(), name)
 
 
 def agent_runtime(environ: Mapping[str, str] | None = None) -> str:
@@ -591,7 +595,7 @@ def clean_picture(value: Any) -> str:
 
 
 def agent_label(name: str) -> str:
-    return AGENT_LABELS.get(str(name), str(name))
+    return AGENT_LABELS.get(agent_name(name), str(name))
 
 
 def agents_mode(policy: Mapping[str, Any]) -> str:
@@ -1742,8 +1746,9 @@ def session_covers(app: str, key: str, *, root: Path | None = None,
             continue
         if item.get("agent"):
             # Given to an agent: it covers that agent under any name its commands use,
-            # and nobody else under the same name.
-            if item["agent"] != str(agent):
+            # and nobody else under the same name. Compared as names are now kept: a grant
+            # made before two names for one agent were joined is sealed as it was written.
+            if agent_name(item["agent"]) != agent_name(agent):
                 continue
         elif item.get("app") and item["app"] != str(app):
             continue

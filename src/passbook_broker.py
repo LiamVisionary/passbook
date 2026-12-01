@@ -450,12 +450,94 @@ def _spend_late_pass(app: str, agent: str, keys: Iterable[str], workspace: str, 
     return ""
 
 
+# ── a standing answer settles the requests it covers ──────────────────────
+#
+# Liam, 2026-12-01: "if I've given an agent the permission to use a key or a set of keys for 1 month, and
+# there are previous requests for that same key or same set of keys, then those should clear from the
+# request screen. And if it's the same agent, then they should be granted."
+#
+# One agent leaves several requests for one key: two projects, or its shell and its MCP server, each make
+# a card of their own. A span covers the agent whatever it calls itself, so the first answer already
+# decided the rest, and nothing looked back at them. Now every standing answer does:
+#
+#   * what it covers is granted. The test is the decision the next try would get (access.decide_key), not
+#     the names on the card, so a rule, a project or an audience that would refuse it still does;
+#   * what it covers in part asks only for the rest;
+#   * another agent's request for the same keys is cleared if nothing is waiting on it any more. It is
+#     given nothing, and its next try asks. One that a command is waiting on now stays: taking it off the
+#     screen would be answering no for the owner.
+
+
+def _settle_covered(grant: Mapping[str, Any] | None, *, root: Path | None, only: str = "") -> dict[str, int]:
+    """Settle the open requests a standing grant has just decided. Says how many, and never raises.
+
+    `only` looks at one request, for one that was queued while the grant was being written.
+    """
+    settled = {"granted": 0, "narrowed": 0, "cleared": 0}
+    home = str(store_root(root))
+    with _PENDING_LOCK:
+        open_now = [dict(item) for item in _PENDING.values()
+                    if item.get("kind") == "read" and not item.get("decision") and item.get("_root") == home
+                    and (not only or item["id"] == only)]
+    if not open_now:
+        return settled
+    grant = grant or {}
+    granted_keys = set(grant.get("keys") or [])
+    span = (access.describe_grant(int(grant.get("duration_seconds") or 0)) if grant else "").strip()
+    rows: list[tuple[str, list[str], str, bool, str, str]] = []
+    try:
+        policy = read_policy(root)
+        for seen in open_now:
+            who = seen.get("asker") or seen["app"]
+            verdicts = {key: access.decide_key(seen["app"], key, policy, root=root, workspace=seen["workspace"],
+                                               project=seen.get("project") or "", agent=seen.get("agent") or "")
+                        for key in seen["keys"]}
+            # Covered by a grant the owner gave (`session`), not by a rule: a rule is not an answer to this.
+            needs = [key for key, verdict in verdicts.items()
+                     if verdict["outcome"] != "grant" or not verdict.get("session")]
+            with _PENDING_LOCK:
+                item = _PENDING.get(seen["id"])
+                if item is None or item["decision"] or item["keys"] != seen["keys"]:
+                    continue  # answered, or changed, while it was being looked at
+                idle = bool(item.get("_stopped_at")) and not item.get("_waiters")
+                if not needs:
+                    item["decision"] = "approve"
+                    item["approved_by"] = grant.get("approved_by") or "owner"
+                    if idle:
+                        _PENDING.pop(item["id"], None)
+                    item["event"].set()
+                    settled["granted"] += 1
+                    rows.append(("approve", item["keys"], item["app"], True, item["workspace"],
+                                 f"{who} is covered by the permission already given{f' ({span})' if span else ''}: "
+                                 "its open request was granted"))
+                elif len(needs) < len(item["keys"]):
+                    dropped = [key for key in item["keys"] if key not in needs]
+                    item["keys"] = sorted(needs)
+                    settled["narrowed"] += 1
+                    rows.append(("approve", dropped, item["app"], True, item["workspace"],
+                                 f"{who} is covered by the permission already given{f' ({span})' if span else ''}: "
+                                 "its open request now asks only for the rest"))
+                elif (idle and granted_keys and set(item["keys"]) <= granted_keys
+                      and item["workspace"] == grant.get("workspace")):
+                    _PENDING.pop(item["id"], None)
+                    settled["cleared"] += 1
+                    rows.append(("denied", item["keys"], item["app"], False, item["workspace"],
+                                 f"{who}'s stopped request was cleared, not granted, when another agent was "
+                                 "allowed these keys: its next try asks again"))
+    except Exception:  # noqa: BLE001 - the grant itself stands; tidying the list must not undo the answer
+        pass
+    for op, keys, app, granted, workspace, reason in rows:
+        _record(op, keys, app=app, granted=granted, reason=reason[:200], workspace=workspace, root=root)
+    return settled
+
+
 def pending() -> list[dict[str, Any]]:
     """Requests waiting on a person, and the ones whose agent stopped waiting. Key names, never values."""
     with _PENDING_LOCK:
         _sweep_late(time.time())
+        # An answered one stays here for the instant its waiting command takes to collect the answer.
         return [{key: value for key, value in item.items() if key != "event" and not key.startswith("_")}
-                for item in _PENDING.values()]
+                for item in _PENDING.values() if not item.get("decision")]
 
 
 def _queue(app: str, keys: list[str], reason: str,
@@ -514,6 +596,9 @@ def _queue(app: str, keys: list[str], reason: str,
         }
         if party:
             _ASKERS[party] = time.time()
+    # A grant written between the decision to ask and now has already answered this.
+    if kind == "read" and _settle_covered(None, root=root, only=request_id)["granted"]:
+        return request_id, event
     notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
     _ask_phones(request_id)
     return request_id, event
@@ -791,7 +876,7 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                        f"within {LATE_SECONDS // 60} minutes (answered by {approved_by})"[:200],
                 workspace=item["workspace"], root=Path(item["_root"]))
 
-    unlock = None
+    unlock, settled = None, {}
     if approve and remember:
         unlock = access.open_session(
             duration=remember, keys=item["keys"], app=item["app"], agent=item.get("agent") or "",
@@ -801,8 +886,10 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                 reason=f"{item.get('asker') or item['app']} may use these {access.describe_grant(unlock['duration_seconds'])} "
                        f"(answered by {approved_by})"[:200],
                 workspace=item["workspace"], root=Path(item["_root"]))
+        settled = _settle_covered(unlock, root=Path(item["_root"]))
     event.set()
     return {"ok": True, "decision": item["decision"], "session": (unlock or {}).get("id", ""),
+            "settled": settled,
             "remembered": access.describe_grant(unlock["duration_seconds"]) if unlock else "",
             "late": late}
 
@@ -2219,6 +2306,7 @@ def _spend_question(held: Mapping[str, Any], *, asked: list[str], app: str, work
         _record("approve", asked, app=app, granted=True,
                 reason=f"allowed in Claude Code's question card: {access.describe_grant(unlock['duration_seconds'])}",
                 workspace=workspace, root=root)
+        _settle_covered(unlock, root=root)
         return "approve"
     # A week or longer, an answer that says nothing PassBook can read, or no answer:
     # PassBook's window asks, where a long grant takes Touch ID.
@@ -2272,6 +2360,7 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
                                      reason="approved in the agent's chat", approved_by="chat",
                                      workspace=workspace, root=root)
         span = access.describe_grant(unlock["duration_seconds"])
+        _settle_covered(unlock, root=root)
     where = "allowed in Claude Code's prompt" if held.get("prompt") else "answered in the agent's chat"
     _record("approve", asked, app=app, granted=True, reason=f"{where}: {span}",
             workspace=workspace, root=root)
@@ -3405,7 +3494,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
                 granted=True, reason=("unlocked until its owner ends it" if unlock.get("forever") else
                                       f"unlocked for {access.describe_duration(unlock['duration_seconds'])}"),
                 workspace=unlock["workspace"], root=root)
-        return {"ok": True, "session": unlock}
+        return {"ok": True, "session": unlock, "settled": _settle_covered(unlock, root=root)}
     if operation == "lock":
         closed = access.close_session(str(payload.get("id") or ""), root=root)
         if closed["closed"]:

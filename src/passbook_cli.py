@@ -8516,6 +8516,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     if module is None:
         return _fail("Access modes are not installed on this machine.")
     keys = [key for item in (args.keys or []) for key in item.split(",") if key.strip()]
+    settled = None
     try:
         if broker is not None and broker.running():
             answer = _owner_answer(broker, {"op": "unlock", "duration": args.duration,
@@ -8523,6 +8524,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
             if not answer or not answer.get("ok"):
                 return _fail((answer or {}).get("error") or "Could not open the unlock.")
             unlock = answer["session"]
+            settled = answer.get("settled")
         else:
             unlock = module.open_session(duration=args.duration, keys=keys,
                                          app=args.app, reason=args.reason)
@@ -8542,6 +8544,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
         # user can use every key without being asked, and that is the point of
         # it — but it should never be something someone did without noticing.
         print("\nWhile it is open, anything running as you can use any key without asking.")
+    _say_settled(settled)
     return 0
 
 
@@ -8607,7 +8610,24 @@ def cmd_approve(args: argparse.Namespace) -> int:
         return 0
     print("Approved." + (f" It stands {answer.get('remembered') or 'for ' + args.remember}. End it with:  passbook lock"
                          if args.remember else " This once."))
+    _say_settled(answer.get("settled"))
     return 0
+
+
+def _say_settled(settled: Any) -> None:
+    """What else a standing answer settled on the request list (passbook_broker._settle_covered)."""
+    if not isinstance(settled, dict):
+        return
+    plural = lambda n, one, many: f"{n} {one if n == 1 else many}"  # noqa: E731
+    if settled.get("granted"):
+        print(f"It also covers {plural(settled['granted'], 'other open request', 'other open requests')}, "
+              "now allowed.")
+    if settled.get("narrowed"):
+        print(f"{plural(settled['narrowed'], 'open request', 'open requests')} now "
+              f"{'asks' if settled['narrowed'] == 1 else 'ask'} only for the keys it does not cover.")
+    if settled.get("cleared"):
+        print(f"{plural(settled['cleared'], 'stopped request', 'stopped requests')} from another agent for "
+              "these keys cleared, not allowed: it asks again if it still needs them.")
 
 
 def _inside_agent() -> str:

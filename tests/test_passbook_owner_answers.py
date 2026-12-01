@@ -563,6 +563,190 @@ def test_a_change_that_ran_out_of_time_is_not_kept(monkeypatch):
     assert passbook_broker._PENDING["r"]["stopped"], "a request to use keys is kept, marked as stopped"
 
 
+# ── a standing answer settles the requests it covers ──────────────────────
+#
+# Liam, 2026-12-01: "if I've given an agent the permission to use a key or a set of keys for 1 month,
+# and there are previous requests for that same key or same set of keys, then those should clear from
+# the request screen. And if it's the same agent, then they should be granted."
+
+
+def _listed() -> list[dict]:
+    return (passbook_broker._ask({"op": "pending"}) or {}).get("pending") or []
+
+
+def _card(count: int = 0, timeout: float = 8.0, **wanted) -> dict:
+    """The waiting card that matches, once `count` are on the screen."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        listed = _listed()
+        for item in listed:
+            if len(listed) >= count and all(item.get(name) == value for name, value in wanted.items()):
+                return item
+        time.sleep(0.02)
+    raise AssertionError(f"no such card: {wanted} in {[(i['app'], i['agent'], i['keys']) for i in _listed()]}")
+
+
+def _agents_ask() -> None:
+    access.write_policy({"default": {"mode": "always"}, "apps": {}, "agents": {"mode": "ask"}})
+
+
+@pytest.fixture
+def agents(checked):
+    _agents_ask()
+    return checked
+
+
+def _reasons() -> list[str]:
+    return [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=120)]
+
+
+@pytestmark_broker
+def test_a_month_grants_the_same_agents_other_requests_for_those_keys(agents):
+    """Two projects and two ways of asking made three cards. One answer is for the agent and its keys."""
+    one = _background(lambda: _use(app="passbook-run", agent="claude-code", project="one"))
+    two = _background(lambda: _use(app="passbook-run", agent="claude-code", project="two"))
+    three = _background(lambda: _use(app="hive-brain", agent="claude-code", project="one"))
+    target = _card(3, app="passbook-run", project="one")
+
+    answer = _resolve(target["id"], remember="30d", password=PASSWORD)
+
+    assert answer["ok"] is True and answer["settled"]["granted"] == 2
+    assert _listed() == [], "nothing is left to answer twice"
+    for box, thread in (one, two, three):
+        thread.join(timeout=20)
+        assert box["result"].get("ok") is True and not box["result"]["denied"]
+    assert len(access.sessions()) == 1, "the month already set, not another one"
+    assert any("covered by the permission" in reason for reason in _reasons()), "and the record says why"
+
+
+@pytestmark_broker
+def test_a_month_clears_a_stopped_request_and_its_agent_gets_in_next_time(agents):
+    stopped = _use(app="hive-brain", agent="claude-code", project="one")
+    assert stopped["denied"] == ["ALPHA"]
+    assert _card(app="hive-brain")["stopped"]
+    asking = _background(lambda: _use(app="passbook-run", agent="claude-code", project="two"))
+
+    _resolve(_card(2, app="passbook-run")["id"], remember="30d", password=PASSWORD)
+
+    assert _listed() == []
+    asking[1].join(timeout=20)
+    started = time.monotonic()
+    for _ in range(2):
+        assert _use(app="hive-brain", agent="claude-code", project="one").get("ok") is True
+    assert time.monotonic() - started < 5, "for the month, not one try"
+
+
+@pytestmark_broker
+def test_a_set_of_keys_settles_requests_for_any_of_them(agents):
+    part = _background(lambda: _use(("ALPHA",), app="hive-brain", agent="claude-code"))
+    whole = _background(lambda: _use(("ALPHA", "BETA"), app="passbook-run", agent="claude-code"))
+    _resolve(_card(2, app="passbook-run")["id"], remember="30d", password=PASSWORD)
+    assert _listed() == []
+    for box, thread in (part, whole):
+        thread.join(timeout=20)
+        assert box["result"].get("ok") is True and not box["result"]["denied"]
+
+
+@pytestmark_broker
+def test_a_request_for_more_than_was_granted_asks_only_for_the_rest(agents):
+    wide = _background(lambda: _use(("ALPHA", "BETA"), app="hive-brain", agent="claude-code"))
+    narrow = _background(lambda: _use(("ALPHA",), app="passbook-run", agent="claude-code"))
+    _resolve(_card(2, app="passbook-run")["id"], remember="30d", password=PASSWORD)
+
+    left = _listed()
+    assert [item["keys"] for item in left] == [["BETA"]], "ALPHA is already allowed, so it is not asked again"
+    narrow[1].join(timeout=20)
+    _resolve(left[0]["id"], password=PASSWORD)
+    wide[1].join(timeout=20)
+    assert wide[0]["result"].get("ok") is True and not wide[0]["result"]["denied"], "and it gets both"
+
+
+@pytestmark_broker
+def test_another_agents_waiting_request_is_still_the_owners_to_answer(agents):
+    other = _background(lambda: _use(app="passbook-run", agent="codex"))
+    mine = _background(lambda: _use(app="passbook-run", agent="claude-code"))
+    _resolve(_card(2, agent="claude-code")["id"], remember="30d", password=PASSWORD)
+    mine[1].join(timeout=20)
+
+    assert [item["agent"] for item in _listed()] == ["codex"], "a command is waiting on it right now"
+    other[1].join(timeout=20)
+    assert other[0]["result"]["denied"] == ["ALPHA"], "a yes to one agent is never a yes to another"
+
+
+@pytestmark_broker
+def test_another_agents_stopped_request_is_cleared_and_not_granted(agents):
+    assert _use(app="passbook-run", agent="codex")["denied"] == ["ALPHA"]
+    mine = _background(lambda: _use(app="passbook-run", agent="claude-code"))
+    answer = _resolve(_card(2, agent="claude-code")["id"], remember="30d", password=PASSWORD)
+    mine[1].join(timeout=20)
+
+    assert answer["settled"]["cleared"] == 1 and _listed() == [], "off the screen"
+    assert any("cleared" in reason and "asks again" in reason for reason in _reasons())
+    again = _background(lambda: _use(app="passbook-run", agent="codex"))
+    assert _card(agent="codex")["keys"] == ["ALPHA"], "and it was given nothing: it has to ask"
+    again[1].join(timeout=20)
+    assert again[0]["result"]["denied"] == ["ALPHA"]
+
+
+@pytestmark_broker
+def test_just_once_settles_nothing_else(agents):
+    one = _background(lambda: _use(app="passbook-run", agent="claude-code", project="one"))
+    two = _background(lambda: _use(app="passbook-run", agent="claude-code", project="two"))
+    _resolve(_card(2, project="one")["id"], password=PASSWORD)
+    one[1].join(timeout=20)
+    assert [item["project"] for item in _listed()] == ["two"]
+    two[1].join(timeout=20)
+    assert two[0]["result"]["denied"] == ["ALPHA"]
+
+
+@pytestmark_broker
+def test_an_unlock_settles_the_requests_it_covers(checked):
+    waiting = _background(_use)
+    _waiting()
+    opened = passbook_broker._ask({"op": "unlock", "duration": "30d", "app": "agent", "keys": ["ALPHA"],
+                                   "password": PASSWORD}, timeout=30.0) or {}
+    waiting[1].join(timeout=20)
+    assert opened["ok"] is True and opened["settled"]["granted"] == 1
+    assert waiting[0]["result"].get("ok") is True and not waiting[0]["result"]["denied"] and _listed() == []
+
+
+@pytestmark_broker
+def test_a_key_set_to_never_is_not_let_through_by_a_grant(agents):
+    """Settling uses the decision the next try would get, not the list of keys on the card."""
+    one = _background(lambda: _use(("ALPHA",), app="passbook-run", agent="claude-code"))
+    two = _background(lambda: _use(("ALPHA",), app="hive-brain", agent="claude-code"))
+    target = _card(2, app="passbook-run")
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"},
+                         "apps": {"hive-brain": {"keys": {"ALPHA": {"mode": "never"}}}}})
+    _resolve(target["id"], remember="30d", password=PASSWORD)
+    one[1].join(timeout=20)
+    two[1].join(timeout=20)
+    assert two[0]["result"]["denied"] == ["ALPHA"]
+
+
+def test_codex_over_mcp_and_codex_in_a_shell_are_one_agent(machine):
+    """Codex's MCP client calls itself `codex-mcp-client`; its shell commands are `codex`."""
+    assert access.agent_name("codex-mcp-client") == "codex"
+    assert access.agent_label("codex-mcp-client") == "Codex"
+    policy = {"default": {"mode": "always"}, "apps": {}, "agents": {"mode": "ask"}}
+    access.open_session(duration="30d", keys=["ALPHA"], app="codex-mcp-client", agent="codex-mcp-client")
+    for said in ("codex", "codex-mcp-client"):
+        assert access.decide_key("passbook-run", "ALPHA", policy, agent=said)["outcome"] == "grant"
+    assert access.decide_key("passbook-run", "ALPHA", policy, agent="claude-code")["outcome"] == "ask"
+
+
+def test_a_month_given_to_codex_before_the_names_were_joined_still_counts(machine):
+    """Grants already on disk name `codex-mcp-client`, sealed: they are matched, never rewritten."""
+    made = access.open_session(duration="30d", keys=["ALPHA"], app="codex-mcp-client", agent="codex")
+    path = access.sessions_path()
+    saved = json.loads(path.read_text())
+    saved["sessions"] = [{**made, "agent": "codex-mcp-client"}]
+    path.write_text(json.dumps(saved))
+    policy = {"default": {"mode": "always"}, "apps": {}, "agents": {"mode": "ask"}}
+    assert access.decide_key("passbook-run", "ALPHA", policy, agent="codex")["outcome"] == "grant"
+    assert json.loads(path.read_text())["sessions"][0]["agent"] == "codex-mcp-client"
+
+
 # ── many keys at once ─────────────────────────────────────────────────────
 #
 # Liam, 2026-12-01: past ten keys the owner ticks that this is not ordinary and

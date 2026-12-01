@@ -1347,6 +1347,17 @@ a second time. Agents are told this: `no answer in time` means "not yet", and
 they run the same command again once you say you allowed it. Requests to add,
 change or remove a key are answered while their command waits, or not at all.
 
+**One answer settles the rest.** An agent often leaves more than one request for
+the same keys: one from each project, or one from its shell and one from its MCP
+server. A span you give (an hour, a week, a month, until you end it) covers that
+agent whatever its commands call themselves, so its other open requests for
+those keys are granted on the spot, and one that asked for more than you allowed
+asks only for the rest. Another agent's request for the same keys is cleared
+if it already stopped waiting; it was given nothing and asks again if it still
+needs them. One that a command is waiting on right now stays for you to answer.
+Codex counts as one agent whether it asks over MCP (`codex-mcp-client`) or from
+its shell (`codex`).
+
 **Where you answer.** PassBook's window (a week or longer asks for Touch ID
 where the Mac has it), your phone if one is linked (once, or an hour), a host
 app such as HivemindOS, or a terminal of your own:

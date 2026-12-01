@@ -4,6 +4,23 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Allowing an agent for a month settles its other requests
+
+Liam, 2026-12-01: "if I've given an agent the permission to use a key or a set of keys for 1 month, and there are
+previous requests for that same key or same set of keys, then those should clear from the request screen. And if
+it's the same agent, then they should be granted."
+
+- Any answer that stands for a while (an hour, a week, a month, until you end it), given in the window, a terminal,
+  the chat or `passbook unlock`, now goes back over the open requests. The same agent's requests for those keys,
+  from another project or another of its commands, are granted on the spot under the span you already set; one
+  that asked for more asks only for the rest. Each is written in the record as covered by the earlier answer.
+- Another agent's request for the same keys is taken off the screen if it already stopped waiting. It is given
+  nothing: its next try asks again. One that a command is still waiting on stays, since clearing it would be a no.
+- The answer says what else it settled, in the window ("1 other request for this key was settled too") and in
+  `passbook approve` and `passbook unlock`.
+- Codex is one agent. Its MCP client calls itself `codex-mcp-client` and its shell commands `codex`, so a month
+  given to one was not given to the other. Grants already on disk under the old name still count.
+
 ## [1.10.50] — 2026-12-01
 
 ### A request you answer late still counts

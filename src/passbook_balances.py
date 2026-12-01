@@ -361,8 +361,12 @@ def _timestamp(value: Any) -> str | None:
         return None
 
 
-def parse_reading(adapter: str, payload: Any) -> dict:
-    """One provider's answer as a reading: balance and unit, usage, an allowance, details. Raises Unreadable."""
+def parse_reading(adapter: str, payload: Any, *, now: float | None = None) -> dict:
+    """One provider's answer as a reading: balance and unit, usage, an allowance, details. Raises Unreadable.
+
+    `now` is the clock the reading is for. "This month" is worked out from it, not from the machine's clock,
+    so a reading made for a moment in November says November's spend however late it is parsed. Reading the
+    machine's clock here is what broke the monthly-credits test on 1 December 2026 in every CI job."""
     body = _record(payload)
     data = _record(body.get("data"))
     if adapter == "openrouter":
@@ -600,7 +604,7 @@ def parse_reading(adapter: str, payload: Any) -> dict:
             days[day] = round(days.get(day, 0.0) + total, 6)
         if body.get("has_more"):
             raise Unreadable("More cost pages than were asked for")
-        month = _month_start(time.time()).strftime("%Y-%m-%d")
+        month = _month_start(time.time() if now is None else now).strftime("%Y-%m-%d")
         # `_days` is for working out an entered balance and the spend chart; it never leaves the command.
         return {"usageUsd": round(sum(v for d, v in days.items() if d >= month), 4), "usagePeriod": "This month so far",
                 "_days": days}
@@ -1010,7 +1014,7 @@ def read_provider(entry: Mapping[str, Any], values: Mapping[str, str], present: 
         reading["issue"] = issue_for(reading)
         return reading
     try:
-        parsed = parse_reading(adapter, payload)
+        parsed = parse_reading(adapter, payload, now=now())
     except Unreadable:
         reading.update(status="error", message="The provider's answer was not understood; no balance is assumed.")
         reading["issue"] = issue_for(reading)

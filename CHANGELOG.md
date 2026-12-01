@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.51] — 2026-12-02
+
 ### Allowing an agent for a month settles its other requests
 
 Liam, 2026-12-01: "if I've given an agent the permission to use a key or a set of keys for 1 month, and there are

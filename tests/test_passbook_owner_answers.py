@@ -476,6 +476,71 @@ def test_a_guarded_key_is_never_asked_about_in_chat(checked):
     assert box["result"].get("code") != "needs-approval"
 
 
+# ── many keys at once ─────────────────────────────────────────────────────
+#
+# Liam, 2026-12-01: past ten keys the owner ticks that this is not ordinary and
+# proves it is them (Touch ID, or the password). Both live in PassBook's window, so
+# a request that wide is never offered to the agent's own chat.
+
+MANY = [f"KEY_{n:02d}" for n in range(access.WIDE_REQUEST + 1)]
+
+
+def _use_many(keys, **extra) -> dict:
+    return passbook_broker._ask({
+        "op": "spawn", "app": "agent", "keys": list(keys), "reason": "a job",
+        "command": [sys.executable, "-c", "print('ran')"], **extra}, timeout=30.0) or {}
+
+
+@pytestmark_broker
+def test_a_request_for_many_keys_is_never_asked_about_in_chat(checked):
+    passbook.set_values({name: f"{name.lower()}-value" for name in MANY})
+
+    box, thread = _background(lambda: _use_many(MANY, chat={"offer": True}))
+    waiting = _waiting()
+
+    assert sorted(waiting["keys"]) == sorted(MANY), "it waits in PassBook's window instead"
+    passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
+    thread.join(timeout=20)
+    assert box["result"].get("code") != "needs-approval"
+
+
+@pytestmark_broker
+def test_ten_keys_are_still_asked_about_in_chat(checked):
+    ten = MANY[:access.WIDE_REQUEST]
+    passbook.set_values({name: f"{name.lower()}-value" for name in ten})
+
+    card = _use_many(ten, chat={"offer": True})
+
+    assert card.get("code") == "needs-approval"
+    assert sorted(card["approval"]["keys"]) == sorted(ten)
+
+
+@pytestmark_broker
+@needs_a_process_table
+@needs_a_posix_shell
+def test_a_wrong_password_with_an_answer_is_refused_whoever_sent_it(checked):
+    """The window sends the vault's password with a yes to many keys where it has no Touch ID.
+    Before 1.10.49 a password was only read when the answer came from inside the asking
+    session; from anywhere else (the window, a terminal) a wrong one was passed over and the
+    answer taken."""
+    home, _profile = checked
+    box, thread = _background(_use)
+    waiting = _waiting()
+
+    _from_outside(home, {"op": "resolve", "id": waiting["id"], "approve": True, "password": "not the password"})
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not any(
+            "wrong vault password" in row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)):
+        time.sleep(0.05)
+    assert any("wrong vault password" in row.get("reason", "")
+               for row in passbook_stamp.read_stamps(limit=50)), "the attempt is refused, and on the record"
+    assert _waiting()["id"] == waiting["id"], "a refused answer leaves the request waiting"
+
+    _from_outside(home, {"op": "resolve", "id": waiting["id"], "approve": True, "password": PASSWORD})
+    thread.join(timeout=20)
+    assert box["result"].get("ok") is True, "the right one is the owner's yes"
+
+
 @pytestmark_broker
 def test_declining_in_chat_is_a_no_and_is_recorded(checked):
     card = _use(chat={"offer": True})["approval"]

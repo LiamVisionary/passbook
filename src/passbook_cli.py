@@ -7572,6 +7572,8 @@ def machine_state(*, verify: bool = False) -> dict:
             "agents_mode": passbook_access.agents_mode(policy),
             "chat": passbook_access.chat_answers(policy),
             "grant_choices": [dict(choice) for choice in passbook_access.GRANT_CHOICES],
+            # Past this many keys a request is drawn in red and needs a tick and Touch ID (or the password).
+            "wide_request": passbook_access.WIDE_REQUEST,
         }
         try:
             import passbook_broker
@@ -8580,9 +8582,16 @@ def cmd_approve(args: argparse.Namespace) -> int:
         print("Decline with:  passbook approve <id> --deny")
         return 0
 
-    answer = _owner_answer(module, {"op": "resolve", "id": args.id, "approve": not args.deny,
-                                    "remember": args.remember, "by": getattr(args, "by", "") or "owner"},
-                           quiet=as_json)
+    payload = {"op": "resolve", "id": args.id, "approve": not args.deny,
+               "remember": args.remember, "by": getattr(args, "by", "") or "owner"}
+    if getattr(args, "password_stdin", False):
+        # The window's proof for a request for many keys where it has no Touch ID: one line on
+        # stdin, never an argument, and checked by the broker whoever sent it.
+        password = sys.stdin.readline().rstrip("\n")
+        if not password:
+            return _fail("No password came on stdin.")
+        payload["password"] = password
+    answer = _owner_answer(module, payload, quiet=as_json)
     if as_json:
         print(json.dumps(answer))
         return 0 if answer.get("ok") else 1
@@ -10720,6 +10729,8 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--by", default="", metavar="SURFACE",
                          help="where the answer was given (a window or host app names itself); recorded")
     approve.add_argument("--json", action="store_true", help="what is waiting, or the answer, as JSON")
+    approve.add_argument("--password-stdin", dest="password_stdin", action="store_true",
+                         help="prove the answer is the owner's with this vault's password, read from stdin")
     approve.set_defaults(func=cmd_approve)
 
     policy_cmd = subs.add_parser("policy", help="how each key is answered: always, ask, window or never")

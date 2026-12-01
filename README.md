@@ -1361,6 +1361,15 @@ so you answer where you are working:
 - **A chat that supports MCP elicitation** shows the question as a form beside
   the conversation: `passbook mcp` asks it to.
 
+**More than 10 keys at once.** An agent that knows what it needs names one to
+three keys. A request for more than ten (`WIDE_REQUEST` in
+`src/passbook_access.py`) is answered only in PassBook's window, never in the
+chat, whatever the chat setting. The window draws it in red, Allow stays off
+until you tick that this is not ordinary, and the yes asks for Touch ID where
+the Mac has it, or for the vault's password where it does not, for every
+span, once included. Seeing one is a reason to find out what asked, not only to
+decline it: `passbook approve --json` shows the folder and app it came from.
+
 A chat may give what PassBook's window gives without Touch ID: once, an hour or
 a day. A week or longer is answered in PassBook, with Touch ID. That is because
 the chat, its hooks and the agent's commands all run as you: the model cannot

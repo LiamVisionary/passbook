@@ -4,6 +4,22 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A request for more than 10 keys is drawn in red, and needs a tick and Touch ID
+
+Liam, 2026-12-01: "it's so easy to ignore that. It's not even in red ... have the user tick a checkbox, like a
+mandatory checkbox ... they must use their touch ID ... That's a hard requirement."
+
+- A request for more than 10 keys used to be a yellow line under the keys, and only past 20. It is now a red block
+  saying how many keys it wants and what a yes hands over, with a tickbox ("I know this is not ordinary…") that Allow
+  waits for, in the focused request and on the Permissions page alike.
+- Allowing it asks for Touch ID where the Mac has it, for every span, "Just once" included. Where it has none, the
+  vault's password is asked for instead, and the broker checks it. The window counts the keys itself from the broker's
+  list, so the proof does not depend on what the page drew.
+- Such a request is never asked about in the agent's own chat, whatever the chat setting: it waits in PassBook.
+- `passbook approve <id> --password-stdin` proves an answer with the vault's password. A password sent with any answer
+  is now checked wherever the answer came from; a wrong one is refused and recorded. Before, it was read only when the
+  answer came from inside the session that asked.
+
 ## [1.10.48] — 2026-12-01
 
 ### Pick how long, right in the chat

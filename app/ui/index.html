@@ -1217,6 +1217,19 @@
   .rq-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
              border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
   .rq-warn b { font-weight: 650; }
+  /* Many keys at once (requestWide): red, as a whole block. Never a stripe down one side. */
+  .rq-danger { display: grid; gap: 9px; padding: 12px 14px; border-radius: 11px; font-size: 12.5px; line-height: 1.45;
+               background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent); color: var(--ink1); }
+  .rq-danger p { margin: 0; }
+  .rq-danger-head { display: flex; gap: 8px; align-items: center; color: var(--warn); font-size: 14.5px; line-height: 1.3; }
+  .rq-danger-head b { font-weight: 700; }
+  .rq-danger-head svg { flex: 0 0 18px; width: 18px; height: 18px; }
+  .rq-ack { display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px; border-radius: 9px; cursor: default;
+            font-weight: 600; background: var(--card); border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--line)); }
+  .rq-ack input { flex: 0 0 auto; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--warn); }
+  .rq-pw { font: inherit; font-size: 13px; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--line2);
+           background: var(--card); color: var(--ink1); }
+  .rq-proof { color: var(--ink2); font-size: 12px; }
 
   /* An answer, said back for a moment before the request leaves: a mark that pops in and draws
      its tick, and one line saying what now holds. */
@@ -2173,6 +2186,11 @@ Use the copy button to put it on the clipboard."
     const asked = Date.parse(shown.asked || "");
     if (asked && shown.wait) until = new Date(asked + shown.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
     const label = choices.find((c) => c.for === span)?.label || "";
+    const wide = wideRequest(shown);
+    const allowWords = wide && wideProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
+      : label && span ? `Allow for ${label.toLowerCase()}` : "Allow";
+    // The password box lives in this layer, not in `main`, so the paint that keeps typing there does not reach it.
+    const typed = heldTyping(reqLayer);
     reqLayer.hidden = false;
     reqLayer.innerHTML = `
       <section class="rcard${focusReq.fresh ? " entering" : ""}" role="dialog" aria-modal="true" aria-label="${esc(askerOf(shown) || "A program")} ${esc(doing)}">
@@ -2180,28 +2198,38 @@ Use the copy button to put it on the clipboard."
         ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer waiting: its agent was told nobody answered, and asks again if it still needs the key.</p>` : ""}
         ${requestWhy(shown)}
         ${requestFacts(shown, { until: !focusReq.gone })}
+        ${requestWide(shown, "f", { gone: focusReq.gone })}
         ${focusReq.gone ? `<div class="go"><button class="yes" data-rclose="1">Close</button></div>` : `
           ${choices.length ? `<div class="span"><span>Allow</span>
             <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
               `<button data-rspan="${esc(c.for)}" aria-pressed="${c.for === span}" ${focusReq.busy ? "disabled" : ""}>${esc(c.label)}</button>`).join("")}</div></div>` : ""}
           <div class="go">
             <button data-rno="1" ${focusReq.busy ? "disabled" : ""}>Don\u2019t allow</button>
-            <button class="yes" data-rok="1" ${focusReq.busy ? "disabled" : ""}>${focusReq.busy ? "\u2026" : label && span ? `Allow for ${esc(label.toLowerCase())}` : "Allow"}</button>
+            <button class="yes" data-rok="1" ${focusReq.busy || (wide && !wideAck[shown.id]) ? "disabled" : ""}>${focusReq.busy ? "\u2026" : esc(allowWords)}</button>
           </div>`}
         ${focusReq.error ? `<p class="rerr">${esc(focusReq.error)}</p>` : ""}
         <div class="rfoot"><span>${others ? `${others} other request${others === 1 ? " is" : "s are"} waiting` : ""}</span>
           <button data-rall="1">${others ? "See all requests" : "See all permissions"}</button></div>
       </section>`;
     focusReq.fresh = false;
+    restoreTyping(typed);
     wireKeyLists(reqLayer, paintFocusedRequest);
+    wireWide(reqLayer);
     reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
     reqLayer.querySelectorAll("[data-rall],[data-rclose]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
     const answer = async (approve) => {
-      const asking = `let ${askerOf(shown) || "a program"} use ${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`
-        + (span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "");
+      const asking = askingWords(shown, span, label);
+      const proving = approve && wide;
+      if (proving && !wideAck[shown.id]) return;
+      const password = proving ? widePasswordFrom(reqLayer, shown, "f") : "";
+      if (proving && wideProof(shown) === "password" && !password) {
+        focusReq.error = WIDE_NEEDS_PASSWORD; paintFocusedRequest(); return;
+      }
       focusReq.busy = true; focusReq.error = ""; paintFocusedRequest();
       try {
-        const next = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking });
+        const next = await invoke("resolve", { id: shown.id, approve, remember: approve ? span : "", asking,
+                                               password: password || null });
+        delete wideAck[shown.id];
         // Said back first, on the card itself; then the card leaves and the page shows the rest.
         settling = true;
         focusReq.busy = false;
@@ -2213,7 +2241,9 @@ Use the copy button to put it on the clipboard."
         closeFocusedRequest(true);
         await pause(460);
       } catch (e) {
-        focusReq.busy = false; focusReq.error = said(e); paintFocusedRequest();
+        focusReq.busy = false; focusReq.error = said(e);
+        if (String(focusReq.error).startsWith(WIDE_NEEDS_PASSWORD)) widePassword[shown.id] = true;
+        paintFocusedRequest();
       } finally {
         settling = false;
       }
@@ -5573,8 +5603,6 @@ Use the copy button to put it on the clipboard."
   /** What the system reports about where the request comes from, and anything worth a second look. */
   function requestFacts(p, { until = true } = {}) {
     const where = p.where || {};
-    const keys = p.keys || [];
-    const storeSize = (state?.store?.keys || []).length;
     const facts = [];
     if (where.folder) facts.push(["Folder", `<span class="mono">${esc(where.folder)}</span>`]);
     if (where.app) facts.push(["Runs in", esc(where.app + (where.profile && where.profile !== where.app ? ` (${where.profile})` : ""))]);
@@ -5586,14 +5614,80 @@ Use the copy button to put it on the clipboard."
     if (until && asked && p.wait) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
     const warn = [];
     if (where.remote) warn.push("<b>It came in over SSH</b>, from another computer. Allow it only if you started that session.");
-    if (keys.length > 20 && storeSize && keys.length >= storeSize * 0.9) {
-      warn.push(`<b>It asked for every key in your store</b> (${keys.length}), not the ones it needs. Allowing hands it all of them; agents should name their keys with <span class="mono" style="white-space:nowrap">--only</span>.`);
-    } else if (keys.length > 20) {
-      warn.push(`<b>That is ${keys.length} keys.</b> Allowing gives it every one of them.`);
-    }
+    // How many keys it wants is said by `requestWide`, in red, where the answer is given.
     return `${facts.length ? `<dl class="rq-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
       ${warn.map((w) => `<div class="rq-warn">${icon("alert")}<div>${w}</div></div>`).join("")}`;
   }
+
+  /** A request for many keys at once: past `state.access.wide_request` (passbook_access.WIDE_REQUEST, 10).
+   *
+   *  Liam, 2026-12-01, of the yellow line this replaces: "it's so easy to ignore that. It's not even in
+   *  red ... It's more dangerous. It's not really a small little tip." So it is red, it says what a yes
+   *  does, and Allow waits for a tick saying this is not ordinary. The yes is then proved: Touch ID where
+   *  the device has it, the vault's password where it does not. main.rs `resolve` counts the keys for
+   *  itself and asks for the proof whatever this page drew; a chat never gets the question at all. */
+  const wideAck = {}, widePassword = {};
+  const wideCount = (p) => new Set(p.keys || []).size;
+  const wideRequest = (p) => wideCount(p) > (Number(state?.access?.wide_request) || 10);
+  /** How a yes to a wide request is proved here: "touch", "password", or "" when neither exists. */
+  function wideProof(p) {
+    if (biometry.available) return "touch";
+    const rows = state?.catalog?.workspace_rows || [];
+    const row = rows.find((w) => w.id === (p.workspace || "main")) || activeRow();
+    return row?.has_password || widePassword[p.id] ? "password" : "";
+  }
+  /** What Touch ID says the yes is for. macOS puts "PassBook is trying to" in front. */
+  function askingWords(p, span, label) {
+    const who = askerOf(p) || "a program";
+    const keys = p.keys || [];
+    const what = wideRequest(p) ? `all ${wideCount(p)} keys at once`
+      : `${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`;
+    return `let ${who} use ${what}` + (span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "");
+  }
+  /** The red block, with the tick and (where there is no Touch ID) the password box. `where` keeps the
+   *  focused card's fields apart from the same request's card on the page underneath it. */
+  function requestWide(p, where, { gone = false } = {}) {
+    if (!wideRequest(p)) return "";
+    const n = wideCount(p);
+    const storeSize = (state?.store?.keys || []).length;
+    const all = storeSize > 10 && n >= storeSize * 0.9;
+    const who = askerOf(p) || "This program";
+    const change = { add: "add", modify: "change", delete: "remove" }[p.kind];
+    const proof = wideProof(p);
+    const head = all ? `It wants every key you have: all ${n}.` : `It wants ${n} keys at once.`;
+    const does = change ? `Allowing lets it ${change} every one of them.`
+      : `Allowing hands it every one of them, and anything it runs can read them.`;
+    const proved = proof === "touch" ? `Allow asks for ${esc(biometry.label || "Touch ID")}.`
+      : proof === "password" ? "Allow needs your PassBook password." : "";
+    return `<div class="rq-danger" role="alert">
+        <div class="rq-danger-head">${icon("alert")}<b>${esc(head)}</b></div>
+        <p>That is not normal. An agent that knows what it needs names one to three keys${change ? "" :
+          `, with <span class="mono" style="white-space:nowrap">--only</span>`}. ${esc(does)}</p>
+        ${gone ? "" : `<label class="rq-ack"><input type="checkbox" data-wideack="${esc(p.id)}" ${wideAck[p.id] ? "checked" : ""}>
+          <span>I know this is not ordinary, and I want ${esc(who)} to ${change || "use"} all ${n} keys.</span></label>
+          ${proof === "password" ? `<input class="rq-pw" id="rqpw-${where}-${esc(p.id)}" data-keep type="password"
+            autocomplete="current-password" placeholder="Your PassBook password" aria-label="Your PassBook password">` : ""}
+          ${proved ? `<p class="rq-proof">${proved}</p>` : ""}`}
+      </div>`;
+  }
+  /** Ticking the box frees Allow at once, without a repaint that would take the box from under the pointer. */
+  function wireWide(root) {
+    root.querySelectorAll("[data-wideack]").forEach((box) => box.onchange = () => {
+      wideAck[box.dataset.wideack] = box.checked;
+      const card = box.closest(".keyask, .rcard");
+      card?.querySelectorAll("[data-ok], [data-rok]").forEach((b) => {
+        b.disabled = !box.checked || Boolean(b.dataset.rok ? focusReq.busy : busy);
+      });
+    });
+  }
+  /** The password typed for a wide request, taken out of its box before anything repaints. */
+  function widePasswordFrom(root, p, where) {
+    const box = root.querySelector(`#${CSS.escape(`rqpw-${where}-${p.id}`)}`);
+    const typed = box?.value || "";
+    if (box) box.value = "";
+    return typed;
+  }
+  const WIDE_NEEDS_PASSWORD = "Type your PassBook password to allow this many keys.";
 
   /** The "+N more" button, the list's scroll position, and its fades, wherever cards are drawn. */
   function wireKeyLists(root, repaint) {
@@ -5651,10 +5745,16 @@ Use the copy button to put it on the clipboard."
     const p = (state?.broker?.pending || []).find((each) => each.id === id);
     if (!card || !p || settling) return;
     const span = approve ? button.dataset.for || "" : "";
+    const wide = approve && wideRequest(p);
+    if (wide && !wideAck[id]) return;
+    const password = wide ? widePasswordFrom(card, p, "p") : "";
+    if (wide && wideProof(p) === "password" && !password) { notice = WIDE_NEEDS_PASSWORD; paint(); return; }
     settling = true;
     card.querySelectorAll("button").forEach((each) => { each.disabled = true; });
     try {
-      const next = await invoke("resolve", { id, approve, remember: span, asking: approve ? button.dataset.asking : "" });
+      const next = await invoke("resolve", { id, approve, remember: span, asking: approve ? button.dataset.asking : "",
+                                             password: password || null });
+      delete wideAck[id];
       card.style.maxHeight = `${card.scrollHeight}px`;
       card.classList.add("settled");
       if (!approve) card.classList.add("no");
@@ -5666,6 +5766,7 @@ Use the copy button to put it on the clipboard."
       state = next; notice = "";
     } catch (e) {
       notice = said(e);
+      if (String(notice).startsWith(WIDE_NEEDS_PASSWORD)) widePassword[id] = true;
     } finally {
       settling = false;
       paint();
@@ -5680,19 +5781,21 @@ Use the copy button to put it on the clipboard."
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`;
     const reason = plainReason(p.reason);
     const standing = span && span !== "1h" && span !== "15m";
+    const wide = wideRequest(p);
     void doing; void reason;
     return `
       <div class="keyask" data-ask="${esc(p.id)}" style="display:grid;gap:10px">
         ${requestWho(p)}
         ${requestWhy(p)}
         ${requestFacts(p)}
+        ${requestWide(p, "p")}
         ${choices.length ? `<div class="span"><span>Allow</span>
           <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
             `<button data-span="${esc(p.id)}" data-for="${esc(c.for)}" aria-pressed="${c.for === span}">${esc(c.label)}</button>`).join("")}</div></div>` : ""}
         <div class="go">
           <button class="yes" data-ok="${esc(p.id)}" data-for="${esc(span)}"
-            data-asking="let ${esc(askerOf(p) || "a program")} use ${esc(keys.slice(0, 2).join(", "))}${keys.length > 2 ? " and more" : ""} ${esc(span === "forever" ? "until you end it" : "for " + (choices.find((c) => c.for === span)?.label || ""))}"
-            ${busy ? "disabled" : ""}>Allow</button>
+            data-asking="${esc(askingWords(p, span, choices.find((c) => c.for === span)?.label || ""))}"
+            ${busy || (wide && !wideAck[p.id]) ? "disabled" : ""}>${wide && wideProof(p) === "touch" ? `Allow with ${esc(biometry.label || "Touch ID")}` : "Allow"}</button>
           <button data-no="${esc(p.id)}" ${busy ? "disabled" : ""}>Don\u2019t allow</button>
           ${standing ? `<span class="hint">You can end it here at any time.</span>` : ""}
         </div>
@@ -7900,9 +8003,9 @@ Use the copy button to put it on the clipboard."
    *  a field whose text the page already supplies (the search box). Whatever wants one of these fields
    *  empty empties it before it paints.
    */
-  function heldTyping() {
+  function heldTyping(root = main) {
     const kept = [];
-    main.querySelectorAll("input[data-keep][id]").forEach((el) => {
+    root.querySelectorAll("input[data-keep][id]").forEach((el) => {
       const focused = el === document.activeElement;
       if (!el.value && !focused) return;
       let at = null, to = null;
@@ -8656,6 +8759,7 @@ Use the copy button to put it on the clipboard."
       loadReach().finally(() => { reachLoading = false; if (page === "access") paint(); });
     }
     wireKeyLists(main, paint);
+    wireWide(main);
     main.querySelectorAll("[data-ok]").forEach((b) => b.onclick = () => answerOnPage(b, true));
     main.querySelectorAll("[data-no]").forEach((b) => b.onclick = () => answerOnPage(b, false));
     main.querySelectorAll("[data-broker]").forEach((b) => b.onclick = () =>

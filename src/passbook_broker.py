@@ -665,8 +665,20 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             access.parse_grant_duration(remember)
         except ValueError as error:
             return {"ok": False, "detail": str(error)}
-    if approve:
-        refusal = _answer_refusal([waiting.get("_party") or 0], answerer, password=password,
+    # A password that came with an answer is that answer's proof, wherever it came from: the
+    # window sends one for a request for many keys on a device without Touch ID, and a wrong
+    # one must not be passed over because nothing else about the answer looked wrong. A right
+    # one is what `_answer_refusal` would accept from inside the asking session too.
+    proved = bool(approve and password) and _owner_password_ok(password, waiting["workspace"],
+                                                                Path(waiting["_root"]))
+    if approve and password and not proved:
+        _record("denied", waiting["keys"] or ["*"], app=waiting["app"], granted=False,
+                reason="an approval came with the wrong vault password and was not accepted",
+                workspace=waiting["workspace"], root=Path(waiting["_root"]))
+        return {"ok": False, "code": OWNER_REQUIRED,
+                "detail": "That is not the password for this vault, so the answer was not accepted."}
+    if approve and not proved:
+        refusal = _answer_refusal([waiting.get("_party") or 0], answerer,
                                   workspace=waiting["workspace"], root=Path(waiting["_root"]),
                                   said_agent=said_agent)
         if refusal:
@@ -1896,6 +1908,10 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                tool_use_id: str = "", session: str = "", question: bool = False) -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
+        return None
+    # Many keys at once is answered in PassBook's window, in red, behind a tick and
+    # Touch ID (passbook_access.WIDE_REQUEST); a chat's one press would skip all three.
+    if access.is_wide_request(asked):
         return None
     try:
         import passbook_grant

@@ -1899,6 +1899,30 @@ def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
             if not choice["for"] or (choice["for"] != GRANT_FOREVER and _seconds(choice["for"]) < 7 * 86400)]
 
 
+# ── a request for many keys at once ────────────────────────────────────────
+#
+# An agent that names what it needs asks for one to three keys. One that asks for
+# fifty, or the whole store, has usually left out `--only` — and a yes hands it
+# every one of them. Until 1.10.49 that was a yellow line under the keys, shown
+# only past twenty. Liam, 2026-12-01: "If it's any amount of keys over like 10
+# keys ... have the user tick a checkbox, like a mandatory checkbox ... And if
+# doing that, they must use their touch ID ... That's a hard requirement."
+#
+# So past WIDE_REQUEST keys a request is answered only in PassBook's window: never
+# in the agent's own chat, whatever the chat setting. There it is drawn in red,
+# Allow waits for a tick saying this is not ordinary, and the yes takes Touch ID
+# where the device has it (the vault's password where it does not), for any span,
+# once included. The window's half lives in app/ui/index.html (`wideRequest`) and
+# app/src-tauri/src/main.rs (`resolve`); this number is the one both read.
+
+WIDE_REQUEST = 10
+
+
+def is_wide_request(keys: Iterable[str]) -> bool:
+    """Whether a request names more keys than an agent that knows what it needs would."""
+    return len({str(key) for key in keys}) > WIDE_REQUEST
+
+
 # ── approved agents ────────────────────────────────────────────────────────
 #
 # `always` for everything is the setting people actually run, because `ask` for

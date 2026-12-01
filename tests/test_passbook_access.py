@@ -471,3 +471,12 @@ def test_sealing_a_new_store_is_written_down_not_inferred(tmp_path, monkeypatch)
     passbook.set_values({"ADDED_LATER": "x"})
 
     assert access.read_policy().get("reads") == "sealed"
+
+
+def test_more_than_ten_keys_is_a_wide_request_and_a_key_named_twice_counts_once():
+    assert access.WIDE_REQUEST == 10
+    assert not access.is_wide_request([f"K{n}" for n in range(10)])
+    assert access.is_wide_request([f"K{n}" for n in range(11)])
+    assert not access.is_wide_request(["A"] * 50)
+    assert not access.is_wide_request([])
+

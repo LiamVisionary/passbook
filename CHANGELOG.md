@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.50] — 2026-12-01
+
 ### A request you answer late still counts
 
 Liam, 2026-12-01: "by the time I get to it, the request is already bad and the agent already said it timed out."

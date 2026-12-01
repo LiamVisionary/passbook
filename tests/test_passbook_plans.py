@@ -524,7 +524,7 @@ def test_the_broker_waits_longer_with_a_phone_and_takes_its_signed_answer(world,
     import passbook_broker as broker
     monkeypatch.delenv("PASSBOOK_APPROVAL_TIMEOUT", raising=False)
     with world["at"]("owner") as home:
-        assert broker._approval_timeout() == 60.0
+        assert broker._approval_timeout() == broker.APPROVAL_SECONDS == 90.0
     handset, _ = _linked_phone(world, relay)
     with world["at"]("owner") as home:
         assert broker._approval_timeout() == broker.PHONE_APPROVAL_SECONDS

@@ -39,8 +39,14 @@ from typing import Any, Mapping, TextIO
 
 # Modes in which an "ask" would not reach a person. bypassPermissions is not
 # documented to show a hook's "ask", and dontAsk turns every prompt into a "no".
-# In those the run asks in PassBook instead.
+# dontAsk is left alone: the run asks in PassBook. bypassPermissions still has a
+# person in the chat, and the agent can put Claude Code's question card in front
+# of them, so there the question card is used and only the prompt is skipped.
+# Until 1.10.50 bypassPermissions skipped the chat altogether, and every request
+# from those chats went to the window and mostly ran out of time (Liam,
+# 2026-12-01: "I'm not seeing it in the chat").
 _NO_PROMPT_MODES = {"bypassPermissions", "dontAsk"}
+_SILENT_MODES = {"dontAsk"}
 
 # `passbook run`'s flags that take a value (passbook_cli, the `run` parser).
 _VALUE_FLAGS = {"--app", "--reason", "--why", "--only", "--keep", "--used-in",
@@ -145,7 +151,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     """Claude Code's answer for this PreToolUse event, or None to say nothing."""
     if str(payload.get("hook_event_name") or "") != "PreToolUse" or payload.get("tool_name") != "Bash":
         return None
-    if str(payload.get("permission_mode") or "") in _NO_PROMPT_MODES:
+    mode = str(payload.get("permission_mode") or "")
+    if mode in _SILENT_MODES:
         return None
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
     command = str(tool_input.get("command") or "")
@@ -175,7 +182,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
                                agent=agent, command=run["argv"] if _exact(command) else None,
                                environ=environ, transcript=str(payload.get("transcript_path") or ""),
                                tool_use_id=str(payload.get("tool_use_id") or ""),
-                               session=str(payload.get("session_id") or ""), question=True)
+                               session=str(payload.get("session_id") or ""), question=True,
+                               prompt=mode not in _NO_PROMPT_MODES)
     step = str((answer or {}).get("step") or "")
     said = str((answer or {}).get("said") or "")
     if step == "allow":
@@ -189,6 +197,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     card = (answer or {}).get("card")
     if not isinstance(card, Mapping) or not card.get("ticket"):
         return None
+    if step != "question" and mode in _NO_PROMPT_MODES:
+        return None  # Claude Code's own prompt would not be shown: PassBook's window asks
     if step == "question":
         return _decision("deny", question_instructions(card, run["reason"] or str(tool_input.get("description") or "")))
     # The command runs exactly as the agent wrote it: the broker holds the ticket for

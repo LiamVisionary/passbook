@@ -1217,6 +1217,11 @@
   .rq-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
              border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
   .rq-warn b { font-weight: 650; }
+  /* A request whose agent stopped waiting, still answerable (stoppedLine). Quiet, a whole block. */
+  .rq-stopped { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
+                border-radius: 9px; background: var(--chip2); color: var(--ink2); }
+  .rq-stopped b { font-weight: 650; color: var(--ink1); }
+  .rq-stopped svg { flex: 0 0 15px; width: 15px; height: 15px; margin-top: 1px; color: var(--ink3); }
   /* Many keys at once (requestWide): red, as a whole block. Never a stripe down one side. */
   .rq-danger { display: grid; gap: 9px; padding: 12px 14px; border-radius: 11px; font-size: 12.5px; line-height: 1.45;
                background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent); color: var(--ink1); }
@@ -2127,8 +2132,8 @@ Use the copy button to put it on the clipboard."
     page = "access";
     // The one the notification was about, on its own: the newest announced that is still waiting.
     const target = waiting.find((p) => p.id === lastAnnounced) || (force ? waiting[waiting.length - 1] : null);
-    notice = target || waiting.length ? "" : "That request is no longer waiting: an agent waits about a minute, "
-      + "then is told nobody answered. It asks again when it still needs the key.";
+    notice = target || waiting.length ? "" : "That request is no longer open: it was answered somewhere else, "
+      + "or half an hour passed after its agent stopped waiting. It asks again when it still needs the key.";
     paint();
     if (target) openFocusedRequest(target.id);
   }
@@ -2195,7 +2200,8 @@ Use the copy button to put it on the clipboard."
     reqLayer.innerHTML = `
       <section class="rcard${focusReq.fresh ? " entering" : ""}" role="dialog" aria-modal="true" aria-label="${esc(askerOf(shown) || "A program")} ${esc(doing)}">
         ${requestWho(shown)}
-        ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer waiting: its agent was told nobody answered, and asks again if it still needs the key.</p>` : ""}
+        ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer open: it was answered somewhere else, or half an hour passed after its agent stopped waiting. It asks again if it still needs the key.</p>` : ""}
+        ${!focusReq.gone ? stoppedLine(shown) : ""}
         ${requestWhy(shown)}
         ${requestFacts(shown, { until: !focusReq.gone })}
         ${requestWide(shown, "f", { gone: focusReq.gone })}
@@ -5600,6 +5606,20 @@ Use the copy button to put it on the clipboard."
     return head + chips;
   }
 
+  /** A request whose agent stopped waiting stays answerable for `state.access.late_seconds`
+   *  (passbook_broker.LATE_SECONDS). Liam, 2026-12-01: "by the time I get to it, the request is already
+   *  bad". Said plainly, so a late Allow is not mistaken for one that did nothing. */
+  const lateSeconds = () => Number(state?.access?.late_seconds) || 1800;
+  const clockAt = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  function stoppedLine(p) {
+    const stopped = Date.parse(p.stopped || "");
+    if (!stopped || p.kind && p.kind !== "read") return "";
+    const who = askerOf(p) || "Its agent";
+    return `<div class="rq-stopped">${icon("history")}<div><b>${esc(who)} stopped waiting at ${esc(clockAt(stopped))}.</b>
+      You can still answer until ${esc(clockAt(stopped + lateSeconds() * 1000))}. If you allow it, its next try with these
+      keys goes through without asking again.</div></div>`;
+  }
+
   /** What the system reports about where the request comes from, and anything worth a second look. */
   function requestFacts(p, { until = true } = {}) {
     const where = p.where || {};
@@ -5611,7 +5631,7 @@ Use the copy button to put it on the clipboard."
     if (p.agent && p.app && p.app !== p.agent) facts.push(["Through", `<span class="mono">${esc(p.app)}</span>`]);
     if (p.workspace && p.workspace !== "main") facts.push(["Workspace", esc(p.workspace)]);
     const asked = Date.parse(p.asked || "");
-    if (until && asked && p.wait) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
+    if (until && asked && p.wait && !p.stopped) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
     const warn = [];
     if (where.remote) warn.push("<b>It came in over SSH</b>, from another computer. Allow it only if you started that session.");
     // How many keys it wants is said by `requestWide`, in red, where the answer is given.
@@ -5716,6 +5736,9 @@ Use the copy button to put it on the clipboard."
     const what = keys.length === 1 ? keys[0] : `these ${keys.length} keys`;
     if (!approve) return { title: "Not allowed", line: `${who} was told no. It can ask again if it needs ${keys.length === 1 ? "it" : "them"}.` };
     const label = (p.choices || state?.access?.grant_choices || []).find((c) => c.for === span)?.label || "";
+    if (p.stopped && !span) {
+      return { title: "Allowed", line: `${who}'s next try can use ${what}, once, within ${Math.round(lateSeconds() / 60)} minutes.` };
+    }
     return { title: "Allowed",
              line: !span ? `${who} can use ${what} this once.`
                : span === "forever" ? `${who} can use ${what} until you end it in Permissions.`
@@ -5786,6 +5809,7 @@ Use the copy button to put it on the clipboard."
     return `
       <div class="keyask" data-ask="${esc(p.id)}" style="display:grid;gap:10px">
         ${requestWho(p)}
+        ${stoppedLine(p)}
         ${requestWhy(p)}
         ${requestFacts(p)}
         ${requestWide(p, "p")}

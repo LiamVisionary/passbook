@@ -4,6 +4,25 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A request you answer late still counts
+
+Liam, 2026-12-01: "by the time I get to it, the request is already bad and the agent already said it timed out."
+In two days, 1,634 of the 1,688 requests that reached the window ran out of time, and one task asked 13 times.
+
+- A request to use keys no longer disappears when its agent stops waiting. It stays in PassBook for half an hour,
+  marked "stopped waiting at …". Allow it then and the agent's next try with those keys goes through without asking,
+  once. A longer span you pick then is a standing grant as usual.
+- An agent that asks again while its request is still open joins it: one card, not a new one each try.
+- The agent's command waits a minute and a half for you, up from one (three minutes with a phone, as before).
+- Agents are told that `no answer in time` means not yet: tell the owner, and run the same command again once they
+  allow it. `declined` still means stop.
+
+### Asked in the chat in bypass mode too
+
+Liam, 2026-12-01: "I'm not seeing it in the chat". A Claude Code chat in `bypassPermissions` mode never asked in the
+chat: every request went to the window. It now gets the question card (Allow once, 1 hour, 1 week, Don't allow); only
+Claude Code's plain permission card, which that mode does not show, is skipped. `dontAsk` still asks in PassBook.
+
 ## [1.10.49] — 2026-12-01
 
 ### A request for more than 10 keys is drawn in red, and needs a tick and Touch ID

@@ -3363,7 +3363,10 @@ def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, st
 
 
 _OWNER_WORDS = {"declined": "its owner did not allow it",
-                "no answer in time": "its owner did not answer in time"}
+                # Not a no: the request stays open in PassBook (passbook_broker.LATE_SECONDS), and an Allow
+                # given there lets the same command through when it is run again.
+                "no answer in time": "its owner has not answered yet. The request stays open in PassBook for "
+                                     "30 minutes: tell them, and run the same command again once they allow it"}
 
 
 def _owner_said(keys: Iterable[str]) -> dict[str, str]:
@@ -7584,6 +7587,8 @@ def machine_state(*, verify: bool = False) -> dict:
             # why an eye icon is missing — "no reason given" is what makes
             # somebody go looking for the store file instead.
             state["access"]["reads"] = passbook_broker.reads_mode(policy)
+            # How long a request stays answerable after its agent stops waiting (passbook_broker.LATE_SECONDS).
+            state["access"]["late_seconds"] = passbook_broker.LATE_SECONDS
             state["access"]["guarded"] = {
                 name: {"commands": passbook_grant.commands_for(name, policy),
                        "destinations": passbook_grant.destinations_for(name, policy)}

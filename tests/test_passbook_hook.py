@@ -143,6 +143,26 @@ def test_it_says_nothing_when_passbook_would_not_ask_in_chat(answer):
     assert hook.decide(_event("passbook run --only A -- make"), broker=_Broker(answer)) is None
 
 
+def test_in_bypass_mode_the_question_card_is_used_and_the_prompt_is_not():
+    """Liam, 2026-12-01: "I'm not seeing it in the chat". A chat in bypassPermissions said nothing
+    and every request went to the window. It still has a person in it, so the question card asks;
+    only Claude Code's own prompt, which that mode does not show, is skipped."""
+    card = {**_CARD, "step": "question", "card": {**_CARD["card"], "question": {
+        "header": "PassBook", "options": ["Allow once", "1 hour", "1 week", "Don't allow"]}}}
+    broker = _Broker(card)
+    said = hook.decide(_event("passbook run --only PEXELS_API_KEY -- curl x", permission_mode="bypassPermissions"),
+                       broker=broker)
+    assert said["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "AskUserQuestion" in said["hookSpecificOutput"]["permissionDecisionReason"]
+    assert broker.asked[0]["prompt"] is False, "the broker is told not to mint a prompt nobody can see"
+
+    broker = _Broker(_CARD)  # the agent never asked: the plain prompt would be next
+    assert hook.decide(_event("passbook run --only A -- make", permission_mode="bypassPermissions"),
+                       broker=broker) is None, "so PassBook's window asks instead"
+    assert hook.decide(_event("passbook run --only A -- make", permission_mode="auto"),
+                       broker=_Broker(_CARD)) is not None, "other modes still get the prompt"
+
+
 def test_it_never_fails_the_agents_command(monkeypatch):
     def broken(*_args, **_kwargs):
         raise RuntimeError("anything at all")

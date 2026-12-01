@@ -1084,8 +1084,10 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
                 "in chat or call plaintext-reading tools. Legacy process injection "
                 "is for trusted programs and does not isolate arbitrary agent code. "
                 "A key may need its owner's approval first: the call waits while they "
-                "answer, and `declined` or `no answer in time` is their answer, not an "
-                "error to work around. Never approve a request yourself."
+                "answer. `declined` is their answer, not an error to work around. "
+                "`no answer in time` means they have not answered yet: the request stays "
+                "open in PassBook for 30 minutes, so tell them, and call again once they "
+                "say they allowed it. Never approve a request yourself."
             ),
         })
 

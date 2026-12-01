@@ -180,8 +180,9 @@ to prevent. Ask for a sign-in only when `passbook vault` says locked; a
 service's auth error never means a locked vault.
 
 **A key may wait for its owner** to allow it; the command then runs or says why
-not. `declined` and `no answer in time` are answers: report them and stop. In
-Claude Code, `passbook run --only` asks in this chat's permission prompt. Never
+not. `declined` means stop. `no answer in time` means not yet: it stays open in
+PassBook for 30 minutes, so tell them and rerun once they allow it. In
+Claude Code, `passbook run --only` asks in this chat. Never
 answer a request yourself (`passbook approve`, `passbook unlock`): every answer
 is recorded.
 

@@ -292,17 +292,25 @@ def _approval_timeout() -> float:
     Read per call rather than frozen at import so a test — or a machine where a
     minute is the wrong answer — can set it without restarting anything.
 
-    A minute is for somebody at the machine. A phone has to be noticed, picked up and unlocked
-    first, so a machine with a phone linked waits three minutes unless it was told a number. The
-    caller's socket timeout is this same function plus a margin, so the two stay in step.
+    A minute and a half is for somebody at the machine. A phone has to be noticed, picked up and
+    unlocked first, so a machine with a phone linked waits three minutes unless it was told a number.
+    The caller's socket timeout is this same function plus a margin, so the two stay in step.
+
+    It was a minute until 1.10.50. Liam, 2026-12-01: "the timeout is set very, very low ... by the
+    time I get to it, the request is already bad". Not much longer than this: Claude Code stops a
+    command after two minutes unless told otherwise, and the command still has to run once allowed.
+    What makes a slow answer count is LATE_SECONDS below, not a longer wait here.
     """
     explicit = os.environ.get("PASSBOOK_APPROVAL_TIMEOUT", "").strip()
     if explicit:
         try:
             return max(1.0, float(explicit))
         except ValueError:
-            return 60.0
-    return PHONE_APPROVAL_SECONDS if _phone_linked() else 60.0
+            return APPROVAL_SECONDS
+    return PHONE_APPROVAL_SECONDS if _phone_linked() else APPROVAL_SECONDS
+
+
+APPROVAL_SECONDS = 90.0
 
 
 PHONE_APPROVAL_SECONDS = 180.0
@@ -391,10 +399,61 @@ def _ping_phone(root: Path) -> None:
 _PENDING: dict[str, dict[str, Any]] = {}
 _PENDING_LOCK = threading.Lock()
 
+# ── an answer that comes after its agent stopped waiting ──────────────────
+#
+# Liam, 2026-12-01: "by the time I get to it, the request is already bad and the agent already said it
+# timed out." A request to use keys waited a minute and was thrown away, so an Allow given a little late
+# did nothing; the agent tried again and a new request took the old one's place. One task asked thirteen
+# times that morning, and in two days 1,634 of 1,688 requests that reached the window ran out of time.
+#
+# Now a request to use keys stays in PassBook for LATE_SECONDS after its agent stops waiting, marked as
+# stopped. Allowed then, it leaves a pass: the same agent's next try with those keys (same app, workspace
+# and project) goes through without asking, once, within LATE_SECONDS of the answer. A longer span picked
+# then is a standing grant as usual. And a try that arrives while one is open, waiting or stopped, joins
+# it instead of asking again. A request to add, change or remove a key is not kept: it is answered while
+# its command waits, or not at all.
+LATE_SECONDS = 30 * 60
+_LATE_PASSES: list[dict[str, Any]] = []
+
+
+def _sweep_late(now: float) -> None:
+    """Forget stopped requests and passes older than LATE_SECONDS. Called with _PENDING_LOCK held."""
+    for request_id in [request_id for request_id, item in _PENDING.items()
+                       if item.get("_stopped_at") and not item.get("_waiters")
+                       and now - float(item["_stopped_at"]) > LATE_SECONDS]:
+        _PENDING.pop(request_id, None)
+    _LATE_PASSES[:] = [held for held in _LATE_PASSES if held["expires"] > now]
+
+
+def _open_request(app: str, agent: str, keys: list[str], workspace: str, project: str) -> dict[str, Any] | None:
+    """A request to use exactly these keys, from the same asker, not yet answered. Called with the lock held."""
+    wanted = sorted(keys)
+    for item in _PENDING.values():
+        if (item["kind"] == "read" and not item["decision"] and item["app"] == app
+                and (item.get("agent") or "") == (agent or "") and item["workspace"] == workspace
+                and (item.get("project") or "") == (project or "") and item["keys"] == wanted):
+            return item
+    return None
+
+
+def _spend_late_pass(app: str, agent: str, keys: Iterable[str], workspace: str, project: str) -> str:
+    """Spend a pass left by a late Allow that covers these keys. Returns who allowed it, or ""."""
+    wanted = set(keys)
+    now = time.time()
+    with _PENDING_LOCK:
+        _sweep_late(now)
+        for held in _LATE_PASSES:
+            if (held["app"] == app and held["agent"] == (agent or "") and held["workspace"] == workspace
+                    and held["project"] == (project or "") and wanted <= set(held["keys"])):
+                _LATE_PASSES.remove(held)
+                return held["approved_by"] or "owner"
+    return ""
+
 
 def pending() -> list[dict[str, Any]]:
-    """Requests waiting on a person. Key names, never values."""
+    """Requests waiting on a person, and the ones whose agent stopped waiting. Key names, never values."""
     with _PENDING_LOCK:
+        _sweep_late(time.time())
         return [{key: value for key, value in item.items() if key != "event" and not key.startswith("_")}
                 for item in _PENDING.values()]
 
@@ -404,10 +463,33 @@ def _queue(app: str, keys: list[str], reason: str,
            root: Path | None = None,
            caller: Mapping[str, Any] | None = None, agent: str = "",
            account: str = "", face: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
-    request_id = secrets.token_hex(4)
-    event = threading.Event()
     party = _party_of(caller)
     where = _where_of(caller)
+    workspace = workspace or _here(root)
+    with _PENDING_LOCK:
+        _sweep_late(time.time())
+        same = _open_request(app, agent, keys, workspace, project) if kind == "read" else None
+        if same is not None:
+            # The same agent asking again for the same keys: one request, not a second card.
+            revived = bool(same.pop("_stopped_at", None))
+            same.pop("stopped", None)
+            same["_waiters"] = int(same.get("_waiters") or 0) + 1
+            if revived:
+                same["asked"] = access._stamp(access._now())
+                same["wait"] = int(_approval_timeout())
+            if party:
+                same["_party"] = party
+                _ASKERS[party] = time.time()
+            joined = (same["id"], same["event"])
+        else:
+            joined = None
+    if joined is not None:
+        if revived:
+            notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
+            _ask_phones(joined[0])
+        return joined
+    request_id = secrets.token_hex(4)
+    event = threading.Event()
     with _PENDING_LOCK:
         _PENDING[request_id] = {
             "id": request_id, "app": app, "keys": sorted(keys), "reason": reason,
@@ -421,8 +503,8 @@ def _queue(app: str, keys: list[str], reason: str,
             "account": account if agent else "", "where": where,
             # The agent's own picture and what sort of agent it is, for its card's face.
             "picture": (face or {}).get("picture", ""), "agent_kind": (face or {}).get("kind", ""),
-            "workspace": workspace or _here(root), "project": project,
-            "_root": str(store_root(root)),
+            "workspace": workspace, "project": project,
+            "_root": str(store_root(root)), "_waiters": 1,
             "asked": access._stamp(access._now()), "decision": "", "event": event,
             # How long it will wait, and what its owner may answer. A surface that
             # draws this request (the window, a host app) offers these and no others.
@@ -694,6 +776,20 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
         item["decision"] = "approve" if approve else "deny"
         item["approved_by"] = approved_by
         event = item["event"]
+        # Its agent stopped waiting: nothing will collect this answer but its next try.
+        late = bool(item.get("_stopped_at")) and not item.get("_waiters")
+        if late:
+            _PENDING.pop(str(request_id), None)
+            if approve and not remember:
+                _LATE_PASSES.append({"app": item["app"], "agent": item.get("agent") or "",
+                                     "keys": list(item["keys"]), "workspace": item["workspace"],
+                                     "project": item.get("project") or "", "approved_by": approved_by,
+                                     "expires": time.time() + LATE_SECONDS})
+    if late and approve and not remember:
+        _record("approve", item["keys"], app=item["app"], granted=True,
+                reason=f"allowed after {item.get('asker') or item['app']} stopped waiting: its next try, once, "
+                       f"within {LATE_SECONDS // 60} minutes (answered by {approved_by})"[:200],
+                workspace=item["workspace"], root=Path(item["_root"]))
 
     unlock = None
     if approve and remember:
@@ -707,16 +803,30 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                 workspace=item["workspace"], root=Path(item["_root"]))
     event.set()
     return {"ok": True, "decision": item["decision"], "session": (unlock or {}).get("id", ""),
-            "remembered": access.describe_grant(unlock["duration_seconds"]) if unlock else ""}
+            "remembered": access.describe_grant(unlock["duration_seconds"]) if unlock else "",
+            "late": late}
 
 
 def _await_decision(request_id: str, event: threading.Event) -> str:
-    granted = event.wait(_approval_timeout())
+    event.wait(_approval_timeout())
     with _PENDING_LOCK:
-        item = _PENDING.pop(request_id, {})
-    if not granted:
-        return "timeout"
-    return item.get("decision") or "deny"
+        item = _PENDING.get(request_id)
+        if item is None:
+            return "deny"
+        item["_waiters"] = max(0, int(item.get("_waiters") or 1) - 1)
+        decision = item["decision"]
+        if decision:
+            if not item["_waiters"]:
+                _PENDING.pop(request_id, None)
+            return decision
+        if not item["_waiters"]:
+            if item["kind"] == "read":
+                # Kept, and still answerable, for LATE_SECONDS: see "an answer that comes after".
+                item["_stopped_at"] = time.time()
+                item["stopped"] = access._stamp(access._now())
+            else:
+                _PENDING.pop(request_id, None)
+    return "timeout"
 
 
 # ── serving ────────────────────────────────────────────────────────────────
@@ -2194,6 +2304,14 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             refused.append((key, verdict["why"]))
         else:
             asked.append(key)
+    if asked:
+        by = _spend_late_pass(app, agent, asked, workspace, project)
+        if by:
+            _record("approve", asked, app=app, granted=True,
+                    reason=f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})"[:200],
+                    workspace=workspace, root=root)
+            allowed.extend(asked)
+            asked = []
     if asked and isinstance(chat, Mapping):
         if chat.get("ticket") or chat.get("session"):
             said = _chat_answer(chat, app=app, asked=asked, workspace=workspace,
@@ -2309,7 +2427,10 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                         reason=f"{label} asked for in Claude Code's question card: answered in PassBook, "
                                "with Touch ID", workspace=workspace, root=root)
                 return {"ok": True, "needed": True, "step": "window", "said": label}
-            # Never asked, or not answered: Claude Code's own prompt, once.
+            # Never asked, or not answered: Claude Code's own prompt, once. Where that prompt is not
+            # shown (bypassPermissions), PassBook's window asks instead.
+            if payload.get("no_prompt"):
+                return {"ok": True, "needed": True, "card": None}
         else:
             card = _chat_card(app, asked, reason, workspace, project, policy, agent, question=True,
                               command_sha=command_said, transcript=str(transcript),
@@ -2323,6 +2444,8 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
             card["question"] = {"header": QUESTION_HEADER,
                                 "options": [QUESTION_ONCE, QUESTION_HOUR, QUESTION_WEEK, QUESTION_NO]}
             return {"ok": True, "needed": True, "step": "question", "card": card}
+    if payload.get("no_prompt"):
+        return {"ok": True, "needed": True, "card": None}
     card = _chat_card(app, asked, reason, workspace, project, policy, agent, prompt=True,
                       command_sha=command_said,
                       transcript=str(transcript), tool_use_id=tool_use_id, session=session)
@@ -3372,6 +3495,14 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         else:
             asked.append(key)
 
+    if asked:
+        by = _spend_late_pass(app, agent, asked, asking_workspace, asking_project)
+        if by:
+            _record("approve", asked, app=app, granted=True,
+                    reason=f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})"[:200],
+                    workspace=asking_workspace, root=root)
+            allowed.extend(asked)
+            asked = []
     chat = payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None
     if asked and chat and (chat.get("ticket") or chat.get("session")):
         # The run after an Allow in Claude Code's own prompt (passbook_hook.py).
@@ -3853,6 +3984,7 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
                agent: str = "", command: Sequence[str] | None = None,
                environ: Mapping[str, str] | None = None,
                transcript: str = "", tool_use_id: str = "", session: str = "", question: bool = False,
+               prompt: bool = True,
                root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """The hook's question: would these keys wait on the owner, and may the chat answer?
 
@@ -3864,6 +3996,9 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
         "command_sha": command_sha(command) if command else "",
         "transcript": transcript, "tool_use_id": tool_use_id, "session": session,
         "question": bool(question),
+        # False where Claude Code will not show its permission prompt (bypassPermissions): the question card
+        # or PassBook's window, never a prompt ticket nobody can see.
+        "no_prompt": not prompt,
     }
     if agent:
         payload.update(account=access.agent_account(environ), picture=access.agent_picture(environ),

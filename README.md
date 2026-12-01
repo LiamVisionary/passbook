@@ -1044,7 +1044,7 @@ keys by name, why, on which machine. Allow once, allow for an hour, or deny.
 There is no push notification. The phone sees a request while its page is open, so put the page on
 your home screen. If balance alerts already go to a Telegram bot of yours, that bot also tells you
 when something is waiting, with a button that opens the page. With a phone linked, a request waits
-three minutes instead of one (`PASSBOOK_APPROVAL_TIMEOUT` still overrides).
+three minutes instead of a minute and a half (`PASSBOOK_APPROVAL_TIMEOUT` still overrides).
 
 ### Sharing with other people
 
@@ -1337,6 +1337,16 @@ Whatever you allowed is listed under **Allowed without asking**, with an End
 button on each row. `passbook policy` prints the same list and
 `passbook lock <id>` ends one.
 
+**How long it waits.** The agent's command waits a minute and a half for you
+(three minutes with a phone linked). The request does not go away when it stops
+waiting: it stays in PassBook, marked as stopped, for half an hour. Allow it then
+and the agent's next try with the same keys goes through without asking, once.
+A longer span you pick then is a standing grant as usual. If the agent tries
+again while its request is still open, it joins that request instead of asking
+a second time. Agents are told this: `no answer in time` means "not yet", and
+they run the same command again once you say you allowed it. Requests to add,
+change or remove a key are answered while their command waits, or not at all.
+
 **Where you answer.** PassBook's window (a week or longer asks for Touch ID
 where the Mac has it), your phone if one is linked (once, or an hour), a host
 app such as HivemindOS, or a terminal of your own:
@@ -1356,10 +1366,14 @@ so you answer where you are working:
   first `passbook run --only KEY -- <command>` on a key that would wait for you,
   has the agent ask, and lets the same command through once you have answered.
   If the agent does not ask, Claude Code's plain permission card asks instead:
-  Allow once or Deny. In `bypassPermissions` and `dontAsk` modes, which would
-  not show you anything, the request waits in PassBook.
+  Allow once or Deny. In `bypassPermissions` mode the question card is still
+  used, but that mode does not show the plain card, so an agent that does not
+  ask waits in PassBook instead. In `dontAsk` mode nothing is shown in the chat
+  and the request waits in PassBook.
 - **A chat that supports MCP elicitation** shows the question as a form beside
-  the conversation: `passbook mcp` asks it to.
+  the conversation: `passbook mcp` asks it to. Claude Code's desktop app says it
+  can, then declines each form in under a second without drawing it; PassBook
+  takes an answer that fast as nobody's, and the request waits in PassBook.
 
 **More than 10 keys at once.** An agent that knows what it needs names one to
 three keys. A request for more than ten (`WIDE_REQUEST` in

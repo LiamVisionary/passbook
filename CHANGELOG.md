@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.49] — 2026-12-01
+
 ### A request for more than 10 keys is drawn in red, and needs a tick and Touch ID
 
 Liam, 2026-12-01: "it's so easy to ignore that. It's not even in red ... have the user tick a checkbox, like a

@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.58] — 2026-12-03
+
 ### A key's note reaches the agent and its owner before the key is used
 
 2026-12-03: an agent ran `passbook run --only OPENAI_API_KEY,...` for a model-builder trial. The hook's question card

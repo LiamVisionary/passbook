@@ -32,6 +32,37 @@ def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+# ── a row's authority is approved by its owner ─────────────────────────────
+#
+# This file is the owner's to write, so any program running as them can add a row. Two kinds of row are
+# authority: a `binding` says whose signature the service obeys and for which workspace, and a `weblink`
+# says whose key the whole workspace is sealed to, and where it is posted. Both used to be believed as
+# found: a row inserted by hand had the service hand out values, or seal a workspace to a stranger's key
+# every fifteen minutes (found in a review, 2026-12-02).
+#
+# So each carries a seal: a MAC, under a key derived from the workspace's data key, over the fields that
+# carry the authority. It is made where the owner's password has just produced that key, and checked where
+# the service holds it. A row without a good one is nobody's approval. Bookkeeping fields (paused, last
+# synced, revoked) are outside it: changing them only narrows what the row allows.
+AUTHORITY = {
+    "binding": ("installationId", "publicKey", "workspace", "profile", "app", "background", "deviceFactor"),
+    "weblink": ("did", "seal", "fingerprint", "relay", "workspace"),
+}
+
+
+def authority_seal(kind: str, row: Mapping[str, Any], dek: bytes) -> str:
+    import hmac
+
+    key = hmac.new(bytes(dek), b"passbook/v2/connections", hashlib.sha256).digest()
+    said = canonical({field: row.get(field) for field in AUTHORITY[kind]})
+    return hmac.new(key, f"{kind}\n{said}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def approved(kind: str, row: Mapping[str, Any], dek: bytes) -> bool:
+    """Was this row's authority approved with the key that opens its workspace?"""
+    return secrets.compare_digest(str(row.get("approval") or ""), authority_seal(kind, row, dek))
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 

@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 import passbook
 import passbook_vault as vault
+import passbook_managed_store as managed_store
 from passbook_managed_store import (ManagedError, Store, Transaction, canonical, identifier,
                                    installation_id, now_ms, verified_body, verify)
 
@@ -172,6 +173,8 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     connected = {"installationId": ident, "app": app, "name": label, "workspace": workspace,
                  "publicKey": public, "profile": profile, "background": background, "paused": False,
                  "connectedAt": (previous or {}).get("connectedAt") or stamp(), "deviceFactor": device_factor}
+    # Approved here, where the password has just produced the workspace's key (passbook_managed_store).
+    connected["approval"] = managed_store.authority_seal("binding", connected, dek)
     # Reconnecting the same identity preserves exact agent grants. A revoked
     # installation starts with none; reconnecting never resurrects old authority.
     tx.put("binding", ident, connected)
@@ -184,6 +187,37 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     passbook._atomic_write(root / "passbook-managed.json", '{"version":1,"managed":true}\n')
     record(root, connected, "link")
     return {**_state(root, tx, connected, broker), **recovered}
+
+
+NOT_APPROVED = ("This connection has to be approved again with your PassBook password. "
+                "Connect PassBook to this app to continue.")
+
+
+def _require_approved(binding: Mapping[str, Any], root: Path, broker: Any) -> None:
+    """Refuse a connection whose row its owner did not approve (passbook_managed_store, `authority_seal`).
+
+    Checked with the key the service holds for the workspace. A connection with background access is opened
+    the way it would be anyway, so that it can be checked; one that fails is shut again. While a workspace is
+    shut and stays shut there is no key to check with, and nothing in it can be read or written either: the
+    check runs on the next request after it opens.
+    """
+    workspace = binding["workspace"]
+    opened_here = False
+    dek = broker._held_dek(workspace)[0]
+    if dek is None and binding.get("background") and not binding.get("paused") and not binding.get("revokedAt"):
+        answer = broker._signin({"workspace": workspace, "profile": binding.get("profile", ""), "device": True,
+                                 "device_factor": binding.get("deviceFactor", ""), "app": binding.get("app", ""),
+                                 "duration": "forever"}, root, None)
+        opened_here = bool(answer.get("ok"))
+        dek = broker._held_dek(workspace)[0]
+    if dek is None or managed_store.approved("binding", binding, dek):
+        return
+    if opened_here:
+        # A row nobody approved does not get to leave the vault open behind it.
+        with broker._VAULT_LOCK:
+            broker._forget_dek(workspace)
+    record(root, binding, "denied", granted=False)
+    raise ManagedError(NOT_APPROVED, "not-connected")
 
 
 def _public_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
@@ -389,6 +423,7 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
                     raise ManagedError("The connection request is invalid.")
                 return _connect(body, str(envelope.get("installationId") or ""), root, tx, broker)
             binding = verify(envelope, tx)
+            _require_approved(binding, root, broker)
             body = verified_body(envelope)
             if action in {"state", "requests"}:
                 return _state(root, tx, binding, broker)

@@ -28,6 +28,13 @@ def keys_of(value: Any) -> list[str]:
     return sorted(set(value))
 
 
+# This machine's pairing keys and its list of paired machines (passbook_guardsync). The service's own doors
+# refuse them (passbook_broker, `_GUARD_SYNC_PREFIX`): reading them opens every envelope another machine seals
+# for this one, and writing the list pairs a device nobody typed a password for. A connected app's door has
+# to refuse them too.
+MACHINES_OWN = "PASSBOOK_GUARD_SYNC_"
+
+
 def _raw(root: Path, workspace: str) -> dict[str, str]:
     path = workspace_path(root, workspace)
     try:
@@ -44,7 +51,7 @@ def _values(root: Path, workspace: str, keys: list[str], broker: Any) -> dict[st
     values: dict[str, str] = {}
     for key in keys:
         value = raw.get(key)
-        if not value:
+        if not value or key.startswith(MACHINES_OWN):
             continue
         if vault.is_sealed(value):
             if dek is not None:
@@ -268,6 +275,8 @@ def _service_write(body: Mapping[str, Any], root: Path, binding: Mapping[str, An
     keys = keys_of(list(incoming))
     if any(not isinstance(value, str) or not value or len(value) > 32_000 or any(c in value for c in "\0\r\n") for value in incoming.values()):
         raise ManagedError("A key value is invalid.")
+    if any(key.startswith(MACHINES_OWN) for key in keys):
+        raise ManagedError("That name is PassBook's own and cannot be saved through a connection.", "policy-denied")
     if _policy_denials(root, binding, {}, keys, broker):
         raise ManagedError("This connection is restricted by your key permissions.", "policy-denied")
     if _ready(binding, root, broker) != "ready":

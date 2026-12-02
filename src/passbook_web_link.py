@@ -39,6 +39,7 @@ from typing import Any, Callable, Mapping
 
 import passbook
 import passbook_link as link
+import passbook_managed_store as managed_store
 import passbook_vault as vault
 from passbook_managed_store import ManagedError
 
@@ -47,6 +48,9 @@ REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
 GRANT_DAYS = 30
 TIMEOUT = 20
 KIND = "weblink"
+# This machine's pairing keys and its list of paired machines (passbook_guardsync). Never part of what a
+# linked browser is sent.
+MACHINES_OWN = "PASSBOOK_GUARD_SYNC_"
 
 
 def relays(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
@@ -143,8 +147,11 @@ def _workspace_values(root: Path, workspace: str, dek: bytes | None, profile: st
     except FileNotFoundError:
         raw = {}
     opened = vault.unseal_mapping(raw, dek, profile_id=profile)
-    # A value another machine sealed for its own store is not a credential here.
-    return {key: value for key, value in opened.items() if value and not str(value).startswith("hive-sealed:")}
+    # A value another machine sealed for its own store is not a credential here. Nor are this machine's own
+    # pairing keys and its list of paired machines: whoever holds those can open every envelope another machine
+    # seals for this one, and they are no browser's to have.
+    return {key: value for key, value in opened.items()
+            if value and not str(value).startswith("hive-sealed:") and not key.startswith(MACHINES_OWN)}
 
 
 def _seal(peer: Mapping[str, Any], values: Mapping[str, str], workspace: str, root: Path) -> dict[str, Any]:
@@ -199,6 +206,8 @@ def decide(body: Mapping[str, Any], root: Path, tx: Any, *, opener=None) -> dict
               "relay": relay, "workspace": workspace, "site": seen["site"], "label": seen["label"],
               "linkedAt": link._stamp(link._now()), "syncedAt": link._stamp(link._now()), "revokedAt": None,
               "keys": len(values)}
+    # Approved here, where the password has just produced the workspace's key (passbook_managed_store).
+    record["approval"] = managed_store.authority_seal(KIND, record, dek)
     tx.put(KIND, peer["did"], record)
     return {"ok": True, "decision": "allow", "linked": _public(record), "issuerFingerprint": sealed["issuer_fingerprint"]}
 
@@ -227,15 +236,27 @@ def sync(root: Path, tx: Any, held_dek: Callable[[str], tuple[bytes | None, str]
     A workspace that is locked on this machine is skipped, not forced open: sync never asks for a
     factor. The browser simply keeps what it last received until the owner opens PassBook again.
     """
-    done, skipped, unlinked = [], [], []
+    done, skipped, unlinked, unapproved = [], [], [], []
     for row in tx.all(KIND):
         if row.get("revokedAt"):
             continue
         dek, profile = held_dek(row["workspace"])
-        values = _workspace_values(root, row["workspace"], dek, profile)
-        if dek is None and any(vault.is_sealed(v) for v in _raw_values(root, row["workspace"]).values()):
-            skipped.append(row["label"])
+        if dek is None:
+            # Shut: nothing is sent, and there is no key to check the row with.
+            skipped.append(row.get("label", ""))
             continue
+        # The row is the only thing that says where a whole workspace goes and whose key it is sealed to.
+        # One its owner did not approve with the password (a row added to the file by hand), or one whose
+        # address is not HivemindOS's, sends nothing.
+        try:
+            relay_origin(str(row.get("relay") or ""))
+            trusted = managed_store.approved(KIND, row, dek)
+        except ManagedError:
+            trusted = False
+        if not trusted:
+            unapproved.append(row.get("label", ""))
+            continue
+        values = _workspace_values(root, row["workspace"], dek, profile)
         if not values:
             skipped.append(row["label"])
             continue
@@ -259,7 +280,7 @@ def sync(root: Path, tx: Any, held_dek: Callable[[str], tuple[bytes | None, str]
             done.append(row["label"])
         else:
             skipped.append(row["label"])
-    return {"ok": True, "synced": done, "skipped": skipped, "unlinked": unlinked}
+    return {"ok": True, "synced": done, "skipped": skipped, "unlinked": unlinked, "unapproved": unapproved}
 
 
 def _raw_values(root: Path, workspace: str) -> dict[str, str]:

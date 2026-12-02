@@ -84,7 +84,7 @@ def handle(action: str, body: Mapping[str, Any], root: Path, tx: Transaction,
             raise ManagedError("The sending device could not be verified.", "peer-verification-failed")
         keys = keys_of(issuer["keys"])
         if (_policy_denials(root, binding, {}, keys, broker)
-                or any(sync.is_local_only(key) for key in keys)):
+                or any(sync.is_local_only(key) or key.startswith("PASSBOOK_GUARD_SYNC_") for key in keys)):
             raise ManagedError("Your key permissions do not allow this device connection.", "policy-denied")
 
         retry_key = text(body.get("idempotencyKey"), limit=128)

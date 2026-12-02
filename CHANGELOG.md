@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.56] — 2026-12-02
+
 ### "1 week" on the chat's MCP card brings up Touch ID too
 
 Liam, 2026-12-02: "We need to make sure that the MCP card that appears in the chat, if I press 1 week, it also

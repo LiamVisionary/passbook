@@ -42,6 +42,10 @@ import passbook_vault as vault  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 PASSWORD = "a properly long vault password"
+# Where the system can vouch for whose program a process is (macOS), an allow needs proof of the owner: the
+# PassBook app's own window, the vault's password, or their phone. Elsewhere the older rule stands: the
+# session that asked may not answer itself, and an answer from outside it is taken as the owner's.
+PROOF = sys.platform == "darwin"
 
 
 # ── ancestry, with no machine underneath it ────────────────────────────────
@@ -292,12 +296,12 @@ def test_the_program_that_asked_cannot_approve_its_own_request(checked):
     refused = _resolve(waiting["id"])
 
     assert refused["ok"] is False and refused["code"] == "owner-required"
-    assert "inside the session that asked" in refused["detail"]
+    assert ("did not come from PassBook's window" if PROOF else "inside the session that asked") in refused["detail"]
     assert _waiting()["id"] == waiting["id"], "a refused answer leaves the request waiting for a real one"
     thread.join(timeout=20)
     assert box["result"]["denied"] == ["ALPHA"], "and nothing was handed over"
     rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
-    assert any("inside the asking session" in reason for reason in rows), "the attempt is on the record"
+    assert any("no proof of the owner" in reason for reason in rows), "the attempt is on the record"
 
 
 @pytestmark_broker
@@ -315,11 +319,24 @@ def test_it_may_always_decline_its_own_request(checked):
 @pytestmark_broker
 @needs_a_process_table
 @needs_a_posix_shell
-def test_an_answer_from_outside_the_asking_session_is_accepted(checked):
+def test_an_answer_from_outside_the_asking_session_needs_proof_where_it_can_be_asked_for(checked):
+    """This used to be "is accepted", everywhere, and it was the hole: a command an agent starts in the
+    background and leaves to init has no ancestor in common with the session that asked, so the agent's own
+    allow, for thirty days, was taken as the owner's (review, 2026-12-02). Where signatures can be asked
+    about it is refused now, and waits for the window, the phone or the password."""
     home, _ = checked
     box, thread = _background(_use)
+    waiting = _waiting()
 
-    _from_outside(home, {"op": "resolve", "id": _waiting()["id"], "approve": True, "remember": "30d"})
+    _from_outside(home, {"op": "resolve", "id": waiting["id"], "approve": True, "remember": "30d"})
+    if PROOF:
+        time.sleep(1.5)
+        assert _waiting()["id"] == waiting["id"], "an allow with no proof was accepted from a process nobody owns"
+        assert access.sessions() == []
+        rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
+        assert any("no proof of the owner" in reason for reason in rows), "the attempt is on the record"
+        _from_outside(home, {"op": "resolve", "id": waiting["id"], "approve": True, "remember": "30d",
+                             "password": PASSWORD})
     thread.join(timeout=20)
 
     assert box["result"].get("ok") is True and box["result"]["denied"] == []
@@ -364,8 +381,17 @@ def test_a_session_that_had_to_ask_cannot_unlock_everything_instead(checked):
 
 
 @pytestmark_broker
-def test_a_session_that_never_had_to_ask_unlocks_as_before(checked):
-    assert (passbook_broker._ask({"op": "unlock", "duration": "15m"}, timeout=30.0) or {})["ok"] is True
+def test_opening_every_key_ahead_of_time_is_the_owners_too(checked):
+    """`passbook unlock` is an allow given in advance, for every key. A session that had never asked could
+    give itself one with no proof at all, which no rule about who asked could catch."""
+    opened = passbook_broker._ask({"op": "unlock", "duration": "15m"}, timeout=30.0) or {}
+    if not PROOF:
+        assert opened["ok"] is True
+        return
+    assert opened["ok"] is False and opened["code"] == "owner-required"
+    assert access.sessions() == []
+    assert (passbook_broker._ask({"op": "unlock", "duration": "15m", "password": PASSWORD},
+                                 timeout=30.0) or {})["ok"] is True
 
 
 @pytestmark_broker
@@ -1190,7 +1216,7 @@ def test_an_agent_cannot_approve_a_request_its_background_command_made(checked):
     tried = _cli_as("claude-code", "approve", waiting["id"], "--for", "30d")
 
     assert tried.returncode == 1
-    assert "a coding agent's own session" in tried.stderr + tried.stdout
+    assert ("did not come from PassBook's window" if PROOF else "a coding agent's own session") in tried.stderr + tried.stdout
     assert _waiting()["id"] == waiting["id"] and access.sessions() == []
     assert _cli_as("claude-code", "unlock", "--for", "1h").returncode == 1
     assert access.sessions() == []

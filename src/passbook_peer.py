@@ -46,7 +46,30 @@ import socket
 import sys
 from typing import Any
 
-__all__ = ["DEFAULT_REQUIREMENT", "available", "describe", "peer_identity", "requirement_for_team"]
+__all__ = ["AGENT_SIGNERS", "DEFAULT_REQUIREMENT", "HIVEMINDOS_APP", "PASSBOOK_APP", "PASSBOOK_TEAM", "available",
+           "describe", "peer_identity", "requirement_for_team", "satisfies", "signed_agent"]
+
+# ── whose code a process is, as the system vouches for it ──────────────────
+#
+# These are requirements in Apple's own language, checked by the system against the code a running process was
+# started from. They are constants on purpose: read from the environment or a file, the one thing in this
+# program that a process running as the owner cannot say for itself would be something it could say.
+#
+# A fork that signs its own app changes PASSBOOK_TEAM and the two identifiers below, and nothing else.
+PASSBOOK_TEAM = "L7XLLTV3X7"
+_SIGNED_BY = 'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
+# The PassBook app itself: the native program a person clicks in. Not its bundled interpreter, which carries the
+# same team's signature under another identifier and runs whatever script it is handed.
+PASSBOOK_APP = f'identifier "app.hivemindos.passbook" and {_SIGNED_BY.format(team=PASSBOOK_TEAM)}'
+# The owner's other app, which makes its own check of the owner before it answers a request for them.
+HIVEMINDOS_APP = f'identifier "com.hivemindos.desktop" and {_SIGNED_BY.format(team=PASSBOOK_TEAM)}'
+# Coding agents whose runtime is a signed program. One that is not listed here is known only by what it says.
+# The agent's own program, not the desktop app around it: a person's commands in that app's terminal panel run
+# under the app and are theirs, not an agent's.
+AGENT_SIGNERS: dict[str, tuple[str, ...]] = {
+    "claude-code": (f'identifier "com.anthropic.claude-code" and {_SIGNED_BY.format(team="Q6L2SF6YDW")}',),
+    "codex": (f'identifier "codex" and {_SIGNED_BY.format(team="2DC432GLL2")}',),
+}
 
 # Apple's own anchor, plus the leaf OU that carries a Developer ID team.
 DEFAULT_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
@@ -96,6 +119,7 @@ def _frameworks() -> dict[str, Any] | None:
         ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p,
     ]
     core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease.restype = None
 
     security.SecCodeCopyGuestWithAttributes.restype = ctypes.c_int32
     security.SecCodeCopyGuestWithAttributes.argtypes = [
@@ -151,44 +175,83 @@ def peer_identity(sock: socket.socket, *, team: str = "") -> dict[str, Any]:
         return {"status": "unknown", "pid": pid,
                 "reason": "code identity is not checkable on this platform"}
 
+    text = requirement_for_team(team) if team else "anchor apple generic"
+    verdict, status = _check(pid, text)
+    if verdict is None:
+        return {"status": "unknown", "pid": pid, "reason": f"the signature could not be checked (OSStatus {status})"}
+    if verdict:
+        return {"status": "verified", "pid": pid, "team": team, "reason": f"signature satisfies {text}"}
+    # Almost always a process that is simply not a signed bundle, which is the ordinary case rather than a threat.
+    return {"status": "unsigned", "pid": pid,
+            "reason": f"pid {pid} does not carry that signature (OSStatus {status})"}
+
+
+def _check(pid: int, requirement: str) -> tuple[bool | None, int]:
+    """(does the code process `pid` runs satisfy `requirement`, the OSStatus that said so). None when not checkable.
+
+    Until 2026-12-02 this never said yes. The attributes that name the process were built as a dictionary with no
+    callbacks, under a `"pid"` string of this module's own making, and the system looks the attribute up by its
+    own `kSecGuestAttributePid`: it found nothing and answered -67067 for every process, the signed app included.
+    So every caller was recorded as unsigned, and nothing that rests on a signature could have been built on it.
+    """
+    loaded = _frameworks()
+    if loaded is None or not pid:
+        return None, 0
     security, core = loaded["security"], loaded["core"]
-    guest = ctypes.c_void_p()
-    key = _cfstring(core, "pid")
-    number = ctypes.c_void_p(core.CFNumberCreate(None, 3, ctypes.byref(ctypes.c_int32(pid))))
-    keys = (ctypes.c_void_p * 1)(key)
-    values = (ctypes.c_void_p * 1)(number)
-    attributes = ctypes.c_void_p(core.CFDictionaryCreate(None, keys, values, 1, None, None))
-
+    guest, wanted = ctypes.c_void_p(), ctypes.c_void_p()
+    number = attributes = text = None
     try:
-        status = security.SecCodeCopyGuestWithAttributes(
-            None, attributes, _CS_DEFAULT_FLAGS, ctypes.byref(guest))
+        try:
+            pid_key = ctypes.c_void_p.in_dll(security, "kSecGuestAttributePid")
+            key_calls = ctypes.addressof(ctypes.c_char.in_dll(core, "kCFTypeDictionaryKeyCallBacks"))
+            value_calls = ctypes.addressof(ctypes.c_char.in_dll(core, "kCFTypeDictionaryValueCallBacks"))
+        except ValueError:
+            return None, 0
+        number = ctypes.c_void_p(core.CFNumberCreate(None, 3, ctypes.byref(ctypes.c_int32(int(pid)))))
+        attributes = ctypes.c_void_p(core.CFDictionaryCreate(
+            None, (ctypes.c_void_p * 1)(pid_key), (ctypes.c_void_p * 1)(number), 1,
+            ctypes.c_void_p(key_calls), ctypes.c_void_p(value_calls)))
+        status = security.SecCodeCopyGuestWithAttributes(None, attributes, _CS_DEFAULT_FLAGS, ctypes.byref(guest))
         if status != _KERN_SUCCESS or not guest:
-            # No code object at all. Almost always a process that is simply not
-            # a signed bundle, which is the ordinary case rather than a threat.
-            return {"status": "unsigned", "pid": pid,
-                    "reason": f"no code identity for pid {pid} (OSStatus {status})"}
-
-        requirement = ctypes.c_void_p()
-        text = requirement_for_team(team) if team else "anchor apple generic"
-        made = security.SecRequirementCreateWithString(
-            _cfstring(core, text), _CS_DEFAULT_FLAGS, ctypes.byref(requirement))
-        if made != _KERN_SUCCESS:
-            return {"status": "unknown", "pid": pid,
-                    "reason": f"could not build the requirement (OSStatus {made})"}
-
-        valid = security.SecCodeCheckValidity(guest, _CS_DEFAULT_FLAGS, requirement)
-        if valid == _KERN_SUCCESS:
-            return {"status": "verified", "pid": pid, "team": team,
-                    "reason": f"signature satisfies {text}"}
-        return {"status": "unsigned", "pid": pid,
-                "reason": f"signature does not satisfy the requirement (OSStatus {valid})"}
+            return False, status          # no such process, or one with no code identity at all
+        text = _cfstring(core, requirement)
+        made = security.SecRequirementCreateWithString(text, _CS_DEFAULT_FLAGS, ctypes.byref(wanted))
+        if made != _KERN_SUCCESS or not wanted:
+            return None, made
+        valid = security.SecCodeCheckValidity(guest, _CS_DEFAULT_FLAGS, wanted)
+        return valid == _KERN_SUCCESS, valid
+    except Exception:  # noqa: BLE001 — a check that cannot be made is "cannot tell", never "yes"
+        return None, 0
     finally:
-        for handle in (attributes, number, key, guest):
+        for handle in (attributes, number, text, guest, wanted):
             if handle:
                 try:
                     core.CFRelease(handle)
                 except Exception:  # noqa: BLE001 — releasing a null or foreign handle must not raise
                     pass
+
+
+def satisfies(pid: int, requirement: str) -> bool | None:
+    """Does the code process `pid` runs satisfy `requirement`? None where that cannot be asked (not macOS).
+
+    Asked of the running process, by pid, through the system's code-signing machinery: not of a path, which can
+    be replaced between the look and the check, and never of anything the process says about itself.
+    """
+    return _check(int(pid or 0), requirement)[0]
+
+
+def signed_agent(pids) -> str:
+    """The coding agent whose signed runtime is among these processes (a caller and what it runs under), or "".
+
+    A process inside Claude Code runs under a program signed as Claude Code by its maker. That is true whatever
+    variables the process was started with, which is all an agent's name was before: `env -u CLAUDECODE` took
+    the name off and with it the rule that agents ask.
+    """
+    for pid in pids:
+        for name, requirements in AGENT_SIGNERS.items():
+            if any(satisfies(pid, requirement) for requirement in requirements):
+                return name
+    return ""
 
 
 def describe(identity: dict[str, Any]) -> str:

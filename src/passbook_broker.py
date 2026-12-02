@@ -705,27 +705,71 @@ def _owner_password_ok(password: str, workspace: str, root: Path | None) -> bool
     return False
 
 
-def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
-                    password: str = "", workspace: str = "", root: Path | None = None,
-                    said_agent: str = "") -> str:
-    """Why this answer is not accepted, or "" when it is.
+def _answered_through(answerer: Mapping[str, Any], parties: Iterable[int], said_agent: str) -> str | None:
+    """How the system vouches for where an answer came from: "PassBook window", "HivemindOS", or "" for neither.
+    None where signatures cannot be asked about (not macOS), and the older rule decides.
 
-    `answerer` is the caller of the socket. None means the answer was made inside
-    this process (a phone's verified answer), which has no caller to check.
-
-    Two tests, because each misses what the other catches:
-
-      * `said_agent`: the answering command found itself inside a coding agent
-        (the same signs `access.agent_runtime` reads) and said so. An agent that
-        starts its command in the background leaves it with no ancestry at all,
-        and then nothing ties the request to the session that made it. Found on
-        2026-11-29, the day the ancestry test shipped: a request started with
-        `( passbook run … & )` was approved by the same agent's next command.
-      * ancestry: the answer comes from under the session that asked. This one
-        does not depend on what the caller says about itself.
+    * **PassBook window.** The answering process was started directly by the PassBook app, the signed native
+      program a person clicks in. The app starts its own command line only when its window is pressed, and
+      asks for Touch ID first where an answer is wide or stands for long (main.rs, `resolve`). Anything else
+      that runs that command line, an agent among them, is not the app's child.
+    * **HivemindOS.** The answering process runs under the owner's other signed app, which makes its own
+      check of the owner before it answers (its window session; Touch ID past an hour). Not from inside the
+      session that asked, and not an agent's: that app runs agents too, and they are not it.
     """
-    if answerer is None or not _owner_check_on():
+    try:
+        import passbook_lineage
+        import passbook_peer
+    except ImportError:
+        return None
+    if passbook_peer.satisfies(os.getpid(), passbook_peer.PASSBOOK_APP) is None:
+        return None
+    pid = int(answerer.get("pid") or 0)
+    if not pid:
         return ""
+    parents = passbook_lineage.table()
+    above = passbook_lineage.chain(pid, parents)[1:]
+    if above and passbook_peer.satisfies(above[0], passbook_peer.PASSBOOK_APP):
+        return "PassBook window"
+    if said_agent or not any(passbook_peer.satisfies(ancestor, passbook_peer.HIVEMINDOS_APP) for ancestor in above):
+        return ""
+    if any(passbook_lineage.inside(pid, int(party), parents) for party in parties if party):
+        return ""
+    return "HivemindOS"
+
+
+def _answer_proof(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
+                  password: str = "", workspace: str = "", root: Path | None = None,
+                  said_agent: str = "") -> tuple[str, str]:
+    """(what proves this answer is the owner's, "") or ("", why it is not accepted).
+
+    An allow is the owner's when it comes with something a program running as them cannot produce:
+
+      * the PassBook app's own window, or the owner's HivemindOS app (`_answered_through`);
+      * the vault's password, which opens to the key this service holds;
+      * their phone's signature (`answerer` is None: verified before it reaches here).
+
+    It used to be the owner's unless it was caught coming from the session that asked: by the caller saying
+    it was an agent, or by its ancestry. Both are the caller's to arrange. A command started in the
+    background and left to init has no ancestry, and one that drops its agent variables says nothing, so an
+    agent's own `passbook approve` was accepted, for any span, and recorded as the owner's (review,
+    2026-12-02). Where signatures cannot be asked about, that older rule is still the one applied.
+    """
+    if answerer is None:
+        return "phone", ""
+    if not _owner_check_on():
+        return "unchecked", ""
+    if password:
+        if _owner_password_ok(password, workspace, root):
+            return "password", ""
+        return "", "That is not the password for this vault, so the answer was not accepted."
+    through = _answered_through(answerer, list(parties), said_agent)
+    if through:
+        return through, ""
+    if through == "":
+        return "", ("This answer did not come from PassBook's window or your phone, so it was not accepted "
+                    "without your vault password. Answer in PassBook, or type the password here.")
+    # No signatures to ask about on this system: the session that asked may not answer itself.
     where = "inside the session that asked"
     same = bool(said_agent)
     if same:
@@ -734,25 +778,28 @@ def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, 
         pid = int(answerer.get("pid") or 0)
         wanted = [int(party) for party in parties if party]
         if not pid or not wanted:
-            return ""  # unknown is never treated as the asker
+            return "unplaced", ""  # unknown is never treated as the asker
         try:
             import passbook_lineage
             parents = passbook_lineage.table()
             same = any(passbook_lineage.inside(pid, party, parents) for party in wanted)
         except Exception:  # noqa: BLE001
-            return ""
+            return "unplaced", ""
     if not same:
-        return ""
-    if password and _owner_password_ok(password, workspace, root):
-        return ""
-    if password:
-        return "That is not the password for this vault, so the answer was not accepted."
-    return (f"This answer came from {where}, so it was not accepted. "
-            "The owner answers in the PassBook window, on their phone, or from a terminal of their own.")
+        return "outside the asking session", ""
+    return "", (f"This answer came from {where}, so it was not accepted. "
+                "The owner answers in the PassBook window, on their phone, or from a terminal of their own.")
+
+
+def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
+                    password: str = "", workspace: str = "", root: Path | None = None,
+                    said_agent: str = "") -> str:
+    """Why this answer is not accepted, or "" when it is (`_answer_proof`)."""
+    return _answer_proof(parties, answerer, password=password, workspace=workspace, root=root,
+                         said_agent=said_agent)[1]
 
 
 APP_BUNDLE_ID = "app.hivemindos.passbook"
-
 
 def _wake_the_window() -> bool:
     """Start PassBook without bringing it forward. True if it is now running.
@@ -860,16 +907,27 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                 workspace=waiting["workspace"], root=Path(waiting["_root"]))
         return {"ok": False, "code": OWNER_REQUIRED,
                 "detail": "That is not the password for this vault, so the answer was not accepted."}
-    if approve and not proved:
-        refusal = _answer_refusal([waiting.get("_party") or 0], answerer,
-                                  workspace=waiting["workspace"], root=Path(waiting["_root"]),
-                                  said_agent=said_agent)
+    if approve and proved:
+        # The window sends the password too, for a wide request on a device with no Touch ID: say which it was.
+        through = _answered_through(answerer, [waiting.get("_party") or 0], said_agent) if answerer else None
+        if through:
+            approved_by = f"{through}, with the vault password"
+        elif through == "":
+            approved_by = "owner, with the vault password"
+        # Where there is no signature to ask about, the label stays what the caller gave it.
+    elif approve:
+        how, refusal = _answer_proof([waiting.get("_party") or 0], answerer,
+                                     workspace=waiting["workspace"], root=Path(waiting["_root"]),
+                                     said_agent=said_agent)
         if refusal:
             _record("denied", waiting["keys"] or ["*"], app=waiting["app"], granted=False,
                     reason=(f"an approval from {said_agent}'s own session was not accepted" if said_agent
-                            else "an approval from inside the asking session was not accepted")[:200],
+                            else "an approval with no proof of the owner was not accepted")[:200],
                     workspace=waiting["workspace"], root=Path(waiting["_root"]))
             return {"ok": False, "code": OWNER_REQUIRED, "detail": refusal}
+        if how in ("PassBook window", "HivemindOS"):
+            # What the system vouched for, in place of what the caller called itself (`--by` is free text).
+            approved_by = how
     with _PENDING_LOCK:
         item = _PENDING.get(str(request_id))
         if item is None or item["decision"]:
@@ -965,8 +1023,7 @@ def _caller(connection: "socket.socket") -> dict[str, Any]:
     except ImportError:
         return _with_pid({"status": "unknown", "reason": "caller identification is not installed"}, connection)
     try:
-        return _with_pid(passbook_peer.peer_identity(connection, team=os.environ.get("PASSBOOK_TEAM_ID", "")),
-                         connection)
+        return _with_pid(passbook_peer.peer_identity(connection, team=passbook_peer.PASSBOOK_TEAM), connection)
     except Exception as error:  # noqa: BLE001 — identification must never fail a read
         return _with_pid({"status": "unknown", "reason": f"could not identify the caller: {error}"}, connection)
 
@@ -2456,8 +2513,86 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     return allowed, refused
 
 
+SIGNED_AGENTS_ENV = "PASSBOOK_SIGNED_AGENTS"
+_SIGNED_SEEN: dict[tuple[int, int], tuple[str, float]] = {}
+_SIGNED_LOCK = threading.Lock()
+_SIGNED_SECONDS = 120.0
+# The requests whose answer depends on which agent is asking, or on whether an agent is.
+_AGENT_MATTERS = frozenset({"spawn", "request", "proxy", "chat_offer", "resolve", "unlock"})
+
+
+def _signed_agents_on() -> bool:
+    """Off only by this service's own environment (the suite's, so that it runs the same under any agent)."""
+    return (_owner_check_on()
+            and os.environ.get(SIGNED_AGENTS_ENV, "").strip().lower() not in {"off", "0", "no", "false"})
+
+
+def _signed_agent_of(pid: int) -> str | None:
+    """The coding agent `pid` runs under, by its runtime's signature. "" for none; None where that cannot be asked.
+
+    Remembered per process for a short while: what a shell runs under does not change, and a request is not
+    made to wait on a dozen signature checks it made a second ago.
+    """
+    try:
+        import passbook_lineage
+        import passbook_peer
+    except ImportError:
+        return None
+    if not pid or passbook_peer.satisfies(os.getpid(), passbook_peer.PASSBOOK_APP) is None:
+        return None
+    parents = passbook_lineage.table()
+    now = time.time()
+    for process in passbook_lineage.chain(pid, parents):
+        known = (process, int(parents.get(process, 0)))
+        with _SIGNED_LOCK:
+            seen = _SIGNED_SEEN.get(known)
+        if seen and now - seen[1] < _SIGNED_SECONDS:
+            name = seen[0]
+        else:
+            name = passbook_peer.signed_agent([process])
+            with _SIGNED_LOCK:
+                if len(_SIGNED_SEEN) > 4096:
+                    _SIGNED_SEEN.clear()
+                _SIGNED_SEEN[known] = (name, now)
+        if name:
+            return name
+    return ""
+
+
+def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Put the agent the system vouches for in place of the one the caller names.
+
+    Which agent is asking, and whether an agent is, was whatever the request said: a variable its command
+    line reads from the environment. `env -u CLAUDECODE passbook run …` took the name off, and with it the
+    rule that agents ask. And a standing allow given to "Codex" was any program's that said `codex`.
+
+    On a Mac the agents that matter are signed programs, and everything one runs runs under it. So:
+
+      * a caller under a signed agent IS that agent, whatever it says or leaves unsaid;
+      * a caller that names such an agent and is not under it is still asked like an agent, under a name of
+        its own (`access.unvouched`): what the real one was allowed is not what a borrowed name gets.
+
+    A caller that has left the agent's process tree altogether (a job handed to launchd) is not under it,
+    and is whatever the default rule makes of an ordinary program. Closing that is the default's to do.
+    """
+    if str(payload.get("op") or "").strip().lower() not in _AGENT_MATTERS or not _signed_agents_on():
+        return payload
+    signed = _signed_agent_of(int((caller or {}).get("pid") or 0))
+    if signed is None:
+        return payload
+    said = access.agent_name(payload.get("agent"))
+    if signed:
+        return payload if said == signed else {**payload, "agent": signed}
+    try:
+        import passbook_peer
+        signable = said in passbook_peer.AGENT_SIGNERS
+    except ImportError:
+        signable = False
+    return {**payload, "agent": access.unvouched(said)} if signable else payload
+
+
 def _agent_of(payload: Mapping[str, Any]) -> str:
-    """The agent a caller says it is running inside, or "". A claim, like its app name."""
+    """The agent a caller runs inside, or "". The system's word where it has one (`_with_true_agent`), else the caller's."""
     return access.agent_name(payload.get("agent"))
 
 
@@ -3502,14 +3637,16 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     if operation == "unlock":
         # An unlock is an approval given in advance, so the same rule holds: a
         # session that had to ask may not open the door for itself instead.
-        refusal = _answer_refusal(_recent_askers(), caller, password=str(payload.get("password") or ""),
-                                  workspace=str(payload["workspace"]), root=root,
-                                  said_agent=_agent_of(payload))
+        proven, refusal = _answer_proof(_recent_askers(), caller, password=str(payload.get("password") or ""),
+                                        workspace=str(payload["workspace"]), root=root,
+                                        said_agent=_agent_of(payload))
         if refusal:
             _record("denied", payload.get("keys") or ["*"], app=str(payload.get("app") or "any app"),
-                    granted=False, reason="an unlock from inside a session that had to ask was not accepted",
+                    granted=False, reason="an unlock with no proof of the owner was not accepted",
                     workspace=str(payload["workspace"]), root=root)
             return {"ok": False, "code": OWNER_REQUIRED, "error": refusal}
+        if proven in ("PassBook window", "HivemindOS", "password"):
+            payload = {**payload, "by": proven if proven != "password" else "owner, with the vault password"}
         try:
             unlock = access.open_session(
                 duration=str(payload.get("duration") or "1h"),
@@ -3739,6 +3876,9 @@ def _serve_one(connection: socket.socket, root: Path | None) -> None:
         if not raw:
             return
         payload = json.loads(raw)
+        caller = _caller(connection)
+        # Before anything reads who is asking: the agent is the one the system vouches for.
+        payload = _with_true_agent(payload, caller)
         if str(payload.get("op") or "") == "spawn" and payload.get("stream"):
             # Answers in frames rather than one object, and for as long as the
             # child runs. It writes to the connection itself and there is
@@ -3747,9 +3887,9 @@ def _serve_one(connection: socket.socket, root: Path | None) -> None:
             if refusal:
                 connection.sendall((json.dumps({"t": "end", **refusal}) + "\n").encode("utf-8"))
             else:
-                _spawn_streaming(payload, root, _caller(connection), connection)
+                _spawn_streaming(payload, root, caller, connection)
             return
-        answer = _handle(payload, root, _caller(connection))
+        answer = _handle(payload, root, caller)
     except (OSError, ValueError, UnicodeDecodeError):
         answer = {"ok": False, "error": "bad request"}
     except Exception as error:  # noqa: BLE001 — see below

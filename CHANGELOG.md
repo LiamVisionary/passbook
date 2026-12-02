@@ -4,6 +4,42 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### An agent cannot answer its own request, and cannot drop its name to avoid being asked
+
+Liam, 2026-12-02: "by default, we have it now set to where the agent has to ask for the key. You're telling me
+that in that case, the agent can approve its own request? If so, then we need to be able to fix that."
+
+It could. Whose answer an allow was, and which agent was asking, were both whatever the caller arranged: what it
+said about itself, and which process had started it. A command an agent starts in the background and leaves to
+the system has no parent in common with the session that asked, so that agent's own `passbook approve`, for any
+span, was accepted and written down as yours. And `env -u CLAUDECODE passbook run …` took the agent's name off,
+and with it the rule that agents ask. On a Mac this no longer rests on the caller's word:
+
+- **An allow needs proof of you.** It counts when it comes from PassBook's own window, from your phone, or with
+  your vault password. "From the window" is the system's word, not the caller's: the answering process has to
+  have been started directly by the signed PassBook app. Anything else that runs the same command, an agent
+  included, is not the app's child. `passbook unlock`, which opens every key ahead of time, is held to the same.
+- **`passbook approve` in a terminal asks for your vault password**, every time. It used to ask only when it could
+  tell it was running inside the session that had asked.
+- **HivemindOS can still answer for you**, from its notch and its Inbox: a process running under your signed
+  HivemindOS app is accepted, as long as it is not an agent's and not the session that asked. HivemindOS makes
+  its own check of you first.
+- **An agent is known by the program it runs under.** Claude Code and Codex are signed programs, and everything
+  one of them runs, runs under it. A command under one is that agent, whatever it says or leaves unsaid.
+- **A borrowed name gets nothing of the real agent's.** Something that calls itself Claude Code and is not running
+  under it is still asked, shown as "Claude Code (not verified)", and what you allowed the real one does not
+  cover it.
+- **The record says what proved an answer**: "PassBook window", "HivemindOS", or "owner, with the vault password",
+  in place of whatever the caller called itself.
+- **The check under all of this had never worked.** PassBook asked macOS whose signed program a caller was, in a
+  way macOS could not answer, so every caller was recorded as "unsigned", the signed app included.
+
+What this does not close. A program that leaves an agent's process tree altogether (a job it hands to launchd)
+is not under that agent, and is treated as an ordinary program: on a machine where ordinary programs are allowed
+without asking, it is not asked. An agent that can drive your screen can still press Allow in the window; Touch ID
+guards anything wider or longer than once. An answer given in an agent's own chat is still the chat's word. And
+on Linux and Windows, where there is no signature to ask about, the earlier rule stands.
+
 ### Pushing a guarded key says what is in the way
 
 - **`passbook push` of a guarded key no longer says the vault is shut.** A guarded key is left out of a plain read

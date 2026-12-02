@@ -41,6 +41,10 @@ os.environ["PASSBOOK_OWNER_CHECK"] = "off"
 # writes the policy file and expects the next request to obey it, which is exactly what that check stops.
 # tests/test_passbook_rules.py turns it back on before it starts its broker.
 os.environ["PASSBOOK_RULES_CHECK"] = "off"
+# Nor take a caller for the agent whose signed program it runs under (passbook_broker `_with_true_agent`): a
+# suite started by Claude Code runs under it, and every request in every test would become Claude Code's.
+# tests/test_passbook_signed_answers.py covers that rule with the signatures stood in for.
+os.environ["PASSBOOK_SIGNED_AGENTS"] = "off"
 # Nor behave differently because the suite itself is being run by a coding agent: a caller says when it
 # is one (passbook_access.agent_runtime), and a run started by Claude Code would say so in every test.
 for _sign in ("PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",

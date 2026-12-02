@@ -1907,6 +1907,15 @@ Updating needs root afterwards, which for the code holding your credentials is
 the point rather than the cost. `passbook harden` reports what is true right now
 rather than assuming.
 
+**An allow needs proof of you, on a Mac.** It counts from PassBook's own window
+(the answering process must be the signed app's own child), from your phone, or
+with your vault password. A program that asked cannot answer itself by leaving
+its session, and an agent is known by the signed program it runs under, not by
+what it says. What is left: a job an agent hands to launchd is an ordinary
+program, an agent that can drive your screen can press Allow once, and an answer
+in an agent's own chat is the chat's word. Linux and Windows have no signature
+to ask about, so there a caller's ancestry is still all there is.
+
 **The window checks the service before it sends your password, and a determined
 program can still race it.** The app's command line types the password only to a
 process that is the app's own interpreter, started as the service, the way the

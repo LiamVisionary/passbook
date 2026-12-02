@@ -594,8 +594,23 @@ def clean_picture(value: Any) -> str:
     return text if picture_type(raw) and head.endswith(picture_type(raw)) and len(raw) <= PICTURE_MAX_BYTES else ""
 
 
+# A caller that names an agent whose runtime is a signed program, and is not running under that program
+# (passbook_peer.AGENT_SIGNERS; the service works this out, passbook_broker `_with_true_agent`). It is still an
+# agent, and asked like one. It is kept under a name of its own, so that what the real agent was allowed is not
+# what something borrowing its name gets, and its request says so.
+UNVOUCHED = " unverified"
+
+
+def unvouched(name: str) -> str:
+    return agent_name(agent_name(name) + UNVOUCHED)
+
+
 def agent_label(name: str) -> str:
-    return AGENT_LABELS.get(agent_name(name), str(name))
+    known = agent_name(name)
+    if known.endswith(UNVOUCHED):
+        base = known[:-len(UNVOUCHED)]
+        return f"{AGENT_LABELS.get(base, base)} (not verified)"
+    return AGENT_LABELS.get(known, str(name))
 
 
 def agents_mode(policy: Mapping[str, Any]) -> str:

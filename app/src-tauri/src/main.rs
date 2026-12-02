@@ -3942,6 +3942,7 @@ exit 1
 /// Only the two files that make up the window are served, only to loopback,
 /// and only to a request that asked for this host. They contain no credential:
 /// the store is read over IPC by the process that needs it, never over this.
+mod answer;
 mod ask;
 mod authorize;
 mod keychain;
@@ -4505,6 +4506,11 @@ fn pending() -> &'static std::sync::Mutex<Option<ask::Ask>> {
 
 /// Remember a request and wake the window.
 fn remember_ask(app: &tauri::AppHandle, url: &str) {
+    // Another app on this Mac handing over a key request to confirm with Touch ID (answer.rs).
+    if let Some(link) = answer::parse(url) {
+        answer_from_link(app.clone(), link);
+        return;
+    }
     // HivemindOS on the web asking to link a browser to a workspace (weblink.rs).
     if weblink::remember(url) {
         let _ = app.emit("passbook://weblink", ());
@@ -4565,6 +4571,47 @@ fn remember_ask(app: &tauri::AppHandle, url: &str) {
         }
     }
 }
+
+/// Confirm a request another app handed over (answer.rs): Touch ID first, naming who, which keys and for how
+/// long, then the answer, given by this app's own command line, which the service takes as this window's.
+/// What a link may not answer is opened in the window instead, in focus, with the span picked. A prompt that
+/// is cancelled or fails leaves the request waiting, as it was, and shows nothing.
+fn answer_from_link(app: tauri::AppHandle, link: answer::AnswerLink) {
+    use std::sync::atomic::Ordering;
+    if answer::BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let in_window = |app: &tauri::AppHandle| {
+            answer::set_focus(link.clone());
+            let _ = app.emit("passbook://focus-request", ());
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus();
+            }
+        };
+        match state().map(|snapshot| answer::plan(&snapshot, &link, passbook_biometric::status().available)) {
+            Ok(answer::Plan::TouchId { prompt, args }) => {
+                // Cancelled or not recognised: the request waits, as it was, and nothing is shown.
+                if passbook_biometric::authenticate(&prompt).is_ok() {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    match run(&args) {
+                        // The window refreshes, and says it back in a notification if it is not in front.
+                        Ok(_) => { let _ = app.emit("passbook://answered", prompt); }
+                        // Proved, and still not taken (the vault shut, the service gone): the window says why.
+                        Err(_) => in_window(&app),
+                    }
+                }
+            }
+            Ok(answer::Plan::Window(_)) => in_window(&app),
+            Ok(answer::Plan::Gone) | Err(_) => {}
+        }
+        answer::BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// The request a link asked the window to open in focus, with its span, taken once (answer.rs).
+#[tauri::command(async)]
+fn pending_focus_request() -> Option<answer::AnswerLink> { answer::take_focus() }
 
 /// Take what a page posted, and put it in front of the person.
 fn remember_page_ask(app: &tauri::AppHandle, body: &str, origin: &str) -> Result<(), String> {
@@ -4900,7 +4947,7 @@ fn main() {
             pending_ask, dismiss_ask, apply_ask, inspect_env, import_env,
             pending_authorization, dismiss_authorization, decide_authorization,
             pending_web_link, dismiss_web_link, decide_web_link,
-            pending_signin_ask, dismiss_signin_ask, focus_state, open_focus_settings,
+            pending_signin_ask, dismiss_signin_ask, pending_focus_request, focus_state, open_focus_settings,
             github_state, github_connect_token, github_connect_gh, github_connect_device,
             github_disconnect, github_targets, github_environments, github_check, github_push,
             balances_state, balances_enable, balances_open, balances_icons, balances_full, balances_known, balances_monthly, console_signin, balances_alerts, appearance, set_appearance,

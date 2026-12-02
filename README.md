@@ -1383,6 +1383,13 @@ passbook approve                         # what is waiting
 passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decline
 ```
 
+**From another app on this Mac.** HivemindOS shows waiting requests in its notch
+and under Alerts. Allow there opens `passbook://answer?id=<id>&for=<span>`, and
+PassBook asks for Touch ID at once, naming the agent, the keys and how long, then
+answers it itself. Every allow through that link takes Touch ID, Just once
+included, because any program can open a link. A request for more than 10 keys,
+or a Mac with no Touch ID, opens in PassBook's window instead.
+
 **In the agent's own chat.** The chat that asked can show the question itself,
 so you answer where you are working:
 

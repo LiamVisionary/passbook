@@ -1818,6 +1818,41 @@ def test_a_week_picked_in_the_question_card_is_answered_in_passbook(claude_chat,
 
     assert ran.stdout.strip() == "held 0" and "has not answered yet" in ran.stderr
     assert access.sessions() == [], "a week is never granted from the chat"
+    # Liam, 2026-12-02: pressing "1 week" did nothing he could see. PassBook's app is now asked to raise Touch ID
+    # for this very request and span at once (app/src-tauri/src/answer.rs); the request says which span it was.
+    held = _waiting()
+    assert held["keys"] == ["ALPHA"] and held["touch_id"] == "7d"
+    assert any("PassBook asked for Touch ID at once" in row.get("reason", "")
+               for row in passbook_stamp.read_stamps(limit=40))
+
+
+@pytestmark_broker
+@pytest.mark.parametrize("said, span", [("a month", "30d"), ("Until I end it", "forever"), ("2 weeks", ""),
+                                        ("Allow once", None)])
+def test_touch_id_is_asked_for_only_a_span_the_request_offers(claude_chat, checked, said, span):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, said)
+    again = _question(claude_chat)
+    if span is None:
+        assert again["step"] == "allow", "once is answered in the chat: nothing waits, nothing is asked"
+        return
+    assert again["step"] == "window"
+    _run_in_chat()
+    assert _waiting()["touch_id"] == span, "a span typed under Other that PassBook does not offer is left to the window"
+    asked = any("PassBook asked for Touch ID at once" in row.get("reason", "") for row in passbook_stamp.read_stamps(limit=40))
+    assert asked is bool(span)
+
+
+@pytestmark_broker
+def test_touch_id_is_asked_once_and_only_for_the_request_it_was_picked_for(claude_chat, checked):
+    """The wish is spent by the request it was for: another key, or the next request, gets the window as before."""
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat, keys=("BETA",))
+    _answered(claude_chat, "1 week", keys=("BETA",))
+    assert _question(claude_chat, keys=("BETA",))["step"] == "window"
+    _run_in_chat()  # asks for ALPHA, not BETA
+    assert _waiting()["touch_id"] == "", "a week picked for BETA raises nothing for ALPHA"
 
 
 @pytestmark_broker

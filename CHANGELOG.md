@@ -4,6 +4,52 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### "1 week" in the chat's PassBook question brings up Touch ID at once
+
+Liam, 2026-12-02: "When I press 1 week in the Scout notch for the approval, it does nothing at all. It's supposed
+to bring up the Touch ID prompt, but it's not. And I'm not sure it's even giving permission."
+
+It was not giving permission. The notch was showing Claude Code's PassBook question (Allow once, 1 hour, 1 week,
+Don't allow). A week is never granted from a chat, so the command that followed queued an ordinary request in
+PassBook's window, which waited for another press there and then for Touch ID. Nothing came up where he was
+looking. The record shows "1 week" picked four times between 10:42 and 10:53 UTC, and each request ran out.
+
+- A week, a month or "until I end it" picked in that question is now remembered for three minutes. When the same
+  agent's command queues the request, PassBook's app is handed it with that span and asks for Touch ID at once:
+  "PassBook is trying to let Claude Code use KEY for 1 week". Touch ID grants it; nothing else does. A span typed
+  under Other that the request does not offer (for example "2 weeks") is left to the window, as before.
+- The request carries the span (`touch_id`), and PassBook's window opens it with that span picked if you answer
+  there instead.
+
+### Allowing a key from HivemindOS's notch card asks for Touch ID, in PassBook
+
+The notch also has a card of its own for PassBook's requests, on HivemindOS main and not yet in an installed
+HivemindOS (1.1.3 here). It could not have worked either. Three things stood in the way, and any one of them was
+enough:
+
+- The notch handed a week to the HivemindOS main window, and the installed HivemindOS app (1.1.3) did not accept
+  that hand-off, so nothing opened.
+- That app's Touch ID check did not offer the kind of check a key needs, so even the main window could not grant
+  longer than an hour.
+- Since 1.10.53 the service takes an allow only from PassBook's own window, a phone, or the signed HivemindOS app.
+  HivemindOS answers from its collector, which is none of those, so every allow from the notch was refused there,
+  Just once included. Tested against the signed interpreter the service runs on: refused from a shell and from a
+  process shaped like the collector.
+
+Now:
+
+- **`passbook://answer?id=…&for=…`** asks PassBook to confirm one waiting request. PassBook asks for Touch ID at
+  once ("PassBook is trying to let Claude Code use OPENAI_API_KEY for 1 week") and answers it as its own window.
+  Any program can open a link, so every allow through it takes Touch ID, Just once included, and one prompt is up
+  at a time.
+- What a link may not answer opens in the window instead, in focus, with the span picked: a request for more than
+  10 keys (its tick is there), a Mac with no Touch ID, or a span the request does not offer. A cancelled prompt
+  leaves the request waiting and shows nothing. An allow that Touch ID proved and the service still refused opens
+  the window on it.
+- An allow given this way while the window is not in front is said back in a notification.
+- HivemindOS (its notch and its Alerts) sends Allow through this link once PassBook 1.10.55 is installed; with an
+  older PassBook it answers as before. Don't allow still goes straight to PassBook from there.
+
 ### A link that only says `passbook://` brings the window forward
 
 HivemindOS opened a bare `passbook://` in three places to "open PassBook", and anyone who types

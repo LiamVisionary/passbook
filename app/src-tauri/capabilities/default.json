@@ -73,6 +73,7 @@
     "allow-decide-web-link",
     "allow-pending-signin-ask",
     "allow-dismiss-signin-ask",
+    "allow-pending-focus-request",
     "allow-focus-state",
     "allow-open-focus-settings",
     "allow-github-state",

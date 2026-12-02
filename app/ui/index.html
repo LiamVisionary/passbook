@@ -2135,7 +2135,8 @@ Use the copy button to put it on the clipboard."
     notice = target || waiting.length ? "" : "That request is no longer open: it was answered somewhere else, "
       + "or half an hour passed after its agent stopped waiting. It asks again when it still needs the key.";
     paint();
-    if (target) openFocusedRequest(target.id);
+    // A span picked in the agent's chat (Touch ID was asked for it at once) is the one picked here too.
+    if (target) openFocusedRequest(target.id, target.touch_id || "");
   }
 
   // ── One request, in focus ────────────────────────────────────────────────
@@ -2148,8 +2149,8 @@ Use the copy button to put it on the clipboard."
   //  requests page; answering it sends it back into that page.
   let focusReq = { id: "", span: "", busy: false, error: "", gone: false };
 
-  function openFocusedRequest(id) {
-    focusReq = { id, span: "", busy: false, error: "", gone: false, fresh: true };
+  function openFocusedRequest(id, span = "") {
+    focusReq = { id, span, busy: false, error: "", gone: false, fresh: true };
     reqLayer.classList.remove("leaving");
     paintFocusedRequest();
   }
@@ -5850,7 +5851,8 @@ Use the copy button to put it on the clipboard."
   function askCard(p) {
     const keys = p.keys || [];
     const choices = p.kind && p.kind !== "read" ? [] : (p.choices?.length ? p.choices : state.access?.grant_choices || []);
-    const span = choices.some((c) => c.for === askSpan[p.id]) ? askSpan[p.id] : "";
+    const picked = askSpan[p.id] ?? p.touch_id ?? "";
+    const span = choices.some((c) => c.for === picked) ? picked : "";
     const doing = { add: "wants to add", modify: "wants to change", delete: "wants to remove" }[p.kind]
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`;
     const reason = plainReason(p.reason);
@@ -6560,6 +6562,28 @@ Use the copy button to put it on the clipboard."
   };
   const agentAskOpen = () => Boolean(agentAsk) && (vault?.unlocked_workspaces || []).includes(agentAskRow()?.id ?? agentAsk.workspace);
   const agentAskWaiting = () => Boolean(agentAsk) && Boolean(agentAskRow()) && !agentAskOpen();
+
+  /** A request another app handed over that a link may not answer (answer.rs): many keys, no Touch ID on this
+   *  Mac, a span it does not offer. Opened here in focus, with the span that app picked. */
+  async function loadFocusRequest() {
+    let link = null;
+    try { link = await invoke("pending_focus_request"); } catch { return; /* an older build */ }
+    if (!link?.id) return;
+    try { state = await invoke("state"); } catch { /* show what we have */ }
+    page = "access";
+    paint();
+    if ((state?.broker?.pending || []).some((p) => p.id === link.id)) openFocusedRequest(link.id, link.span || "");
+  }
+  /** Allowed with Touch ID from another app's request (answer.rs): the list moves on, and a window that is not
+   *  in front says what was allowed, since the asking app may not. */
+  async function answeredByLink(said) {
+    try { state = await invoke("state"); } catch { /* keep what we have */ }
+    paint();
+    const api = window.__TAURI__?.notification;
+    if (!document.hasFocus() && canNotify && api && said) {
+      try { api.sendNotification({ title: "PassBook", body: `Allowed: ${String(said).replace(/^let /, "")}` }); } catch { /* said in the record */ }
+    }
+  }
 
   async function loadAgentAsk() {
     if (!invoke) return;
@@ -9103,6 +9127,7 @@ Use the copy button to put it on the clipboard."
       await authorization.load();
       await webLink.load();
       await loadAgentAsk();
+      await loadFocusRequest();
       wireDrop();
       // Where every key is, for Devices, Attention and the key rows: asked now and every ten minutes,
       // which is how often the devices exchange keys by themselves.
@@ -9126,6 +9151,8 @@ Use the copy button to put it on the clipboard."
         events.listen("passbook://authorize", () => authorization.load());
         events.listen("passbook://weblink", () => webLink.load());
         events.listen("passbook://signin", () => loadAgentAsk());
+        events.listen("passbook://focus-request", () => loadFocusRequest());
+        events.listen("passbook://answered", (e) => answeredByLink(e?.payload));
         events.listen("passbook://sent", (e) => sendingDone(e?.payload));
         events.listen("passbook://sync-progress", (e) => syncStep(e?.payload));
         events.listen("passbook://ask-refused", (e) => {

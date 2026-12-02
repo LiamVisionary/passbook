@@ -192,8 +192,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
         return _decision("deny", f"PassBook: its owner answered \"{said}\". Nothing was run. "
                                  "Do not run it again unless they ask you to.")
     if step == "window":
-        return _decision("allow", f"PassBook: {said} is answered in PassBook, with Touch ID. "
-                                  "The command waits for that answer.")
+        return _decision("allow", f"PassBook: {said} is confirmed in PassBook with Touch ID, which it asks for "
+                                  "now. The command waits for that answer.")
     card = (answer or {}).get("card")
     if not isinstance(card, Mapping) or not card.get("ticket"):
         return None
@@ -225,7 +225,7 @@ def _decision(what: str, why: str) -> dict[str, Any]:
 # run the same command again; the broker reads the answer from the transcript.
 OPTION_WORDS = {"Allow once": "This command, one time",
                 "1 hour": "This agent may use it for an hour",
-                "1 week": "Opens PassBook for Touch ID",
+                "1 week": "Touch ID comes up to confirm",
                 "Don't allow": "Nothing runs"}
 
 

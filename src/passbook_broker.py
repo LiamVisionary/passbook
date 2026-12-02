@@ -531,6 +531,73 @@ def _settle_covered(grant: Mapping[str, Any] | None, *, root: Path | None, only:
     return settled
 
 
+# ── a week picked in the agent's chat: Touch ID at once ───────────────────
+#
+# Liam, 2026-12-02: "When I press 1 week in the Scout notch for the approval, it does nothing at all. It's supposed
+# to bring up the Touch ID prompt". The notch showed Claude Code's PassBook question card, and a week is not granted
+# from a chat: the run that followed queued an ordinary request in the window, which waited for another press there
+# and then for Touch ID. Nothing came up where he was looking. He pressed "1 week" four times in eleven minutes
+# (10:42 to 10:53 UTC), and each request ran out.
+#
+# Now the span picked in the chat is remembered for a few minutes, and when that agent's run queues the request,
+# PassBook's app is handed `passbook://answer?id=…&for=…` (app/src-tauri/src/answer.rs): Touch ID comes up at once,
+# naming the agent, the keys and the span, and the app answers. Nothing is granted here: the app asks, and the
+# person's finger decides. A span the request does not offer as a choice ("2 weeks", typed under Other) is left to
+# the window as before.
+
+TOUCH_ID_WISH_SECONDS = 180.0
+_TOUCH_ID_WISHES: list[dict[str, Any]] = []
+_LINK_SPANS = {7 * 86400: "7d", 30 * 86400: "30d"}
+
+
+def _link_span(seconds: int) -> str:
+    """The span word for a link, from what `question_said` read: 0 means until ended."""
+    return "forever" if not seconds else _LINK_SPANS.get(int(seconds), "")
+
+
+def _wish_touch_id(*, app: str, agent: str, workspace: str, project: str, keys: Iterable[str],
+                   span: str, said: str) -> None:
+    if not span:
+        return
+    now = time.time()
+    with _PENDING_LOCK:
+        _TOUCH_ID_WISHES[:] = [wish for wish in _TOUCH_ID_WISHES if wish["expires"] > now]
+        _TOUCH_ID_WISHES.append({"app": app, "agent": agent or "", "workspace": workspace, "project": project or "",
+                                 "keys": sorted(set(keys)), "span": span, "said": said,
+                                 "expires": now + TOUCH_ID_WISH_SECONDS})
+
+
+def _take_touch_id_wish(app: str, agent: str, workspace: str, project: str, keys: Iterable[str]) -> dict[str, Any]:
+    """The span the owner picked in the chat for exactly this request, once. Called with _PENDING_LOCK held."""
+    now = time.time()
+    wanted = sorted(set(keys))
+    for wish in list(_TOUCH_ID_WISHES):
+        if wish["expires"] <= now:
+            _TOUCH_ID_WISHES.remove(wish)
+        elif (wish["app"] == app and wish["agent"] == (agent or "") and wish["workspace"] == workspace
+              and wish["project"] == (project or "") and wish["keys"] == wanted):
+            _TOUCH_ID_WISHES.remove(wish)
+            return wish
+    return {}
+
+
+def _ask_touch_id(request_id: str, span: str) -> None:
+    """Hand PassBook's app the request to confirm with Touch ID now. Never raises and never waits."""
+    if sys.platform != "darwin" or os.environ.get("PASSBOOK_NO_LAUNCH") or os.environ.get("PASSBOOK_NO_NOTIFY"):
+        return
+    url = f"passbook://answer?id={request_id}&for={span}"
+
+    def go() -> None:
+        try:
+            # In the background: the prompt is what comes up, not the window. Without an agent's markers, like
+            # every other start of the app from here.
+            subprocess.run(["open", "-g", url], capture_output=True, timeout=10, env=access.without_agent_markers())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    threading.Thread(target=go, daemon=True, name="passbook-touch-id").start()
+
+
 def pending() -> list[dict[str, Any]]:
     """Requests waiting on a person, and the ones whose agent stopped waiting. Key names, never values."""
     with _PENDING_LOCK:
@@ -565,7 +632,15 @@ def _queue(app: str, keys: list[str], reason: str,
             joined = (same["id"], same["event"])
         else:
             joined = None
+        wish = _take_touch_id_wish(app, agent, workspace, project, keys) if kind == "read" else {}
+        if joined is not None and wish:
+            same["touch_id"] = wish["span"]
     if joined is not None:
+        if wish:
+            _record("ask", keys, app=app, granted=False,
+                    reason=f"{wish['said']} picked in Claude Code's question card: PassBook asked for Touch ID at once",
+                    workspace=workspace, root=root)
+            _ask_touch_id(joined[0], wish["span"])
         if revived:
             notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
             _ask_phones(joined[0])
@@ -593,12 +668,19 @@ def _queue(app: str, keys: list[str], reason: str,
             "wait": int(_approval_timeout()),
             "choices": [dict(choice) for choice in access.GRANT_CHOICES] if kind == "read" else [],
             "_party": party,
+            # The span the owner picked in the agent's chat, for which Touch ID was asked at once; "" when none.
+            "touch_id": wish.get("span", ""),
         }
         if party:
             _ASKERS[party] = time.time()
     # A grant written between the decision to ask and now has already answered this.
     if kind == "read" and _settle_covered(None, root=root, only=request_id)["granted"]:
         return request_id, event
+    if wish:
+        _record("ask", keys, app=app, granted=False,
+                reason=f"{wish['said']} picked in Claude Code's question card: PassBook asked for Touch ID at once",
+                workspace=workspace, root=root)
+        _ask_touch_id(request_id, wish["span"])
     notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
     _ask_phones(request_id)
     return request_id, event
@@ -2666,7 +2748,7 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                 held = None
         if held is not None:
             label = _question_answer(held)
-            meaning, _seconds = question_said(label)
+            meaning, seconds = question_said(label)
             if meaning in ("once", "span"):
                 return {"ok": True, "needed": True, "step": "allow", "said": label}
             with _PENDING_LOCK:
@@ -2679,6 +2761,9 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                 _record("ask", asked, app=app, granted=False,
                         reason=f"{label} asked for in Claude Code's question card: answered in PassBook, "
                                "with Touch ID", workspace=workspace, root=root)
+                # The run that follows queues the request; PassBook then asks for Touch ID at once.
+                _wish_touch_id(app=app, agent=agent, workspace=workspace, project=project, keys=asked,
+                               span=_link_span(seconds), said=label)
                 return {"ok": True, "needed": True, "step": "window", "said": label}
             # Never asked, or not answered: Claude Code's own prompt, once. Where that prompt is not
             # shown (bypassPermissions), PassBook's window asks instead.

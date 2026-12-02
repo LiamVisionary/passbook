@@ -2795,6 +2795,8 @@ version = "1.10.51"
 dependencies = [
  "fontdue",
  "getrandom 0.3.4",
+ "objc2",
+ "objc2-foundation",
  "passbook-biometric",
  "png 0.18.1",
  "serde",

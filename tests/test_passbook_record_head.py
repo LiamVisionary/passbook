@@ -155,3 +155,65 @@ def test_the_signed_in_service_vouches_and_the_command_reports_a_cut_record(tmp_
         assert "cut or rewritten" in said.out + said.err
     finally:
         passbook_broker.stop()
+
+
+# ── a record changed while the service is running ──────────────────────────
+#
+# The head was checked at sign-in and on request, and nowhere else: the service's next row chained onto
+# whatever the file had become and signed a new head over it, so a record rewritten while the vault was open
+# then checked as intact (review, 2026-12-02).
+
+
+def test_a_row_hidden_while_the_service_runs_is_written_into_the_record(record):
+    root, path = record
+    path.write_text(_rechained([row for row in _rows(path) if row["app"] != "the-read-to-hide"]), encoding="utf-8")
+
+    stamp.stamp(op="read", keys=["DEMO_KEY"], app="the-next-use", granted=True, reason="demo", root=root)
+
+    rows = _rows(path)
+    assert [row["app"] for row in rows[-2:]] == ["passbook-record", "the-next-use"]
+    assert rows[-2]["granted"] is False and "changed outside PassBook" in rows[-2]["reason"]
+    # The head is over the row that was asked for, and the chain to it holds: what was found is in the record.
+    assert stamp.verify_head(root=root)["state"] == "ok"
+    assert stamp.verify_chain(root=root)["ok"]
+
+
+def test_rows_another_program_adds_are_not_an_alarm(record):
+    """Commands write rows of their own, with no key to vouch with. The record moving on is ordinary."""
+    root, path = record
+    kept = dict(stamp._HEAD_WRITTEN), dict(stamp._HEAD_AT)
+    assert kept[0] and kept[1], "the service remembers the row it vouched for, and where"
+    stamp.set_head_signer(None)                 # another process: it holds no key
+    stamp.stamp(op="use", keys=["DEMO_KEY"], app="a-command", granted=True, reason="demo", root=root)
+    stamp.set_head_signer(_sign)                # back in the service
+    stamp._HEAD_WRITTEN.update(kept[0]); stamp._HEAD_AT.update(kept[1])
+
+    stamp.stamp(op="read", keys=["DEMO_KEY"], app="the-next-use", granted=True, reason="demo", root=root)
+
+    assert [row["app"] for row in _rows(path)[-2:]] == ["a-command", "the-next-use"]
+    assert "passbook-record" not in [row["app"] for row in _rows(path)]
+
+
+def test_a_row_edited_after_the_services_last_one_is_noticed(record):
+    root, path = record
+    kept = dict(stamp._HEAD_WRITTEN), dict(stamp._HEAD_AT)
+    stamp.set_head_signer(None)
+    stamp.stamp(op="use", keys=["DEMO_KEY"], app="a-command", granted=True, reason="demo", root=root)
+    stamp.set_head_signer(_sign)
+    stamp._HEAD_WRITTEN.update(kept[0]); stamp._HEAD_AT.update(kept[1])
+    rows = _rows(path)
+    rows[-1]["app"] = "somebody-else"           # edited in place, its hash left as it was
+    path.write_text("\n".join(json.dumps(row, separators=(",", ":")) for row in rows) + "\n", encoding="utf-8")
+
+    stamp.stamp(op="read", keys=["DEMO_KEY"], app="the-next-use", granted=True, reason="demo", root=root)
+
+    assert _rows(path)[-2]["app"] == "passbook-record"
+
+
+def test_every_rewrite_is_noticed_not_only_the_first(record):
+    root, path = record
+    for round_ in range(2):
+        path.write_text(_rechained([row for row in _rows(path) if row["app"] != "passbook-record"][:-1]),
+                        encoding="utf-8")
+        stamp.stamp(op="read", keys=["DEMO_KEY"], app=f"use-{round_}", granted=True, reason="demo", root=root)
+        assert _rows(path)[-2]["app"] == "passbook-record", round_

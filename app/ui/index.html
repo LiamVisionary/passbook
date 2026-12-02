@@ -3215,7 +3215,8 @@ Use the copy button to put it on the clipboard."
     try {
       await invoke("copy_key", { name: k });
       markCopied(k);
-      notice = "";
+      // Said, because a paste that stops working after a minute is otherwise a mystery.
+      sayWell(`${k} copied. PassBook takes it off the clipboard again in a minute.`);
     } catch (e) { notice = said(e); }
     paint();
   }
@@ -5566,7 +5567,9 @@ Use the copy button to put it on the clipboard."
     const id = String(p.agent || "").trim().toLowerCase();
     const app = APP_ALIASES[id] || id;
     if (APP_MARKS.has(app)) return `<span class="rq-av logo" aria-hidden="true"><img src="/marks/${app}.png" alt=""></span>`;
-    const [a, b] = AGENT_TINT[p.agent] || ["#8a8f98", "#5b6068"];
+    // `hasOwn`, because the name is the agent's own word: one calling itself "constructor" found a function
+    // here, which is not a pair of colours, and no request card drew at all.
+    const [a, b] = Object.hasOwn(AGENT_TINT, p.agent) ? AGENT_TINT[p.agent] : ["#8a8f98", "#5b6068"];
     return `<span class="rq-av" style="--rq-a:${a};--rq-b:${b}" aria-hidden="true">${esc(name.trim().charAt(0).toUpperCase() || "?")}</span>`;
   }
 
@@ -6271,8 +6274,11 @@ Use the copy button to put it on the clipboard."
       ${broken ? check : ""}
       <div class="group">
         ${foldRuns(rows).map(({ row, times, oldest }) => {
-          const names = row.keys || [];
-          const total = row.keyCount || names.length;
+          // A row is a line of the record file as it was read, and that file is the owner's to write: a
+          // count taken from it is made a number here, never put into the page as it came. It was, and a
+          // row with markup for its count became part of this page (found in a review, 2026-12-02).
+          const names = Array.isArray(row.keys) ? row.keys : [];
+          const total = Math.max(0, Math.trunc(Number(row.keyCount)) || 0) || names.length;
           const ok = row.granted !== false;
           const said = OP_WORD[row.op];
           // The actor and the verb read first. This used to lead with twelve
@@ -6315,7 +6321,8 @@ Use the copy button to put it on the clipboard."
     return `<div class="group">
         <h3>From people you share with</h3>
         ${rows.map((row) => {
-          const names = row.keys || [];
+          // An array, or nothing: an object with a `length` of its own would put that into the page.
+          const names = Array.isArray(row.keys) ? row.keys : [];
           const ok = row.granted !== false;
           const said = OP_WORD[row.op];
           const verb = said ? (ok ? said.did : said.didnt) : (row.op || "used");

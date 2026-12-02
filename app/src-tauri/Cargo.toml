@@ -40,6 +40,12 @@ getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# The macOS pasteboard, for a copied credential (main.rs, `pasteboard`). Both are already in the build:
+# Tauri's own window code and the biometric crate use them.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -1966,12 +1966,14 @@ fn forget_reveal(token: String) -> bool {
 /// it on the row's most-used button. The value goes from the CLI to the
 /// platform clipboard inside this process.
 ///
-/// The clipboard itself is still the clipboard: every process on this machine
-/// can read it, and on macOS it goes to the user's other devices. Nothing here
-/// changes that, and it would be dishonest to imply otherwise. What changes is
-/// that pressing copy no longer also leaves an unerasable copy in the webview.
+/// The clipboard itself is still the clipboard: while the value is there, every
+/// process on this machine can read it. What changes is that pressing copy no
+/// longer also leaves an unerasable copy in the webview, and that the value is
+/// taken off again after a minute, kept on this Mac, and marked as a secret for
+/// clipboard managers (`pasteboard`, below).
 #[tauri::command(async)]
 fn copy_key(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
     use tauri_plugin_clipboard_manager::ClipboardExt;
 
     let name = name.trim();
@@ -1988,9 +1990,125 @@ fn copy_key(app: tauri::AppHandle, name: String) -> Result<(), String> {
                     Run what needs it instead:  passbook run -- <command>".into());
     }
     let value = run_secret(&["reveal", name, "--confirm", name])?;
-    app.clipboard()
-        .write_text(value.as_str())
-        .map_err(|error| format!("Could not reach the clipboard: {error}"))
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        let change = pasteboard::put(value.as_str()).ok_or("Could not reach the clipboard.")?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_SECONDS));
+            pasteboard::clear_if_unchanged(change);
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.clipboard()
+            .write_text(value.as_str())
+            .map_err(|error| format!("Could not reach the clipboard: {error}"))?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_SECONDS));
+            // Only if it is still what was put there: whatever was copied since is not this app's to clear.
+            if app.clipboard().read_text().map(|now| now == value.as_str()).unwrap_or(false) {
+                let _ = app.clipboard().clear();
+            }
+        });
+        Ok(())
+    }
+}
+
+/// How long a copied value stays on the clipboard before PassBook takes it off again.
+const CLIPBOARD_SECONDS: u64 = 60;
+
+/// The macOS pasteboard, used directly so a copied credential can be marked as one.
+///
+/// The plugin's `write_text` puts plain text there and nothing else: every clipboard manager keeps it in its
+/// history, Universal Clipboard hands it to the owner's other devices, and it stays until something else is
+/// copied. Three things change that, none of which the plugin offers:
+///
+///   * `NSPasteboardContentsCurrentHostOnly`, so it is not offered to other devices;
+///   * the `org.nspasteboard.ConcealedType` marker, the convention clipboard managers honour for passwords;
+///   * it is cleared after `CLIPBOARD_SECONDS`, if nothing else has been copied since (the change count says).
+///
+/// What this does not change: while it is there, any program running as you can read it.
+#[cfg(target_os = "macos")]
+mod pasteboard {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    const CURRENT_HOST_ONLY: usize = 1;
+
+    /// Put `value` on the general pasteboard, concealed and for this Mac only. Returns its change count.
+    pub fn put(value: &str) -> Option<isize> {
+        unsafe {
+            let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if board.is_null() {
+                return None;
+            }
+            let _: isize = msg_send![board, prepareForNewContentsWithOptions: CURRENT_HOST_ONLY];
+            let text = NSString::from_str(value);
+            let plain = NSString::from_str("public.utf8-plain-text");
+            let written: bool = msg_send![board, setString: &*text, forType: &*plain];
+            if !written {
+                return None;
+            }
+            let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+            let nothing = NSString::from_str("");
+            let _: bool = msg_send![board, setString: &*nothing, forType: &*concealed];
+            let change: isize = msg_send![board, changeCount];
+            Some(change)
+        }
+    }
+
+    /// Clear the pasteboard if it still holds what `put` left there.
+    pub fn clear_if_unchanged(change: isize) -> bool {
+        unsafe {
+            let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if board.is_null() {
+                return false;
+            }
+            let now: isize = msg_send![board, changeCount];
+            if now != change {
+                return false;
+            }
+            let _: isize = msg_send![board, clearContents];
+            true
+        }
+    }
+
+    /// Against the real pasteboard, so it replaces whatever this Mac has copied: run on request only.
+    ///   cargo test pasteboard -- --ignored
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn held(kind: &str) -> Option<String> {
+            unsafe {
+                let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+                let kind = NSString::from_str(kind);
+                let found: *mut NSString = msg_send![board, stringForType: &*kind];
+                if found.is_null() { None } else { Some((*found).to_string()) }
+            }
+        }
+
+        #[test]
+        #[ignore = "replaces this Mac's clipboard"]
+        fn a_copied_value_is_marked_secret_and_taken_off_again() {
+            let change = put("passbook-clipboard-check").expect("the pasteboard");
+            assert_eq!(held("public.utf8-plain-text").as_deref(), Some("passbook-clipboard-check"));
+            assert!(held("org.nspasteboard.ConcealedType").is_some(), "not marked as a secret");
+
+            assert!(clear_if_unchanged(change), "it was still ours and was not cleared");
+            assert_eq!(held("public.utf8-plain-text"), None);
+
+            // Something copied since is not this app's to clear.
+            let ours = put("passbook-clipboard-check").expect("the pasteboard");
+            let later = put("copied afterwards").expect("the pasteboard");
+            assert!(!clear_if_unchanged(ours));
+            assert_eq!(held("public.utf8-plain-text").as_deref(), Some("copied afterwards"));
+            assert!(clear_if_unchanged(later));
+        }
+    }
 }
 
 // ── sign-ins ───────────────────────────────────────────────────────────────

@@ -4,6 +4,45 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Six holes from a review on 2026-12-02, closed
+
+Liam, 2026-12-02: "make sure that there's no other holes by which people can get access to the keys, or the keys
+can end up in transcripts or be seen in plain text". A review of 1.10.51 found these, each a way for a program
+running as you to reach keys, or to pass as you, without you. None changes how you use PassBook.
+
+- **A password somebody adds to the vault file is not yours.** The three checks that stand for "the owner is here"
+  (an answer's password, a change to the rules, pairing a machine) unwrapped a key from `vault.json`, threw it away
+  and said yes. That file is yours to write, so a program running as you could add a password of its own, and it
+  passed all three. That undid the rules only their owner can change. The key a password, a recovery code or a
+  passkey opens now has to be the key the service is holding.
+- **A row added to the connections file is nobody's approval.** Connected apps and linked browsers are recorded in
+  `passbook-integrations.sqlite3`, and a row was believed as found: one added by hand had the service hand out
+  values, or seal a whole workspace to a stranger's key and post it wherever the row said, every fifteen minutes.
+  Each row now carries a seal made where your password produced the workspace's key, and is checked with the key
+  the service holds. A linked browser's address also has to be HivemindOS's whatever its row says, and this
+  machine's own pairing keys are never part of what a browser or a connected app is given, or may write.
+  **After this update a connected app or linked browser asks you to approve it once more**, with your password:
+  the rows made before it carry no seal.
+- **A run's token is the command's own.** The handle a command is given on its keys (`PASSBOOK_GRANT`) also came
+  back to whoever asked for the run, who could present it for twelve hours and be handed those keys in plaintext,
+  past "Allow once", a guard and sealed reads alike. It no longer comes back, and a command that prints it has
+  it filtered out like a key.
+- **A copied value leaves the clipboard again.** On a Mac it is marked as a secret for clipboard managers, kept
+  off your other devices, and cleared after a minute if nothing else was copied since. Elsewhere it is cleared
+  after a minute. While it is there, any program running as you can still read it.
+- **The Activity page makes a count a number.** It put a row's key count into the page as it came from the record
+  file, so a row carrying markup for its count became part of the page, one click from "open every key for a
+  week". And an agent calling itself `constructor` could stop every request card from drawing.
+- **The record is checked before it is signed.** PassBook's service signed whatever the access record had become
+  when it added a row, so a record rewritten while the vault was open then checked as intact. It now looks first:
+  its own last row has to be where it left it, with everything since chained onto it. If not, it writes that into
+  the record, ahead of the row it was adding. Rows other programs add are ordinary and raise nothing.
+
+Not closed by this, and waiting on a decision: an agent can still approve its own request by leaving its session's
+ancestry, a program running as you can still fetch the vault's key from the keychain where "trust this device" is
+on, a command given a key still holds it, `passbook services attach --command` still needs nobody's approval, and
+two machines running an older or unpaired collector still hand out their keys.
+
 ## [1.10.51] — 2026-12-02
 
 ### Allowing an agent for a month settles its other requests

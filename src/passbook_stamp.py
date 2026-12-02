@@ -380,32 +380,57 @@ def stamp(
     path = proof_path(root)
     archived = None
     with _FileLock(path.with_suffix(path.suffix + ".lock")):
+        # Before this process vouches for a new head: is the row it last vouched for still where it left it,
+        # with everything since chained onto it? Asked first, of the file as it is now.
+        changed = _changed_since_vouched(path, root)
         previous = _previous_hash(path)
         try:
             archived = _archive_if_large(path, at_bytes=ARCHIVE_AT_BYTES)
         except OSError:
             pass  # a ledger that cannot be archived is still written to
-        row: dict[str, Any] = {
-            "kind": PROOF_KIND,
-            "specVersion": SPEC_VERSION,
-            "at": _now(),
-            "op": operation,
-            "granted": bool(granted),
-            "app": str(app).strip() or "unknown",
-            "keys": names,
-            "keyCount": len(names),
-            "machine": _machine(),
-            **({"workspace": workspace} if workspace else {}),
-            **({"actorDid": actor_did} if actor_did else {}),
-            **({"reason": str(reason)[:200]} if reason else {}),
-            **({"previousProofHash": previous} if previous else {}),
-        }
-        row["proofHash"] = proof_sha256(canonical_json(row))
-        line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+
+        def make(op_: str, app_: str, names_: list[str], granted_: bool, reason_: str, before: str | None) -> dict[str, Any]:
+            made: dict[str, Any] = {
+                "kind": PROOF_KIND,
+                "specVersion": SPEC_VERSION,
+                "at": _now(),
+                "op": op_,
+                "granted": bool(granted_),
+                "app": str(app_).strip() or "unknown",
+                "keys": names_,
+                "keyCount": len(names_),
+                "machine": _machine(),
+                **({"workspace": workspace} if workspace else {}),
+                **({"actorDid": actor_did} if actor_did else {}),
+                **({"reason": str(reason_)[:200]} if reason_ else {}),
+                **({"previousProofHash": before} if before else {}),
+            }
+            made["proofHash"] = proof_sha256(canonical_json(made))
+            return made
+
+        rows = []
+        if changed:
+            # Written into the record itself, ahead of the row that was asked for, so that the head about to be
+            # signed says what was found. It used to sign whatever the file had become, and a record rewritten
+            # while the vault was open then checked as intact (found in a review, 2026-12-02).
+            rows.append(make("denied", "passbook-record", ["*"], False,
+                             f"the access record was changed outside PassBook: {changed}", previous))
+            previous = rows[-1]["proofHash"]
+        row = make(operation, app, names, granted, reason, previous)
+        rows.append(row)
+        try:
+            at = path.stat().st_size
+        except OSError:
+            at = 0
+        lines = [json.dumps(each, ensure_ascii=False, separators=(",", ":")) + "\n" for each in rows]
+        # Where the asked-for row begins, in bytes: past whatever was there and the note written ahead of it.
+        at += sum(len(line.encode("utf-8")) for line in lines[:-1])
         with open(path, "a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
+            stream.write("".join(lines))
         _tighten(path)
         _vouch(path, row["proofHash"])
+        if _HEAD_WRITTEN.get(str(path)) == row["proofHash"]:
+            _HEAD_AT[str(path)] = at
     if archived is not None:
         try:
             _pack_and_prune(path, kept=ARCHIVES_KEPT)
@@ -731,6 +756,8 @@ HEAD_FILENAME = "access-head.json"
 _HEAD_SIGNER: Callable[[str], str] | None = None
 # The newest head this process wrote, by ledger path: what a swapped-in older head is compared against.
 _HEAD_WRITTEN: dict[str, str] = {}
+# Where in the file that row begins, so the next write can look at it without reading the whole record.
+_HEAD_AT: dict[str, int] = {}
 
 
 def set_head_signer(signer: Callable[[str], str] | None) -> None:
@@ -739,6 +766,39 @@ def set_head_signer(signer: Callable[[str], str] | None) -> None:
     _HEAD_SIGNER = signer
     if signer is None:
         _HEAD_WRITTEN.clear()
+        _HEAD_AT.clear()
+
+
+def _changed_since_vouched(path: Path, root: Path | None) -> str:
+    """What is wrong with the record since this process last vouched for it, in words. Empty when nothing is.
+
+    Other programs append rows of their own, so the tail moving on is ordinary. What is not: the row this
+    process last vouched for gone from where it was written, or a row after it that does not chain. The usual
+    case costs one seek and the rows added since. When the file has moved (an archive, or a rewrite) the whole
+    record is checked instead, which is what `verify_head` does.
+    """
+    remembered = _HEAD_WRITTEN.get(str(path))
+    if _HEAD_SIGNER is None or not remembered:
+        return ""
+    at = _HEAD_AT.get(str(path))
+    try:
+        if at is not None and path.stat().st_size > at:
+            with path.open("rb") as handle:
+                handle.seek(at)
+                lines = [line for line in handle.read().decode("utf-8", "replace").split("\n") if line.strip()]
+            first = json.loads(lines[0]) if lines else {}
+            if first.get("proofHash") == remembered and recompute_proof_hash(first) == remembered:
+                expected = remembered
+                for line in lines[1:]:
+                    row = json.loads(line)
+                    if row.get("previousProofHash") != expected or recompute_proof_hash(row) != row.get("proofHash"):
+                        return "a row added since PassBook's last one does not chain onto it"
+                    expected = row["proofHash"]
+                return ""
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    found = verify_head(root=root)
+    return str(found.get("detail") or "it failed its check") if found.get("state") == "altered" else ""
 
 
 def head_path(root: Path | None = None) -> Path:

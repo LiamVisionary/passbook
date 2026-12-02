@@ -1072,11 +1072,12 @@ def _value_for_push(key: str, app: str, *, rerun: bool = True,
                                    keys=[key, *also], guarded=guarded)
         if again is not None:
             return "", again
-    if guarded:
-        # Here inside the broker's run, or with no broker: the guard kept the key from this command. The repair
-        # allows this one command exactly (a wildcard such as "* push KEY" would also allow `sh -c '…' push KEY`).
-        return "", _fail(f"{key} is guarded: PassBook gives it only to the commands you allowed, "
-                         "and this push is not one of them.",
+    # Inside the broker's run without the key, the broker withheld it: its guard, in practice (a key the policy
+    # refuses is refused above, before the run), and that run may not see the guards at all (2026-12-02, Liam's Mac).
+    # The repair allows this one command exactly (a wildcard such as "* push KEY" would also allow `sh -c '…' push KEY`).
+    if guarded or os.environ.get("PASSBOOK_GRANT"):
+        return "", _fail(f"{key} is guarded: PassBook's broker gives it only to the commands you allowed, "
+                         "and did not hand it to this push.",
                          f"Allow this push:  passbook guard {key} --into {shlex.quote(' '.join([*_self_command(), *sys.argv[1:]]))}")
     return "", _fail(f"{key} is in this store, but encrypted and the vault is shut.",
                      "Sign in to push it:  passbook signin")

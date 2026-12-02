@@ -216,22 +216,74 @@ fn origin_of(site: &str) -> String {
     String::new()
 }
 
+/// What is left of a link once the scheme is gone: `add?key=K` from
+/// `passbook://add?key=K`, and nothing at all from `passbook://`.
+///
+/// `passbook://add?x` and `passbook:add?x` both land here; the leading slashes
+/// of the first are dropped with the scheme.
+fn after_scheme(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("passbook://")
+        .or_else(|| url.strip_prefix("passbook:"))?;
+    Some(rest.trim_start_matches('/'))
+}
+
+/// A link that says nothing but "PassBook": `passbook://`, `passbook:`,
+/// `passbook:///`.
+///
+/// It is what `open passbook://` sends, and what another app opens when all it
+/// wants is this window. There is no action to refuse and nothing to ask, so
+/// it is not an error. A link that carries a query or a fragment and still no
+/// action is not this: something was meant by it, and `parse` says it could
+/// not be read rather than have it pass for a plain open.
+pub fn names_no_action(url: &str) -> bool {
+    after_scheme(url).is_some_and(str::is_empty)
+}
+
+/// What a link nothing else claimed turns out to be.
+///
+/// The window is told about the last two and about nothing else, so a link
+/// that only opens PassBook cannot leave a request or a notice behind: there
+/// is nothing in `Open` to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    /// Names no action. Bring the window forward and do nothing more.
+    Open,
+    /// `passbook://add?…`, reduced to something a person can read.
+    Add(Ask),
+    /// Anything else, with the sentence the window shows.
+    Refused(String),
+}
+
+/// Sort a link into what the app should do about it.
+///
+/// Pure for the same reason `parse` is: the decision can be tested without a
+/// window to bring forward.
+pub fn read(url: &str, id: &str) -> Link {
+    if names_no_action(url) {
+        return Link::Open;
+    }
+    match parse(url, id) {
+        Ok(ask) => Link::Add(ask),
+        Err(reason) => Link::Refused(reason),
+    }
+}
+
 /// Read `passbook://add?…` into something showable, or explain why not.
 ///
 /// `id` is supplied rather than generated so this stays a pure function and
 /// the tests can name the request they are checking.
 pub fn parse(url: &str, id: &str) -> Result<Ask, String> {
-    let rest = url
-        .strip_prefix("passbook://")
-        .or_else(|| url.strip_prefix("passbook:"))
-        .ok_or("That link is not a PassBook link.")?;
-    // `passbook://add?x` and `passbook:add?x` both land here; the leading
-    // slashes of the first are already gone.
-    let rest = rest.trim_start_matches('/');
+    let rest = after_scheme(url).ok_or("That link is not a PassBook link.")?;
     let (action, query) = match rest.split_once('?') {
         Some((action, query)) => (action, query),
         None => (rest, ""),
     };
+    if action.is_empty() {
+        // This used to fall through to the sentence below with nothing to put
+        // in it: "PassBook does not know how to ."
+        return Err("That link does not say what PassBook should do.".into());
+    }
     if action.trim_end_matches('/') != "add" {
         return Err(format!("PassBook does not know how to {action}."));
     }
@@ -475,6 +527,72 @@ mod tests {
     fn other_actions_are_refused() {
         assert!(ask("passbook://reveal?key=SECRET").is_err());
         assert!(ask("https://example.com/add?key=K").is_err());
+    }
+
+    #[test]
+    fn a_link_that_names_no_action_opens_passbook_and_nothing_else() {
+        // HivemindOS opened a bare `passbook://` to "open PassBook", and so
+        // does anyone who types `open passbook://`. It was refused with
+        // "PassBook does not know how to ." and the window stayed where it
+        // was. A link with no action is somebody asking for the window.
+        for bare in ["passbook://", "passbook:", "passbook:///", "passbook:/"] {
+            assert!(names_no_action(bare), "{bare} should name no action");
+            // `Open` carries nothing, so there is no request to leave pending
+            // and no sentence to show.
+            assert_eq!(read(bare, "test"), Link::Open, "{bare}");
+        }
+    }
+
+    #[test]
+    fn an_action_passbook_does_not_know_is_still_refused() {
+        for unknown in ["passbook://nonsense", "passbook:nonsense", "passbook://reveal?key=SECRET",
+                        "passbook://open", "passbook://nonsense/"] {
+            assert!(!names_no_action(unknown), "{unknown} names an action");
+            match read(unknown, "test") {
+                Link::Refused(reason) => {
+                    assert!(reason.starts_with("PassBook does not know how to "), "{unknown}: {reason}");
+                }
+                other => panic!("{unknown} was not refused: {other:?}"),
+            }
+        }
+        // Word for word what it said before bare links were let through.
+        assert_eq!(read("passbook://nonsense", "test"),
+                   Link::Refused("PassBook does not know how to nonsense.".into()));
+    }
+
+    #[test]
+    fn only_a_passbook_link_can_open_passbook() {
+        for other in ["", "https://example.com/", "passbook", "notpassbook://", " passbook://",
+                      "PASSBOOK-EVIL://"] {
+            assert!(!names_no_action(other), "{other:?} was read as a bare PassBook link");
+            assert!(matches!(read(other, "test"), Link::Refused(_)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_query_with_no_action_is_refused_in_a_whole_sentence() {
+        // Not a plain open: it carries something, so something was meant, and
+        // saying so beats bringing the window forward as if nothing was wrong.
+        for odd in ["passbook://?key=OPENAI_API_KEY", "passbook:?x=1", "passbook:///?"] {
+            assert!(!names_no_action(odd), "{odd}");
+            assert_eq!(read(odd, "test"),
+                       Link::Refused("That link does not say what PassBook should do.".into()), "{odd}");
+        }
+        assert!(!names_no_action("passbook://#top"));
+        assert!(matches!(read("passbook://#top", "test"), Link::Refused(_)));
+    }
+
+    #[test]
+    fn an_add_link_still_becomes_a_request() {
+        match read("passbook://add?key=OPENAI_API_KEY", "test") {
+            Link::Add(got) => {
+                assert_eq!(got.id, "test");
+                assert_eq!(got.keys[0].name, "OPENAI_API_KEY");
+            }
+            other => panic!("an add link was not read as one: {other:?}"),
+        }
+        assert_eq!(read("passbook://add?app=Nobody", "test"),
+                   Link::Refused("That link did not name any keys PassBook could add.".into()));
     }
 
     #[test]

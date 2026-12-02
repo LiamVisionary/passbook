@@ -4,6 +4,25 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A link that only says `passbook://` brings the window forward
+
+HivemindOS opened a bare `passbook://` in three places to "open PassBook", and anyone who types
+`open passbook://` sends the same thing. The app read it as an action with no name and refused it: a notice in
+the window saying "PassBook does not know how to .", and a minimised window left minimised.
+
+- **`passbook://`, `passbook:` and `passbook:///` now mean "show me PassBook".** The window is restored if it
+  was minimised, shown and focused. Nothing is asked, nothing is left waiting and no notice is shown.
+- **Every other refusal is as it was.** `passbook://nonsense` is still refused with the same sentence. A link
+  with a query and no action (`passbook://?key=K`) is still refused, now in a whole sentence: "That link does not
+  say what PassBook should do."
+
+HivemindOS stopped sending the bare link on 2026-12-02, but installed copies keep sending it until their next
+update, which is why this is fixed here as well.
+
+Checked on the installed 1.10.51 app: a bare link opened in the background left its window where it was, behind
+other apps' windows. Not checked: the fixed app on a screen. The reading of the link is covered by tests; the three
+window calls are the same ones the other links have always made.
+
 ## [1.10.54] — 2026-12-02
 
 ### The key Touch ID opens the vault with is kept by the app, not where any program can fetch it

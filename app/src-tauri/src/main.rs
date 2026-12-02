@@ -4535,8 +4535,18 @@ fn remember_ask(app: &tauri::AppHandle, url: &str) {
     // arrived afterwards.
     let id = format!("{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    match ask::parse(url, &id) {
-        Ok(parsed) => {
+    match ask::read(url, &id) {
+        // `passbook://` and nothing after it: somebody opened PassBook by its
+        // link, which is how another app says "show me that window". It used
+        // to be refused as an action with no name, with a notice in a window
+        // that then stayed minimised. On a cold start there is no window yet
+        // and nothing to do: the start itself makes one and shows it.
+        ask::Link::Open => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus();
+            }
+        }
+        ask::Link::Add(parsed) => {
             if let Ok(mut slot) = pending().lock() {
                 *slot = Some(parsed);
             }
@@ -4550,7 +4560,7 @@ fn remember_ask(app: &tauri::AppHandle, url: &str) {
                 let _ = window.set_focus();
             }
         }
-        Err(reason) => {
+        ask::Link::Refused(reason) => {
             let _ = app.emit("passbook://ask-refused", reason);
         }
     }

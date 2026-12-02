@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Pushing a guarded key says what is in the way
+
+- **`passbook push` of a guarded key no longer says the vault is shut.** A guarded key is left out of a plain read
+  whatever the reads mode, so `push` could not read it, never asked the broker for it, and told an owner who was
+  signed in "encrypted and the vault is shut. Sign in to push it" (2026-12-02, a Cloudflare release token pushed
+  to a GitHub environment). Now a push of a guarded key goes through the broker, as `balances` does, and the guard
+  decides: pushed if this command is one its owner allowed, refused otherwise with the exact
+  `passbook guard KEY --into '…'` line that allows this one push and nothing wider.
+
 ## [1.10.52] — 2026-12-02
 
 ### Six holes from a review on 2026-12-02, closed

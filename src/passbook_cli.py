@@ -1063,13 +1063,33 @@ def _value_for_push(key: str, app: str, *, rerun: bool = True,
     refused = _refusals([key], app)
     if key in refused:
         return "", _fail(f"Refused: {key} — {refused[key]}")
+    # A guarded key is left out of a plain read whatever the reads mode, and is handed only to a process the
+    # broker starts for a command its owner allowed (as `balances` reads one). Without saying so, a push of a
+    # guarded key on an open, signed-in store answered "the vault is shut" — the wrong state and the wrong repair.
+    guarded = key in _guarded_keys([key])
     if rerun and not os.environ.get("PASSBOOK_GRANT"):
         again = _rerun_under_grant(app, f"push {key} to the services that hold it",
-                                   keys=[key, *also])
+                                   keys=[key, *also], guarded=guarded)
         if again is not None:
             return "", again
+    if guarded:
+        # Here inside the broker's run, or with no broker: the guard kept the key from this command. The repair
+        # allows this one command exactly (a wildcard such as "* push KEY" would also allow `sh -c '…' push KEY`).
+        return "", _fail(f"{key} is guarded: PassBook gives it only to the commands you allowed, "
+                         "and this push is not one of them.",
+                         f"Allow this push:  passbook guard {key} --into {shlex.quote(' '.join([*_self_command(), *sys.argv[1:]]))}")
     return "", _fail(f"{key} is in this store, but encrypted and the vault is shut.",
                      "Sign in to push it:  passbook signin")
+
+
+def _guarded_keys(keys: Iterable[str]) -> set[str]:
+    """Which of these keys have a guard (`passbook guard KEY --into …`)."""
+    try:
+        import passbook_access as access
+        import passbook_grant
+    except ImportError:
+        return set()
+    return set(passbook_grant.guarded(access.read_policy())).intersection(keys)
 
 
 def _record_sinks(sinks, places=(), *, quiet: bool = False) -> None:
@@ -3228,17 +3248,8 @@ def _rerun_under_grant(app: str, reason: str, keys: Iterable[str] | None = None,
         return _fail(f"{app} needs the broker to open encrypted values, and none is running.",
                      "Start one:  passbook broker start")
 
-    # The shim we were invoked as, when it is one we can execute again;
-    # otherwise the module, which works when PassBook is running as a library
-    # or from `python -c` and `sys.argv[0]` is not a program at all.
-    argv0 = sys.argv[0] if sys.argv[0] and os.access(sys.argv[0], os.X_OK) else ""
-    if argv0.endswith(".py"):
-        # The module file itself, run from a checkout: executable, but with no
-        # interpreter line, so exec'ing it fails as "Exec format error".
-        command = [sys.executable, argv0, *sys.argv[1:]]
-    else:
-        command = ([argv0, *sys.argv[1:]] if argv0
-                   else [sys.executable, "-m", "passbook_cli", *sys.argv[1:]])
+    # This exact command again (a guard pattern names it the same way: `_value_for_push`).
+    command = [*_self_command(), *sys.argv[1:]]
     answer = passbook_broker.spawn_streaming(
         command, list(keys) if keys is not None else passbook.key_names(), app=app,
         reason=reason, project=passbook.project())

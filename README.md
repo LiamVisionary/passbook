@@ -244,7 +244,7 @@ The store is encrypted. Something has to open it, and there are three ways.
 | | Where it works | What it is |
 |---|---|---|
 | **Password** | everywhere | `hashlib.scrypt` over the password you chose |
-| **Touch ID** | the desktop app, on a Mac with biometrics | LocalAuthentication, in front of the device factor |
+| **Touch ID** | the desktop app, on a Mac with biometrics | LocalAuthentication, in front of a key only the app may read |
 | **Passkey** | a browser | a WebAuthn PRF secret |
 
 Be exact about the last two, because the difference is not obvious and it cost
@@ -259,8 +259,22 @@ desktop app does not offer passkey enrolment. A passkey made in a browser opens
 the same vault.
 
 **Touch ID is what the desktop app offers instead.** It is LocalAuthentication,
-the native API, in front of the device factor PassBook already had. It needs no
+the native API, in front of a device key the app makes and keeps. It needs no
 domain, no browser and no entitlement.
+
+The key sits in a login-keychain item the signed app created, so macOS hands it
+to that app and asks for your Mac password before handing it to anything else.
+`security find-generic-password` does not print it and `passbook signin --device`
+from another program opens nothing. It used to be in the keystore, put there by
+the command line, where any program running as you could fetch it; a Mac set up
+that way is moved over when the app next starts. Two limits: the key is not bound
+to your fingerprint (that needs a keychain a Developer ID app cannot reach
+without a provisioning profile), so the prompt is the app's own, and another
+program can delete the item, which costs you one typed password.
+
+"Open at restart" in the app works the same way on a Mac. A login agent starts
+PassBook, which opens the vault with that key and leaves. The cost is an open
+vault with nobody asked; no key goes where another program can read it.
 
 ```bash
 passbook signin              # opens the vault, starts the broker if none is running
@@ -366,10 +380,12 @@ re-encrypt your values.
 Everything in the critical path is `hashlib` and AES-GCM. No Keychain, no DPAPI,
 no libsecret. So the vault opens the same way on macOS, Windows and Linux.
 
-The OS keystore is the exception, and it is opt-in. It hands the opening key to
-anything running as your account, which is the exact property the rest of this
-removes. Touch ID puts a person in front of it for the window, and that is a
-lock on the window rather than on the key.
+The OS keystore is the exception, and it is opt-in: `passbook profile
+trust-device` and `passbook vault --stay-open on`, for a machine with nobody at
+it. It hands the opening key to anything running as your account, which is the
+exact property the rest of this removes. The desktop app on a Mac does not use
+it: Touch ID and "open at restart" there rest on a key only the app may read
+(above).
 
 ### What it leaves readable
 
@@ -2035,6 +2051,7 @@ are the sort of promise that erodes one convenience at a time.
 | `bin/passbook` | the command line |
 | `app/` | the desktop app, which holds no logic of its own |
 | `app/src-tauri/biometric/` | Touch ID, behind a small safe API |
+| `app/src-tauri/src/keychain.rs` | the device key the app keeps, in a keychain item only it may read |
 | `docs/AGENT_PROMPT.md` | paste into a coding agent to put a project on PassBook |
 
 ### PassBook and the hive env

@@ -72,7 +72,7 @@ REFUSAL = ("PassBook did not send this to the background service, because the on
            "the one this app runs.")
 
 # A request carrying any of these is a secret travelling to the service.
-SECRET_FIELDS = ("password", "recovery", "prf_secret", "values", "ticket", "new_password")
+SECRET_FIELDS = ("password", "recovery", "prf_secret", "values", "ticket", "new_password", "device_key")
 
 SERVE_ARGS = ("-m", "passbook_broker", "--serve")
 _SET = {"PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}

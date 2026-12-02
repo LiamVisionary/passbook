@@ -344,7 +344,7 @@ as the device factor.</p>
 <img class="shot" src="app-signin.png" alt="The sign-in screen offering a password, a passkey, or Touch ID">
 <pre><code>passbook signin                    # password
 passbook signin --passkey ID       # passkey, PRF secret on stdin
-passbook signin --device           # this machine's device factor
+passbook signin --device           # a device key in the OS keystore (headless machines)
 passbook signin --for 8h           # how long to stay open
 passbook signout</code></pre>
 <p>A sign-in is held by the broker, not by your shell. It survives the terminal

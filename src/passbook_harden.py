@@ -636,34 +636,88 @@ def vault_agent_plist(program: Path, *, label: str = VAULT_AGENT_LABEL) -> dict[
     }
 
 
+APP_OPENS = "--open-vault"
+
+
+def app_vault_agent_plist(program: Path, *, label: str = VAULT_AGENT_LABEL) -> dict[str, Any]:
+    """The agent that has the PassBook app open the vault when its owner logs in.
+
+    The app keeps the opening key in a keychain item only it may read, so it is the app that opens the vault,
+    once, and leaves. Nothing here is kept running: the service is started by the sign-in like any other.
+    """
+    return {
+        "Label": label,
+        "ProgramArguments": [str(program), APP_OPENS],
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "LimitLoadToSessionType": "Aqua",
+    }
+
+
+def _agent_kind(plist: Path) -> str:
+    """Which thing the login agent runs: the PassBook app ("app"), the service ("service"), or none ("")."""
+    if not plist.exists():
+        return ""
+    try:
+        import plistlib
+
+        with plist.open("rb") as handle:
+            arguments = plistlib.load(handle).get("ProgramArguments") or []
+    except Exception:  # noqa: BLE001 — an agent nobody can read is still an agent that runs
+        return "service"
+    return "app" if APP_OPENS in [str(a) for a in arguments] else "service"
+
+
 def stay_open_state(*, plist: Path | None = None) -> dict[str, Any]:
     """Whether this machine opens its own vault after a reboot, and how.
 
     Reports the two halves separately because they fail separately, and a
     machine with one and not the other is the confusing case worth naming.
+
+    A device factor's key is kept in one of two places and they are not alike: this machine's keystore, where
+    any program running as the owner can fetch it, or a keychain item only the PassBook app may read
+    (passbook_vault, "a device key the PassBook app holds"). `key_in_keystore` is the first.
     """
     plist = Path(plist) if plist else USER_VAULT_AGENT
-    factor = False
+    in_keystore = in_app = False
     try:
         import passbook_vault
 
         vault = passbook_vault.read_vault()
         for profile in vault.get("profiles", []):
-            if any(f.get("kind") == "device" for f in profile.get("factors", [])):
-                factor = True
+            for found in profile.get("factors", []):
+                if found.get("kind") != "device":
+                    continue
+                if (found.get("params") or {}).get("holder") == "app":
+                    in_app = True
+                else:
+                    in_keystore = True
     except Exception:  # noqa: BLE001 — no vault installed is a normal machine
         pass
-    agent = plist.exists()
+    factor = in_keystore or in_app
+    kind = _agent_kind(plist)
+    agent = bool(kind)
+    on = (kind == "app" and in_app) or (kind == "service" and in_keystore)
     return {
-        "on": factor and agent,
+        "on": on,
         "device_factor": factor,
         "boot_agent": agent,
+        "key_in_keystore": in_keystore,
+        "key_in_app": in_app,
+        "agent": kind,
         "plist": str(plist),
         "why": (
-            "a reboot opens the vault by itself" if factor and agent else
+            "PassBook opens the vault when you log in to this Mac; the key is in a keychain item only "
+            "the PassBook app may read" if on and kind == "app" else
+            "a reboot opens the vault by itself; the opening key is in this machine's keystore, where "
+            "anything running as you can fetch it" if on else
+            "a login agent is installed, but the key it would use is kept somewhere else, so a reboot "
+            "still needs a person" if agent and factor else
             "a device factor exists but nothing runs it at boot, so a reboot "
             "still needs a person — and the keystore still holds material "
-            "anything running as you can fetch" if factor and not agent else
+            "anything running as you can fetch" if in_keystore and not agent else
+            "this Mac opens the vault with Touch ID in PassBook; a reboot still needs a person"
+            if in_app and not agent else
             "an agent is installed but there is no device factor for it to use"
             if agent and not factor else
             "a reboot leaves the vault shut until you sign in"

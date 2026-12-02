@@ -3880,26 +3880,48 @@ Use the copy button to put it on the clipboard."
    *  the answer lived only in `passbook vault --stay-open`, which you have to
    *  already know about to look for.
    *
-   *  The warning is not decoration. Turning this on puts the opening key in the
-   *  OS keystore, where anything running as you can fetch it with no password
-   *  and no prompt, which includes every agent. That sentence is the CLI's own
-   *  and it comes across intact rather than being softened into a switch label.
+   *  There are two ways it can be on, and the block says which, because they cost
+   *  different things. On a Mac the app does it: a login agent starts PassBook,
+   *  which opens the vault with a key in a keychain item only the app may read.
+   *  The cost is an open vault with nobody asked; the key itself stays put.
+   *  The other way, the command line's and the only one off a Mac, puts the
+   *  opening key in the OS keystore, where anything running as you can fetch it
+   *  with no password and no prompt, which includes every agent. Neither is
+   *  softened into a switch label.
    */
+  const ON_MAC = /Mac/.test(navigator.platform || "");
   function stayOpenBlock() {
     const s = vault?.stay_open;
     if (!s || typeof s.on !== "boolean") return "";   // not installed here
-    const halves = `<div class="sub">device factor: ${s.device_factor ? "yes" : "no"}
-      \u00b7 starts at login: ${s.boot_agent ? "yes" : "no"}</div>`;
+    const kept = !s.device_factor ? "none" : s.key_in_keystore ? "in the keystore" : "kept by PassBook";
+    const halves = `<div class="sub">device key: ${kept}
+      · starts at login: ${s.boot_agent ? "yes" : "no"}</div>`;
 
+    if (s.on && s.agent === "app") {
+      return `
+        <div class="group">
+          <div class="row"><span class="statustile warn">${icon("unlock")}</span>
+          <div class="grow"><strong>A restart opens the vault by itself</strong> —
+            PassBook opens it when you log in to this Mac, with nobody asked. The key
+            is in a keychain item only the PassBook app may read, so no other program
+            can take it. What it costs: after a restart an agent on this Mac finds
+            the vault open, the same as if you had unlocked it.
+            ${halves}</div>
+          <button class="act" data-stayopen="off" ${busy ? "disabled" : ""}>
+            Require sign-in</button></div>
+        </div>`;
+    }
     if (s.on) {
       return `
         <div class="group">
           <div class="row"><span class="statustile warn">${icon("unlock")}</span>
-          <div class="grow"><strong>A restart opens the vault by itself</strong> \u2014
+          <div class="grow"><strong>A restart opens the vault by itself</strong> —
             jobs that start at boot keep working with nobody present. The cost:
             the opening key sits in this Mac's keystore, and any program running
-            as you can fetch it \u2014 no password, no prompt. An agent on this
+            as you can fetch it — no password, no prompt. An agent on this
             machine can open your vault.
+            ${ON_MAC ? `Turn this off and on again here to move the key into PassBook,
+              where no other program can fetch it.` : ""}
             ${halves}</div>
           <button class="act" data-stayopen="off" ${busy ? "disabled" : ""}>
             Require sign-in</button></div>
@@ -3908,7 +3930,7 @@ Use the copy button to put it on the clipboard."
     return `
       <div class="group">
         <div class="row"><span class="statustile good">${icon("lock")}</span>
-        <div class="grow"><strong>A restart leaves the vault shut</strong> \u2014 you sign
+        <div class="grow"><strong>A restart leaves the vault shut</strong> — you sign
           in once afterwards. Until you do, apps get no credentials and adding a
           key is refused.
           ${halves}</div></div>
@@ -3917,11 +3939,20 @@ Use the copy button to put it on the clipboard."
           <button class="act" data-stayopen="on" ${busy || asking?.id === "stayopen-on" ? "disabled" : ""}>
             ${icon("unlock")} Open at restart</button>
         </div>
-        ${confirmStrip("stayopen-on", `Let this Mac open the vault after a restart? The opening key goes
+        ${confirmStrip("stayopen-on", ON_MAC
+          ? `Let this Mac open the vault after a restart? PassBook opens it when you log in, with
+          nobody asked and no password typed. The key stays in a keychain item only the PassBook app
+          may read, not the keystore. Every agent on this machine finds the vault open afterwards.`
+          : `Let this machine open the vault after a restart? The opening key goes
           into the keystore, where any program running as you can fetch it with no password and no
           prompt. That includes every agent on this machine.`, "Open at restart")}
-        ${aside(`<p>Opening it automatically would put the key in this Mac's keystore, where
-          any program running as you can fetch it \u2014 no password, no prompt. That
+        ${aside(ON_MAC
+          ? `<p>PassBook would open the vault when you log in, with nobody asked. The key
+          stays in a keychain item only the PassBook app may read, so no other program can
+          take it, but after a restart every agent on this Mac finds the vault open. What
+          it buys is jobs that start at login without you.</p>`
+          : `<p>Opening it automatically would put the key in this machine's keystore, where
+          any program running as you can fetch it — no password, no prompt. That
           includes every agent on this machine. What it buys is jobs that start at boot
           without you.</p>`, "What opening at restart costs")}
       </div>`;
@@ -6788,9 +6819,10 @@ Use the copy button to put it on the clipboard."
           machine.</p>
           <button class="gprimary" data-gtrust="1" ${gateView.busy ? "disabled" : ""}>
             ${icon("person")} ${gateView.busy ? "Waiting for you…" : `Use ${esc(biometry.label)}`}</button>
-          ${aside(`<p>This is a lock on the window, not on the key. Anything already running
-            as you can open the vault without being asked \u2014 it stops somebody at your
-            keyboard, which is what it is for.</p>`, "What this protects")}
+          ${aside(`<p>PassBook makes a key for this Mac and keeps it in a keychain item only
+            the PassBook app may read. Another program that asks the keychain for it is
+            asked for your Mac password first. Your vault password still opens the vault
+            anywhere.</p>`, "Where the key is kept")}
           <button class="gsecondary" data-gskip="1">Not now</button>`
         : passkeysPossible() ? `
           <p class="glede" style="text-align:left;margin:0">Signed in. Add a passkey so next
@@ -6985,7 +7017,8 @@ Use the copy button to put it on the clipboard."
     gate.querySelectorAll("[data-gtrust]").forEach((b) => b.onclick = async () => {
       gateView.busy = true; gateView.error = ""; paintGate();
       try {
-        vault = await invoke("vault_trust_device", { password: gateView.password || "" });
+        vault = await invoke("vault_trust_device", { password: gateView.password || "",
+                                                     workspace: gateView.chosen?.id ?? "" });
         state = await invoke("state");
         await afterSignIn();
         paintGate(); paint();
@@ -8224,7 +8257,7 @@ Use the copy button to put it on the clipboard."
       if (wanted === "on") {
         password = document.getElementById("so-pw")?.value || "";
         if (!password) {
-          notice = "Type the vault password first. It is needed once, to wrap the key for the keystore.";
+          notice = "Type the vault password first. It is needed once, to wrap the key.";
           paint();
           document.getElementById("so-pw")?.focus();
           return;

@@ -1602,8 +1602,17 @@ def _signin(payload: Mapping[str, Any], root: Path | None,
             factor = "passkey"
         elif payload.get("device"):
             selected_factor = str(payload.get("device_factor") or "")
+            # A key the PassBook app keeps arrives with the request, from the app, for this one opening
+            # (passbook_vault, "a device key the PassBook app holds"). With none, only a key in this machine's
+            # keystore can open anything.
+            supplied = str(payload.get("device_key") or "")
+            try:
+                handed = base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4)) if supplied else b""
+            except ValueError:
+                handed = b"\x00"
             dek = passbook_vault.unlock_with_device(profile, root=vault_root,
-                    **({"factor_id": selected_factor} if selected_factor else {}))
+                    **({"factor_id": selected_factor} if selected_factor else {}),
+                    **({"key": handed} if supplied else {}))
             factor = "device"
         elif payload.get("recovery"):
             dek = passbook_vault.unlock_with_recovery(profile, str(payload["recovery"]),
@@ -4473,6 +4482,8 @@ def signin(
     credential_id: str = "",
     prf_secret: bytes = b"",
     device: bool = False,
+    device_factor: str = "",
+    device_key: str = "",
     duration: str = "",
     workspace: str = "",
     app: str = "passbook",
@@ -4499,6 +4510,10 @@ def signin(
         payload["credential_id"] = credential_id
     elif device:
         payload["device"] = True
+        if device_factor:
+            payload["device_factor"] = device_factor
+        if device_key:
+            payload["device_key"] = device_key
     answer = _ask(payload, root=root, timeout=30.0)
     if answer is None:
         return {"ok": False, "error": "no broker is running to sign in to"}

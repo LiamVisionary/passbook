@@ -4,6 +4,41 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### The key Touch ID opens the vault with is kept by the app, not where any program can fetch it
+
+Liam, 2026-12-02: "The vault key can be fetched from the keychain. Try to devise a solution for that too."
+
+It could. Touch ID in the window rested on a device key the command line had put in the login keychain with
+`/usr/bin/security`. An item made that way trusts `security`, so `security find-generic-password -w` printed the
+key for any program running as you, with no prompt, and with it and the vault file every credential opened
+without the password. `passbook signin --device` did the same in one step. The prompt was a lock on the window.
+
+- **The app makes the key and keeps it.** It is in a login-keychain item the signed PassBook app created, which
+  macOS hands to that app and to nothing else without asking for your Mac password. The command line never
+  stores it and never looks for it: the app hands it over on stdin for one sign-in, to its own copy of the
+  command line and from there to its own service, and to no other program even if one is installed in its place.
+- **A Mac set up before is moved over without asking you anything.** When the app starts, or at your next Touch
+  ID sign-in, a new key is made, the vault is wrapped under it, and the old key is removed from the vault file and
+  forgotten from the keystore. Nothing to type. If the move cannot be made, the vault opens the old way and the
+  move is tried again next time.
+- **`passbook signin --device` from another program opens nothing** on a Mac moved over: it is told the key is
+  kept by the PassBook app. HivemindOS's "unlock PassBook" used that command, so it now shows that message until
+  it is changed to open PassBook's window instead.
+- **"Open at restart" in the app no longer puts a key in the keystore.** A login agent starts PassBook, which
+  opens the vault with the key it keeps and leaves. Whether you turned this on is written inside the keychain
+  item beside the key, so starting the app that way on a Mac where it is off opens nothing. What it costs is
+  said in the window: after a restart the vault is open with nobody asked. Turning it off keeps Touch ID.
+- **Turning Touch ID on for a workspace other than the main one** wrapped the main vault's key, or failed on
+  the password. It now uses the workspace you were signing in to.
+
+What this does not do. The key is not bound to your fingerprint: that needs the data-protection keychain, which
+a Developer ID app reaches only with a provisioning profile, so the Touch ID prompt is still the app's own.
+Another program can delete the item, which costs one typed password. If something copied the old key and the
+vault file before this update, removing the old key does not take that copy back: only a new vault key would,
+and there is no command for that yet. The keystore is still what `passbook profile trust-device` and
+`passbook vault --stay-open on` use from a terminal, for machines with nobody at them, and what a connected
+app's background access uses. Linux and Windows have no keychain that knows which program made an item.
+
 ## [1.10.53] — 2026-12-02
 
 ### An agent cannot answer its own request, and cannot drop its name to avoid being asked

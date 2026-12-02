@@ -1179,6 +1179,12 @@ def test_turning_it_on_carries_the_warning_rather_than_a_bare_switch():
     asked = asked[:asked.index('"Open at restart")')]
     assert "keystore" in asked, "the question must carry the cost, not just ask"
     assert "no password" in asked
+    # On a Mac the app opens the vault with a key only it may read, so the cost is a different one and the
+    # question says that one: an open vault with nobody asked. Each wording is for one platform only.
+    mac, other = asked[asked.index("ON_MAC"):].split("\n          : `", 1)
+    assert "nobody asked" in mac and "finds the vault open" in mac
+    assert "only the PassBook app" in mac
+    assert "any program running as you can fetch it" in other and "any program running as you can fetch it" not in mac
     # Only a yes to that question turns it on.
     yes = ui[ui.index('main.querySelectorAll("[data-askyes]")'):]
     yes = yes[:yes.index("\n    });")]

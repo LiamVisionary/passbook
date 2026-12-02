@@ -62,6 +62,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import tempfile
 from datetime import datetime, timezone
@@ -81,7 +82,11 @@ __all__ = [
     "InvalidFactor",
     "Locked",
     "VaultError",
+    "APP_HELD",
     "add_device_factor",
+    "add_held_device_factor",
+    "device_factors",
+    "device_holder",
     "workspace_root",
     "workspace_vault_path",
     "add_passkey_factor",
@@ -416,7 +421,9 @@ def profiles(*, root: Path | None = None) -> list[dict[str, Any]]:
             "active": profile.get("id") == active,
             "factors": [
                 {"id": f.get("id", ""), "kind": f.get("kind", ""),
-                 "label": f.get("label", ""), "created_at": f.get("created_at", "")}
+                 "label": f.get("label", ""), "created_at": f.get("created_at", ""),
+                 # Who keeps a device factor's key (see "a device key the PassBook app holds").
+                 **({"holder": device_holder(f)} if f.get("kind") == "device" else {})}
                 for f in factors
             ],
             "kinds": sorted({str(f.get("kind", "")) for f in factors}),
@@ -676,6 +683,80 @@ def add_device_factor(
     return {"id": factor_id, "kind": "device", "label": label, "backend": stored.get("backend", "")}
 
 
+# ── a device key the PassBook app holds ───────────────────────
+#
+# `add_device_factor` above keeps its key where any program running as the owner can ask for it: on a Mac,
+# `security find-generic-password -w` prints it, and with it and this file the whole store opens with no
+# password. That is what a machine with no person at it needs, and it is the wrong thing for a person's own Mac.
+#
+# Here the key is made and kept by the signed PassBook app, in a keychain item only that app may read. This
+# module never stores it and never fetches it: it arrives from the app, wraps or opens the data key, and is
+# dropped. A factor of this kind says so in `params.holder`, so a sign-in with no key in hand is told where the
+# key is and nothing looks for it in the keystore.
+
+APP_HELD = "app"
+OWN_DEVICE_LABEL = "this device"
+_FACTOR_ID = re.compile(r"[A-Za-z0-9_-]{8,32}")
+
+
+def device_holder(factor: Mapping[str, Any]) -> str:
+    """Who keeps a device factor's key: the PassBook app, or this machine's keystore."""
+    return APP_HELD if (factor.get("params") or {}).get("holder") == APP_HELD else "keystore"
+
+
+def device_factors(profile_id: str = "", *, root: Path | None = None) -> list[dict[str, str]]:
+    """A profile's device factors, with no key material: id, label and who holds the key."""
+    vault = read_vault(root=root)
+    profile = _find_profile(vault, profile_id or active_profile_id(root=root))
+    return [{"id": str(f.get("id") or ""), "label": str(f.get("label") or ""), "holder": device_holder(f)}
+            for f in _factors_of(profile, "device")]
+
+
+def add_held_device_factor(
+    profile_id: str, *, dek: bytes, key: bytes, factor_id: str,
+    label: str = OWN_DEVICE_LABEL, root: Path | None = None,
+) -> dict[str, Any]:
+    """Wrap the data key under a key the app made and keeps, and retire this profile's other sign-in keys
+    for this device.
+
+    The ones retired are the owner's own (`this device`), wherever they were kept; a keystore copy is forgotten
+    with its factor. A connected app's background access has its own factor and is not touched.
+    """
+    if len(key) != 32:
+        raise VaultError("A device key is 32 bytes")
+    if not _FACTOR_ID.fullmatch(factor_id or ""):
+        raise VaultError("That is not a factor id")
+    vault = read_vault(root=root)
+    profile = _find_profile(vault, profile_id)
+    factors = profile.setdefault("factors", [])
+    if any(f.get("id") == factor_id for f in factors):
+        raise VaultError(f"A factor is already called {factor_id}")
+    retired = [f for f in factors if f.get("kind") == "device" and f.get("label") == OWN_DEVICE_LABEL]
+    factors.append({
+        "id": factor_id,
+        "kind": "device",
+        "label": label,
+        "created_at": _now(),
+        "params": {"backend": "the PassBook app", "holder": APP_HELD},
+        "wrapped": _wrap(dek, key, profile_id=profile["id"], factor_id=factor_id),
+    })
+    profile["factors"] = [f for f in factors if f not in retired]
+    _save_vault(vault, root=root)
+    forgotten = []
+    for gone in retired:
+        if device_holder(gone) == APP_HELD:
+            continue
+        try:
+            import passbook_keystore
+
+            passbook_keystore.forget(f"passbook-vault-{profile['id']}-{gone.get('id')}")
+            forgotten.append(str(gone.get("id")))
+        except Exception:  # noqa: BLE001 — the vault no longer has anything that key opens
+            pass
+    return {"id": factor_id, "kind": "device", "label": label, "holder": APP_HELD,
+            "retired": [str(f.get("id")) for f in retired], "forgotten": forgotten}
+
+
 def remove_factor(profile_id: str, factor_id: str, *, root: Path | None = None) -> dict[str, Any]:
     """Drop a factor, refusing to leave a profile with no way in."""
     vault = read_vault(root=root)
@@ -689,7 +770,7 @@ def remove_factor(profile_id: str, factor_id: str, *, root: Path | None = None) 
     if not any(f.get("kind") == "password" for f in remaining):
         raise VaultError("A profile must keep at least one password factor")
     gone = next(f for f in factors if f.get("id") == factor_id)
-    if gone.get("kind") == "device":
+    if gone.get("kind") == "device" and device_holder(gone) != APP_HELD:
         try:
             import passbook_keystore
 
@@ -742,20 +823,38 @@ def unlock_with_passkey(
     raise InvalidFactor("That passkey is not enrolled on this profile")
 
 
-def unlock_with_device(profile_id: str = "", *, root: Path | None = None, factor_id: str = "") -> bytes:
-    """Open the vault using this machine's keystore, if a device factor exists."""
-    import passbook_keystore
+def unlock_with_device(profile_id: str = "", *, root: Path | None = None, factor_id: str = "",
+                       key: bytes = b"") -> bytes:
+    """Open the vault with a device factor.
 
+    With `key`, the factor is one whose key the PassBook app holds, and this is that key, handed over for this
+    one opening. Without it, only a factor kept in this machine's keystore can open anything.
+    """
     vault = read_vault(root=root)
     profile = _find_profile(vault, profile_id)
-    for factor in _factors_of(profile, "device"):
-        if factor_id and factor.get("id") != factor_id:
+    candidates = [f for f in _factors_of(profile, "device") if not factor_id or f.get("id") == factor_id]
+    if key:
+        for factor in candidates:
+            if device_holder(factor) != APP_HELD:
+                continue
+            try:
+                return _unwrap(factor["wrapped"], bytes(key), profile_id=profile["id"], factor_id=factor["id"])
+            except VaultError:
+                continue
+        raise InvalidFactor("That device key does not open this vault")
+
+    import passbook_keystore
+
+    for factor in candidates:
+        if device_holder(factor) == APP_HELD:
             continue
         held = passbook_keystore.fetch(f"passbook-vault-{profile['id']}-{factor['id']}")
         if not held:
             continue
         return _unwrap(factor["wrapped"], _unb64(held),
                        profile_id=profile["id"], factor_id=factor["id"])
+    if any(device_holder(f) == APP_HELD for f in candidates):
+        raise Locked("This vault's device key is kept by the PassBook app. Open PassBook and unlock it there.")
     raise Locked("This profile has no device factor on this machine")
 
 

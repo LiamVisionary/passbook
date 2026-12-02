@@ -346,6 +346,248 @@ fn located_passbook_command() -> Command {
     Command::new("passbook")
 }
 
+/// The command line the vault's device key may be handed to: the app's own, on the app's own interpreter.
+///
+/// `passbook_command` falls back to a copy in the owner's home folder or on PATH when the app carries no
+/// interpreter. Any program running as the owner can replace those, and the key on its stdin opens every
+/// credential, so a release has no fallback here: no interpreter of its own, no key leaves the keychain.
+/// A debug build has no interpreter of its own and nothing worth keeping, and runs what the tests name.
+fn key_command() -> Result<Command, String> {
+    let own = RESOURCES.get().filter(|resources| private_python(resources).is_some())
+        .and_then(|resources| command_from(resources));
+    match own {
+        Some(mut command) => {
+            for name in AGENT_ENV_MARKERS {
+                command.env_remove(name);
+            }
+            Ok(command)
+        }
+        None if cfg!(debug_assertions) => Ok(passbook_command()),
+        None => Err("This copy of PassBook carries no runtime of its own, so it will not hand the vault's key \
+                     to another program. Reinstall PassBook, or unlock with your password.".to_string()),
+    }
+}
+
+/// Run `command` with `input` on its stdin, and return what it printed or what it complained of.
+fn feed(mut command: Command, args: &[&str], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not run PassBook: {error}"))?;
+    {
+        let stdin = child.stdin.as_mut().ok_or("Could not write to PassBook")?;
+        stdin.write_all(input.as_bytes()).map_err(|error| format!("Could not write to PassBook: {error}"))?;
+    }
+    let output = child.wait_with_output().map_err(|error| format!("PassBook did not finish: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() { "PassBook could not do that, and did not say why.".to_string() }
+                   else { detail.to_string() });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+// ── the device key this app keeps ─────────────────────────────────────────
+//
+// What Touch ID in this window opens the vault with. The key is made here, kept in a keychain item only this
+// app may read (src/keychain.rs), and handed to the app's own command line on stdin when its owner has
+// answered the prompt. `passbook signin --device` from any other program finds nothing to open the vault with.
+
+/// The workspace a restart opens: the machine's own vault, whichever workspace the window is showing.
+const ROOT_WORKSPACE: &str = "main";
+
+struct DeviceFactor {
+    id: String,
+    in_app: bool,
+    /// The owner's own key, still in the keystore: the one to move. A connected app's background access is a
+    /// keystore factor too, with its own label, and stays where that app's connection expects it.
+    movable: bool,
+}
+
+/// A workspace's device factors and who keeps each key. No key material: `passbook profile device --json`.
+fn device_factors(workspace: &str) -> Result<Vec<DeviceFactor>, String> {
+    let mut args = vec!["profile", "device", "--json"];
+    if !workspace.is_empty() {
+        args.push("--workspace");
+        args.push(workspace);
+    }
+    let listed = run_json(&args)?;
+    Ok(listed["factors"].as_array().map(|rows| rows.iter().filter_map(|row| {
+        let id = row["id"].as_str()?.to_string();
+        let in_app = row["holder"].as_str() == Some("app");
+        Some(DeviceFactor { id, in_app, movable: !in_app && row["label"].as_str() == Some("this device") })
+    }).collect()).unwrap_or_default())
+}
+
+fn with_workspace<'a>(mut args: Vec<&'a str>, workspace: &'a str) -> Vec<&'a str> {
+    if !workspace.is_empty() {
+        args.push("--workspace");
+        args.push(workspace);
+    }
+    args
+}
+
+/// Open the vault with a key from this app's keychain item.
+fn sign_in_with_key(factor: &str, key: &str, workspace: &str) -> Result<(), String> {
+    let line = Zeroizing::new(format!("{factor} {key}\n"));
+    feed(key_command()?, &with_workspace(vec!["signin", "--device-key-stdin"], workspace), line.as_str())
+        .map(|_| ())
+        .map_err(|why| {
+            // A service started before this version does not know a key can be handed to it: it looks in the
+            // keystore, finds nothing, and says so. The words are its own (passbook_vault.unlock_with_device).
+            if why.contains("no device factor on this machine") {
+                "PassBook's background service is from an older version and cannot take this Mac's key yet. \
+                 Unlock with your password this once. Touch ID works after the service next restarts.".to_string()
+            } else {
+                why
+            }
+        })
+}
+
+/// Make a key, keep it, and have the vault wrapped under it. Returns the new factor's name and the key.
+///
+/// With a password, that is what proves the owner. With none, the vault is opened one last time with the
+/// keystore copy this replaces (`--from-device`): anything could already do that, which is the reason to
+/// replace it, and the copy is forgotten in the same step. The keychain item is written first, so a factor
+/// never exists whose key is nowhere, and taken back if the vault did not accept it.
+fn adopt_device_key(workspace: &str, password: Option<&str>, unattended: bool)
+    -> Result<(String, Zeroizing<String>), String>
+{
+    let command = key_command()?;
+    let factor = keychain::new_factor_id()?;
+    let key = keychain::new_key()?;
+    keychain::store(&factor, &key, unattended)?;
+    let mut args = vec!["profile", "trust-device", "--yes", "--app-key"];
+    args.push(if password.is_some() { "--password-stdin" } else { "--from-device" });
+    let input = Zeroizing::new(match password {
+        Some(password) => format!("{password}\n{factor} {}\n", key.as_str()),
+        None => format!("{factor} {}\n", key.as_str()),
+    });
+    match feed(command, &with_workspace(args, workspace), input.as_str()) {
+        Ok(printed) => {
+            // The factors this one replaced. One of them may have been an earlier key of this app's.
+            if let Ok(answer) = serde_json::from_str::<Value>(printed.trim()) {
+                for retired in answer["retired"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let _ = keychain::forget(retired);
+                }
+            }
+            Ok((factor, key))
+        }
+        Err(why) => {
+            let _ = keychain::forget(&factor);
+            Err(why)
+        }
+    }
+}
+
+/// Whether a key in the keystore may be moved into this app now.
+///
+/// Not while the service's own login agent is what opens this Mac's vault at a restart: that agent reads the
+/// keystore copy, and moving it would leave the next restart shut with nobody having chosen that. Turning
+/// "open at restart" off and on in this window moves it.
+fn may_move_keystore_key() -> bool {
+    run_json(&["vault", "--json"]).map(|vault| vault["stay_open"]["agent"].as_str() != Some("service"))
+        .unwrap_or(false)
+}
+
+/// Open `workspace` with its device factor, moving the key into this app on the way if it is not there yet.
+/// The caller has already asked the person at the screen.
+fn sign_in_with_device(workspace: &str) -> Result<(), String> {
+    let legacy = || run(&with_workspace(vec!["signin", "--device"], workspace)).map(|_| ());
+    if !keychain::available() {
+        return legacy();
+    }
+    let factors = device_factors(workspace)?;
+    let in_keystore = factors.iter().any(|factor| !factor.in_app);
+    if let Some(own) = factors.iter().find(|factor| factor.in_app) {
+        match keychain::read(&own.id, true)? {
+            Some(held) => return sign_in_with_key(&own.id, &held.key, workspace),
+            None => {
+                // The vault names a key this Mac's keychain does not have: restored from a copy, or the item
+                // was deleted. The factor opens nothing here, so it goes, and Touch ID can be turned on again.
+                let _ = run(&with_workspace(
+                    vec!["profile", "untrust-device", "--yes", "--factor", own.id.as_str()], workspace));
+                if !in_keystore {
+                    return Err("This Mac no longer has the key Touch ID opened this vault with. Unlock with \
+                                your password, then turn Touch ID on again.".to_string());
+                }
+            }
+        }
+    }
+    if !in_keystore {
+        return Err("This vault has no device key on this Mac. Unlock with your password.".to_string());
+    }
+    if factors.iter().any(|factor| factor.movable) && may_move_keystore_key() {
+        if let Ok((factor, key)) = adopt_device_key(workspace, None, false) {
+            return sign_in_with_key(&factor, &key, workspace);
+        }
+    }
+    // Could not be moved (or must not be yet): open it the way it opened before, and try again next time.
+    legacy()
+}
+
+/// At start: move any device key still in the keystore into this app, without asking anything.
+///
+/// Nothing is opened by this and nothing is asked, so it does not wait for the next time the vault is locked:
+/// until it has run, `security find-generic-password` still prints the key.
+fn move_keystore_keys() {
+    if !keychain::available() || key_command().is_err() || !may_move_keystore_key() {
+        return;
+    }
+    let Ok(state) = run_json(&["state"]) else { return };
+    let rows = state["catalog"]["workspace_rows"].as_array().cloned().unwrap_or_default();
+    for row in rows {
+        if row["device_holder"].as_str() != Some("keystore") {
+            continue;
+        }
+        let Some(workspace) = row["id"].as_str() else { continue };
+        let Ok(factors) = device_factors(workspace) else { continue };
+        if factors.iter().any(|factor| factor.movable) {
+            let _ = adopt_device_key(workspace, None, false);
+        }
+    }
+}
+
+/// `--open-vault`: this binary, started by the login agent, opening the vault with the key it keeps.
+///
+/// No window, and nothing on the screen: at login nobody is watching for a question. It runs only when the
+/// owner turned "open at restart" on, which is written inside the keychain item's secret beside the key
+/// (src/keychain.rs), so starting the app with this flag on a Mac where it is off opens nothing.
+///
+/// Returns whether this was such a run, so `main` can leave before Tauri starts.
+fn opened_vault_at_login() -> bool {
+    if !std::env::args().any(|argument| argument == "--open-vault") {
+        return false;
+    }
+    // Tauri is not running to say where the resources are. In a bundle they sit beside the program's folder.
+    if let Some(resources) = std::env::current_exe().ok()
+        .and_then(|program| Some(program.parent()?.parent()?.join("Resources")))
+    {
+        let _ = RESOURCES.set(resources);
+    }
+    let outcome = (|| {
+        let factors = device_factors(ROOT_WORKSPACE)?;
+        let own = factors.iter().find(|factor| factor.in_app)
+            .ok_or("PassBook keeps no key for this vault.")?;
+        let held = keychain::read(&own.id, false)?.ok_or("PassBook's key for this vault is not in the keychain.")?;
+        if !held.unattended {
+            return Err("Opening at login is off for this vault.".to_string());
+        }
+        sign_in_with_key(&own.id, &held.key, ROOT_WORKSPACE)
+    })();
+    if let Err(why) = &outcome {
+        eprintln!("{why}");
+    }
+    std::process::exit(i32::from(outcome.is_err()));
+}
+
 /// Run a PassBook subcommand and return its stdout.
 ///
 /// A failure is returned as an error string rather than swallowed: a management
@@ -3087,60 +3329,58 @@ fn biometric_status() -> Value {
 
 /// Open the vault with Touch ID.
 ///
-/// Two steps, and the order matters. The device factor already exists in this
-/// store — `passbook profile trust-device` puts a wrapped key in the OS
-/// keystore, and `passbook signin --device` opens the vault with it. What was
-/// missing is a person in that sequence: the keystore item carries no
-/// biometric guard, because it is written by a plain interpreter and only a
-/// signed bundle can create a guarded one. This app is a signed bundle, so it
-/// asks first and signs in only on a yes.
+/// The person is asked first, and on a yes the vault is opened with a key this app keeps in a keychain item
+/// only it may read (`sign_in_with_device`, src/keychain.rs). The key used to be in the keystore, put there by
+/// the command line, where `passbook signin --device` from any program opened the vault with no prompt at
+/// all: the prompt here was a lock on the window and not on the key. A Mac set up that way is moved over the
+/// first time it signs in here, or when the app starts.
 ///
-/// Be exact about what that buys. It is a lock on the window, not on the key:
-/// anything already running as you can call `passbook signin --device` itself
-/// and never see a prompt. It stops somebody at your keyboard, which is what
-/// it is for.
+/// What it still is not: a key bound to the fingerprint itself. The prompt is this app's, and the keychain
+/// releases the key to this app. Another program asking the keychain for it is asked for the Mac's password.
 #[tauri::command(async)]
 async fn vault_signin_device(workspace: String) -> Result<Value, String> {
-    let asking = if workspace.trim().is_empty() {
+    let workspace = workspace.trim().to_string();
+    let asking = if workspace.is_empty() {
         "unlock PassBook".to_string()
     } else {
-        format!("unlock the {} workspace in PassBook", workspace.trim())
+        format!("unlock the {workspace} workspace in PassBook")
     };
     tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&asking))
         .await
         .map_err(|error| format!("Could not wait for {error}"))??;
-
-    let mut args = vec!["signin", "--device"];
-    if !workspace.trim().is_empty() {
-        args.push("--workspace");
-        args.push(workspace.trim());
-    }
-    run(&args)?;
+    sign_in_with_device(&workspace)?;
     vault_state()
 }
 
 /// Let this device open the vault, after proving somebody is here.
 ///
-/// The password is needed once, to wrap the key for the keystore. It goes over
+/// The password is needed once, to wrap the vault's key under the one this app makes and keeps. It goes over
 /// stdin like every other password in this file, never an argv.
 #[tauri::command(async)]
-async fn vault_trust_device(password: String) -> Result<Value, String> {
+async fn vault_trust_device(password: String, workspace: Option<String>) -> Result<Value, String> {
     if password.is_empty() {
         return Err("The vault password is needed once, to wrap the key.".into());
     }
+    let workspace = workspace.unwrap_or_default().trim().to_string();
     tauri::async_runtime::spawn_blocking(|| {
         passbook_biometric::authenticate("let this device open PassBook")
     })
     .await
     .map_err(|error| format!("Could not wait for {error}"))??;
-    run_with_password(&["profile", "trust-device", "--yes", "--password-stdin"], &password)?;
+    if keychain::available() {
+        adopt_device_key(&workspace, Some(&password), false)?;
+    } else {
+        run_with_password(&["profile", "trust-device", "--yes", "--password-stdin"], &password)?;
+    }
     vault_state()
 }
 
-/// Whether a reboot opens this vault by itself.
+/// Whether a restart opens this vault by itself.
 ///
-/// Two halves that fail separately — a device factor, and something that runs
-/// it at boot — so the CLI owns both and this is one switch over it.
+/// On a Mac this is the app's doing: a login agent starts this program with `--open-vault`, and it opens the
+/// vault with the key it keeps (`opened_vault_at_login`). Nothing goes into the keystore, so no other program
+/// gains a way in. Elsewhere it is still the command line's two halves, a keystore key and something that
+/// runs it at boot.
 ///
 /// Turning it ON needs the password, because it grants this machine the power
 /// to open the vault without one from here: that is the last moment anybody is
@@ -3150,21 +3390,41 @@ async fn vault_trust_device(password: String) -> Result<Value, String> {
 #[tauri::command(async)]
 async fn set_stay_open(on: bool, password: String) -> Result<Value, String> {
     if !on {
+        // The login agent goes, and so does any key in the keystore. Touch ID in this window stays.
         run(&["vault", "--stay-open", "off"])?;
+        if keychain::available() {
+            for own in device_factors(ROOT_WORKSPACE).unwrap_or_default().iter().filter(|factor| factor.in_app) {
+                if let Ok(Some(held)) = keychain::read(&own.id, true) {
+                    if held.unattended {
+                        let _ = keychain::store(&own.id, &held.key, false);
+                    }
+                }
+            }
+        }
         return vault_state();
     }
     if password.is_empty() {
-        return Err("The vault password is needed once, to wrap the key for the keystore.".into());
+        return Err("The vault password is needed once, to wrap the key.".into());
     }
     tauri::async_runtime::spawn_blocking(|| {
         passbook_biometric::authenticate("let this Mac open PassBook after a restart")
     })
     .await
     .map_err(|error| format!("Could not wait for {error}"))??;
-    run_with_password(
-        &["vault", "--stay-open", "on", "--yes", "--password-stdin"],
-        &password,
-    )?;
+    if !keychain::available() {
+        run_with_password(&["vault", "--stay-open", "on", "--yes", "--password-stdin"], &password)?;
+        return vault_state();
+    }
+    // A new key each time this is turned on, wrapped with the password just typed: that is the check that the
+    // person asking is the owner, and it retires a key the keystore held for the old way of doing this.
+    let (factor, key) = adopt_device_key(ROOT_WORKSPACE, Some(&password), true)?;
+    let program = std::env::current_exe().map_err(|error| format!("Could not find PassBook's own program: {error}"))?;
+    let program = program.to_string_lossy().to_string();
+    if let Err(why) = run(&["vault", "--stay-open", "on", "--yes", "--app-agent", program.as_str()]) {
+        // The key stays, as Touch ID; what it may not do is open the vault with nobody here.
+        let _ = keychain::store(&factor, &key, false);
+        return Err(why);
+    }
     vault_state()
 }
 
@@ -3684,6 +3944,7 @@ exit 1
 /// the store is read over IPC by the process that needs it, never over this.
 mod ask;
 mod authorize;
+mod keychain;
 mod signin;
 mod update;
 mod veil;
@@ -4477,6 +4738,10 @@ fn main() {
     if drew() {
         return;
     }
+    // Nor does this one: the login agent's run, which opens the vault with the key this app keeps and leaves.
+    if opened_vault_at_login() {
+        return;
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
@@ -4536,6 +4801,9 @@ fn main() {
                     .stderr(std::process::Stdio::null())
                     .status();
             });
+            // A device key the command line left in the keystore, where any program can fetch it, is moved into
+            // a keychain item only this app may read. Quiet, and off the main thread for the same reason.
+            std::thread::spawn(move_keystore_keys);
             let port = ui::serve()?;
             // `localhost`, not `127.0.0.1`: the name is what a passkey binds to,
             // and an address is refused as "an invalid domain".

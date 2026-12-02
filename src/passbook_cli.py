@@ -4582,6 +4582,8 @@ def cmd_profile_device(args: argparse.Namespace) -> int:
         return 1
     import passbook_keystore
 
+    if getattr(args, "app_key", False):
+        return _trust_device_with_app_key(module, args)
     if not passbook_keystore.available():
         return _fail(f"This machine has {passbook_keystore.describe()}.",
                      "A device factor needs one. Sign in with a password instead.")
@@ -4603,6 +4605,80 @@ def cmd_profile_device(args: argparse.Namespace) -> int:
     return 0
 
 
+def _app_key_from_stdin() -> tuple[str, bytes] | None:
+    """`<factor id> <key>` on one line of stdin: a device key the PassBook app made and keeps.
+
+    Stdin and never an argument, for the reason a password is: an argument is in every process listing.
+    """
+    name, _, text = sys.stdin.readline().strip().partition(" ")
+    try:
+        key = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except ValueError:
+        return None
+    return (name, key) if name and len(key) == 32 else None
+
+
+def _trust_device_with_app_key(module, args: argparse.Namespace) -> int:
+    """`passbook profile trust-device --app-key`: the PassBook app keeps the key, this wraps the vault under it.
+
+    The app makes the key, puts it in a keychain item only the app may read, and hands it here once on stdin.
+    Nothing is written to this machine's keystore and nothing is printed that opens anything. The vault's key
+    comes from the password (first line of stdin), or with `--from-device` from the keystore copy this
+    replaces, which is forgotten with its factor: that is how a machine set up before moves over without its
+    owner typing anything.
+    """
+    workspace = getattr(args, "workspace", "") or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
+    try:
+        root = module.workspace_root(workspace)
+        profile = getattr(args, "profile", "") or module.active_profile_id(root=root)
+    except (ValueError, OSError) as error:
+        return _fail(str(error))
+    if not profile:
+        return _fail("There is no profile yet.", "Run:  passbook profile create <name>")
+    try:
+        if getattr(args, "from_device", False):
+            dek = module.unlock_with_device(profile, root=root)
+        elif getattr(args, "password_stdin", False):
+            dek = module.unlock_with_password(profile, _ask_password(from_stdin=True), root=root)
+        else:
+            return _fail("--app-key reads the password from stdin: add --password-stdin, or --from-device.")
+    except (module.VaultError, ValueError) as error:
+        return _fail(str(error))
+    handed = _app_key_from_stdin()
+    if handed is None:
+        return _fail("No device key arrived on stdin.")
+    try:
+        made = module.add_held_device_factor(profile, dek=dek, key=handed[1], factor_id=handed[0], root=root)
+    except module.VaultError as error:
+        return _fail(str(error))
+    print(json.dumps({"ok": True, "workspace": workspace, "profile": profile, "factor": made["id"],
+                      "retired": made["retired"]}))
+    return 0
+
+
+def cmd_profile_device_factors(args: argparse.Namespace) -> int:
+    """`passbook profile device`: this vault's device factors and who keeps each key. No key material."""
+    module = _vault_or_fail()
+    if module is None:
+        return 1
+    workspace = getattr(args, "workspace", "") or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
+    try:
+        root = module.workspace_root(workspace)
+        profile = getattr(args, "profile", "") or module.active_profile_id(root=root)
+        rows = module.device_factors(profile, root=root) if profile else []
+    except (module.VaultError, ValueError, OSError) as error:
+        return _fail(str(error))
+    if getattr(args, "json", False):
+        print(json.dumps({"workspace": workspace, "profile": profile, "factors": rows}))
+        return 0
+    if not rows:
+        print("No device factor. Opening this vault needs a password, a passkey or the recovery code.")
+    for row in rows:
+        where = "the PassBook app" if row["holder"] == module.APP_HELD else "this machine's keystore"
+        print(f"  {row['id']}  {row['label']}  (key kept by {where})")
+    return 0
+
+
 def cmd_profile_untrust_device(args: argparse.Namespace) -> int:
     """Take back the unattended-open capability.
 
@@ -4616,6 +4692,20 @@ def cmd_profile_untrust_device(args: argparse.Namespace) -> int:
     module = _vault_or_fail()
     if module is None:
         return 1
+    one = getattr(args, "factor", "") or ""
+    if one:
+        # One factor, by id, in a named workspace: the PassBook app dropping a factor whose key it no longer has.
+        workspace = getattr(args, "workspace", "") or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
+        try:
+            root = module.workspace_root(workspace)
+            wanted = getattr(args, "profile", "") or module.active_profile_id(root=root)
+            if not any(row["id"] == one for row in module.device_factors(wanted, root=root)):
+                return _fail(f"No device factor is called {one}.")
+            module.remove_factor(wanted, one, root=root)
+        except (module.VaultError, ValueError, OSError) as error:
+            return _fail(str(error))
+        print(f"Removed device factor {one}.")
+        return 0
     vault = module.read_vault()
     wanted = getattr(args, "profile", "") or module.active_profile_id()
     profile = next((p for p in vault.get("profiles", []) if p.get("id") == wanted), None)
@@ -4672,7 +4762,10 @@ def cmd_stay_open(args: argparse.Namespace) -> int:
     state = passbook_harden.stay_open_state()
     if not args.stay_open:
         print(f"stay open between reboots: {'on' if state['on'] else 'off'}")
-        print(f"  device factor: {'yes' if state['device_factor'] else 'no'}")
+        kept = ("no" if not state["device_factor"] else
+                "yes, key in this machine's keystore" if state.get("key_in_keystore") else
+                "yes, key kept by the PassBook app")
+        print(f"  device factor: {kept}")
         print(f"  starts at login: {'yes' if state['boot_agent'] else 'no'}")
         print(f"\n{state['why']}.")
         if not state["on"]:
@@ -4691,7 +4784,9 @@ def cmd_stay_open(args: argparse.Namespace) -> int:
             undone.append("the login agent")
         vault = module.read_vault()
         for profile in vault.get("profiles", []):
-            for factor in [f for f in profile.get("factors", []) if f.get("kind") == "device"]:
+            # A key the PassBook app keeps is Touch ID in its window, not this switch: it stays.
+            for factor in [f for f in profile.get("factors", [])
+                           if f.get("kind") == "device" and module.device_holder(f) != module.APP_HELD]:
                 try:
                     module.remove_factor(profile["id"], factor["id"])
                     undone.append("the device factor")
@@ -4702,7 +4797,31 @@ def cmd_stay_open(args: argparse.Namespace) -> int:
             return 0
         print(f"Removed {', '.join(undone)}.")
         print("A reboot now leaves the vault shut until you sign in.")
-        print("The key it kept in the OS keystore has been forgotten.")
+        if "the device factor" in undone:
+            print("The key it kept in the OS keystore has been forgotten.")
+        return 0
+
+    app_program = getattr(args, "app_agent", "") or ""
+    if app_program:
+        # The PassBook app asked, having made its own key and checked its owner (main.rs, `set_stay_open`).
+        # All that is installed here is the login agent that starts the app to open the vault: there is no
+        # key for this command to make, and none goes into the keystore.
+        program = Path(app_program)
+        if not program.is_absolute() or not program.is_file():
+            return _fail("--app-agent takes the full path of the PassBook app's program.")
+        if not state.get("key_in_app"):
+            return _fail("The PassBook app holds no key for this vault yet.",
+                         "Turn on Touch ID in PassBook first.")
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(plist)], capture_output=True)
+        with plist.open("wb") as handle:
+            plistlib.dump(passbook_harden.app_vault_agent_plist(program), handle)
+        started = subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)],
+                                 capture_output=True, text=True)
+        if started.returncode != 0:
+            return _fail("Could not start the login agent.", (started.stderr or "").strip()[:200])
+        print("On. PassBook opens the vault when you log in to this Mac.")
+        print(f"  agent: {plist}")
         return 0
 
     # Turning it on. The password is required — this grants the machine the
@@ -4722,7 +4841,7 @@ def cmd_stay_open(args: argparse.Namespace) -> int:
     if opened is None:
         return 1
     dek, profile = opened
-    if not state["device_factor"]:
+    if not state.get("key_in_keystore"):
         try:
             module.add_device_factor(profile, dek=dek)
         except module.VaultError as error:
@@ -6820,6 +6939,9 @@ def cmd_signin(args: argparse.Namespace) -> int:
     module = _vault_or_fail()
     if module is None:
         return _fail("The vault is not installed on this machine.", "Run:  passbook install")
+    if getattr(args, "device_key_stdin", False):
+        # The same sign-in as --device, with the key handed over instead of looked for in the keystore.
+        args.device = True
     try:
         workspace = args.workspace or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
         root = module.workspace_root(workspace)
@@ -6878,6 +7000,14 @@ def cmd_signin(args: argparse.Namespace) -> int:
         answer = passbook_broker.signin(
             profile=profile, workspace=workspace, credential_id=args.passkey,
             prf_secret=base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4)),
+            duration=args.duration)
+    elif getattr(args, "device_key_stdin", False):
+        handed = _app_key_from_stdin()
+        if handed is None:
+            return _fail("No device key arrived on stdin.")
+        answer = passbook_broker.signin(
+            profile=profile, workspace=workspace, device=True, device_factor=handed[0],
+            device_key=base64.urlsafe_b64encode(handed[1]).decode("ascii").rstrip("="),
             duration=args.duration)
     elif args.device:
         answer = passbook_broker.signin(profile=profile, workspace=workspace,
@@ -7489,7 +7619,7 @@ def _access():
 def _workspace_factors(name: str) -> dict:
     """Which ways into one workspace exist. Never a secret, only their kinds."""
     blank = {"has_vault": False, "has_password": False, "has_passkey": False,
-             "has_device": False, "profiles": 0}
+             "has_device": False, "device_holder": "", "profiles": 0}
     try:
         import passbook_vault
     except ImportError:
@@ -7502,9 +7632,14 @@ def _workspace_factors(name: str) -> dict:
     except Exception:  # noqa: BLE001 — a picker must render on a broken vault
         return blank
     kinds = {str(f.get("kind")) for profile in held for f in profile.get("factors") or []}
+    # Where a device factor's key is kept: by the PassBook app, or in the keystore where any program running as
+    # the owner can fetch it. "app" only when none is left in the keystore.
+    holders = {str(f.get("holder") or "keystore") for profile in held for f in profile.get("factors") or []
+               if f.get("kind") == "device"}
     return {"has_vault": bool(held), "profiles": len(held),
             "has_password": "password" in kinds, "has_passkey": "passkey" in kinds,
-            "has_device": "device" in kinds}
+            "has_device": "device" in kinds,
+            "device_holder": "keystore" if "keystore" in holders else "app" if holders else ""}
 
 
 def machine_state(*, verify: bool = False) -> dict:
@@ -9883,12 +10018,27 @@ def build_parser() -> argparse.ArgumentParser:
     profile_device.add_argument("--yes", action="store_true", help="accept the trade-off")
     profile_device.add_argument("--password-stdin", dest="password_stdin",
         action="store_true", help="read the password from stdin instead of prompting")
+    profile_device.add_argument("--workspace", default="", help="with --app-key: which workspace's vault")
+    profile_device.add_argument("--app-key", dest="app_key", action="store_true",
+                                help="for the PassBook app: wrap under a key the app keeps, read from stdin as "
+                                     "`<factor id> <key>` after the password")
+    profile_device.add_argument("--from-device", dest="from_device", action="store_true",
+                                help="with --app-key: open with the keystore copy being replaced, not the password")
     profile_device.set_defaults(json=False, func=cmd_profile_device)
+
+    profile_devices = profile_subs.add_parser(
+        "device", help="this vault's device factors and who keeps each key")
+    profile_devices.add_argument("--profile", default="")
+    profile_devices.add_argument("--workspace", default="")
+    profile_devices.add_argument("--json", action="store_true")
+    profile_devices.set_defaults(func=cmd_profile_device_factors)
 
     profile_undevice = profile_subs.add_parser(
         "untrust-device", help="take back unattended opening; a person is needed again")
     profile_undevice.add_argument("--profile", default="")
     profile_undevice.add_argument("--yes", action="store_true", help="accept the trade-off")
+    profile_undevice.add_argument("--factor", default="", help="remove this one device factor only")
+    profile_undevice.add_argument("--workspace", default="", help="with --factor: which workspace's vault")
     profile_undevice.set_defaults(json=False, func=cmd_profile_untrust_device)
 
 
@@ -9902,6 +10052,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "if it is not open yet")
     signin.add_argument("--device", action="store_true",
                         help="use this machine's device factor instead of a password")
+    signin.add_argument("--device-key-stdin", dest="device_key_stdin", action="store_true",
+                        help="for the PassBook app: open with the device key the app keeps, read from stdin "
+                             "as `<factor id> <key>`")
     signin.add_argument("--passkey", default="", metavar="CREDENTIAL_ID",
                         help="sign in with a passkey; its PRF secret is read from stdin")
     signin.add_argument("--recovery", action="store_true",
@@ -9939,6 +10092,9 @@ def build_parser() -> argparse.ArgumentParser:
     vault_cmd.add_argument("--yes", action="store_true", help="accept the trade-off")
     vault_cmd.add_argument("--password-stdin", dest="password_stdin",
                            action="store_true", help="read the password from stdin")
+    vault_cmd.add_argument("--app-agent", dest="app_agent", default="", metavar="PROGRAM",
+                           help="for the PassBook app, with --stay-open on: the app opens the vault at "
+                                "login with the key it keeps; nothing goes into the keystore")
     vault_cmd.set_defaults(func=cmd_vault)
 
     passkey_cmd = subs.add_parser("passkey", help="passkeys that can open a profile")

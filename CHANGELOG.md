@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.54] — 2026-12-02
+
 ### The key Touch ID opens the vault with is kept by the app, not where any program can fetch it
 
 Liam, 2026-12-02: "The vault key can be fetched from the keychain. Try to devise a solution for that too."

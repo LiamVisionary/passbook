@@ -668,8 +668,24 @@ def _recent_askers() -> list[int]:
         return list(_ASKERS)
 
 
+def _is_the_held_key(unwrapped: bytes, workspace: str) -> bool:
+    """Is the key a factor just produced the one this service is holding for the workspace?
+
+    A factor proves its owner by producing the vault's data key. "It opened something in vault.json" proves
+    less: that file is the owner's to write, so a program running as them can append a password factor of its
+    own, wrapping any 32 bytes, and its password then opens *that*. Until 2026-12-02 the three checks that
+    stand for "the owner is here" (an answer's password, a change to the rules, pairing a machine) unwrapped
+    a key, threw it away, and said yes.
+
+    While the workspace is open, the key must be the held one. While it is shut there is nothing to compare
+    with, and nothing sealed can be granted either, so the file's own answer stands as before.
+    """
+    held, _ = _held_dek(workspace)
+    return held is None or secrets.compare_digest(bytes(unwrapped), held)
+
+
 def _owner_password_ok(password: str, workspace: str, root: Path | None) -> bool:
-    """Whether this is the password that opens the workspace's vault. Never raises."""
+    """Whether this is the password that opens the workspace's vault, to the key held here. Never raises."""
     now = time.time()
     with _PENDING_LOCK:
         _PASSWORD_FAILS[:] = [at for at in _PASSWORD_FAILS if now - at < _PASSWORD_WINDOW]
@@ -679,8 +695,8 @@ def _owner_password_ok(password: str, workspace: str, root: Path | None) -> bool
         import passbook_vault
         vault_root = passbook_vault.workspace_root(workspace, _workspace_environ(workspace, root))
         profile = passbook_vault.active_profile_id(root=vault_root)
-        if profile:
-            passbook_vault.unlock_with_password(profile, str(password), root=vault_root)
+        if profile and _is_the_held_key(
+                passbook_vault.unlock_with_password(profile, str(password), root=vault_root), workspace):
             return True
     except Exception:  # noqa: BLE001 - a wrong password and a missing vault are both "no"
         pass
@@ -1162,15 +1178,19 @@ def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, st
         source = _workspace_environ(passbook.ROOT_WORKSPACE_ID, root)
         vault_root = passbook_vault.workspace_root(passbook.ROOT_WORKSPACE_ID, source)
         profile = passbook_vault.active_profile_id(root=vault_root)
+        how, opened = "", b""
         if payload.get("recovery"):
-            passbook_vault.unlock_with_recovery(profile, str(payload["recovery"]), root=vault_root)
-            return "recovery", ""
-        if payload.get("prf_secret") and payload.get("credential_id"):
+            how, opened = "recovery", passbook_vault.unlock_with_recovery(
+                profile, str(payload["recovery"]), root=vault_root)
+        elif payload.get("prf_secret") and payload.get("credential_id"):
             raw = str(payload["prf_secret"])
-            passbook_vault.unlock_with_passkey(profile, credential_id=str(payload["credential_id"]),
-                                               prf_secret=base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                                               root=vault_root)
-            return "passkey", ""
+            how, opened = "passkey", passbook_vault.unlock_with_passkey(
+                profile, credential_id=str(payload["credential_id"]),
+                prf_secret=base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), root=vault_root)
+        if how:
+            if _is_the_held_key(opened, passbook.ROOT_WORKSPACE_ID):
+                return how, ""
+            return "", "That did not open this vault, so nothing was changed."
     except Exception:  # noqa: BLE001 — a wrong code and a missing vault are both "no"
         return "", "That did not open this vault, so nothing was changed."
     return "", ("A change to the rules needs the owner's approval: PassBook's password, a passkey, "
@@ -2730,6 +2750,10 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
     answer["why"] = {key: why for key, why in refused}
     answer["missing"] = sorted(missing)
     answer["workspace"] = workspace
+    # The token belongs to the command that was started, in its environment, and to nobody else. It used to come
+    # back to whoever asked for the run, who could then present it for twelve hours and be handed these keys
+    # in plaintext, past "Allow once", a guard and sealed reads alike (found in a review, 2026-12-02).
+    answer.pop("grant", None)
     return answer
 
 
@@ -3007,7 +3031,9 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
                 reason=f"{reason}: {' '.join(_safe_command(command, values))[:120]}"
                        + _pinned_note(pinned) + (" [captured]" if session is not None else ""),
                 workspace=workspace, root=root)
-    send({"t": "end", **answer, "workspace": workspace, **captured})
+    # Without the token: it is the command's, not the caller's (see `_spawn`).
+    send({"t": "end", **{name: value for name, value in answer.items() if name != "grant"},
+          "workspace": workspace, **captured})
 
 
 def _managed_refusal(payload: Mapping[str, Any], root: Path | None) -> dict[str, Any] | None:
@@ -3246,17 +3272,20 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             profile = passbook_vault.active_profile_id(root=vault_root)
             try:
                 if payload.get("password"):
-                    passbook_vault.unlock_with_password(profile, str(payload["password"]), root=vault_root)
+                    opened = passbook_vault.unlock_with_password(profile, str(payload["password"]), root=vault_root)
                 elif payload.get("recovery"):
-                    passbook_vault.unlock_with_recovery(profile, str(payload["recovery"]), root=vault_root)
+                    opened = passbook_vault.unlock_with_recovery(profile, str(payload["recovery"]), root=vault_root)
                 elif payload.get("prf_secret") and payload.get("credential_id"):
                     # A passkey (Touch ID) is the owner too: a process running as them cannot make one evaluate.
                     raw = str(payload["prf_secret"])
-                    passbook_vault.unlock_with_passkey(profile, credential_id=str(payload["credential_id"]),
-                                                       prf_secret=base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
-                                                       root=vault_root)
+                    opened = passbook_vault.unlock_with_passkey(
+                        profile, credential_id=str(payload["credential_id"]),
+                        prf_secret=base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), root=vault_root)
                 else:
                     return {"ok": False, "error": "Pairing needs this vault's password, a passkey, or its recovery code."}
+                if not _is_the_held_key(opened, passbook.ROOT_WORKSPACE_ID):
+                    # A factor somebody added to the vault file opens what they wrapped, not this vault.
+                    raise passbook_vault.InvalidFactor("that does not open this vault")
             except passbook_vault.VaultError as error:
                 _record("link", ["*"], app="passbook-guardsync", granted=False, reason=f"refused: {error}", root=root)
                 return {"ok": False, "error": f"Not paired: {error}"}

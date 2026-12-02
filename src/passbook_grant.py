@@ -360,7 +360,10 @@ def stream(command: Sequence[str], values: Mapping[str, str], *,
     env = _child_env(values, extra=extra_env, app=app, grant=token)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    scrub_out, scrub_err = Scrubber(values), Scrubber(values)
+    # The token is filtered out of what the command prints, like a key: it is a handle on the keys this run was
+    # given, for as long as the service remembers it, and a command that echoes its environment printed it.
+    scrubbed = {**values, GRANT_ENV: token}
+    scrub_out, scrub_err = Scrubber(scrubbed), Scrubber(scrubbed)
 
     try:
         child = subprocess.Popen(  # noqa: S603 — argv is a list, never a shell string
@@ -706,8 +709,9 @@ def spawn(command: Sequence[str], values: Mapping[str, str], *,
     except OSError as error:
         return {"ok": False, "error": f"could not run it: {error}"}
 
-    out = redact(done.stdout or "", values)
-    err = redact(done.stderr or "", values)
+    # The token too: it is a handle on these keys (see `stream`).
+    out = redact(done.stdout or "", {**values, GRANT_ENV: token})
+    err = redact(done.stderr or "", {**values, GRANT_ENV: token})
     clipped = len(out) > MAX_OUTPUT or len(err) > MAX_OUTPUT
     return {
         "ok": True,

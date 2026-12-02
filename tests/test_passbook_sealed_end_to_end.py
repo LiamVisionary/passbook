@@ -17,7 +17,9 @@ list.
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -132,11 +134,22 @@ def test_a_grant_is_not_a_key_to_the_whole_store(machine):
     makes this the property everything else now rests on. If a token reached
     past the key set it was minted for, it would just be the exemption again,
     with a random string instead of a name."""
+    # The token is the started command's own, in its environment, and is not sent back to whoever asked for
+    # the run: it used to be, which made it a twelve-hour pass for the caller (review, 2026-12-02). So it is
+    # taken here the only way there is, from inside the command.
+    left = Path(os.environ["HIVE_HOME"]) / "token-the-command-left"
     started = passbook_broker._ask({
         "op": "spawn", "app": "narrow", "keys": ["PUBLIC_URL"],
-        "command": ["sh", "-c", "sleep 5"], "detach": True}, timeout=30)
-    assert started["ok"] and started.get("grant"), started
-    token = started["grant"]
+        "command": ["sh", "-c", 'printf %s "$PASSBOOK_GRANT" > "$0"; sleep 5', str(left)],
+        "detach": True}, timeout=30)
+    assert started["ok"], started
+    assert "grant" not in started, "the token came back to the caller"
+    for _ in range(50):
+        if left.exists() and left.read_text(encoding="utf-8"):
+            break
+        time.sleep(0.1)
+    token = left.read_text(encoding="utf-8")
+    assert token
 
     within = passbook_broker._ask({"op": "request", "app": "narrow", "grant": token,
                                    "keys": ["PUBLIC_URL"]})

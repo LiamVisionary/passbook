@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.53] — 2026-12-02
+
 ### An agent cannot answer its own request, and cannot drop its name to avoid being asked
 
 Liam, 2026-12-02: "by default, we have it now set to where the agent has to ask for the key. You're telling me

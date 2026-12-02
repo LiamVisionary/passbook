@@ -262,7 +262,12 @@ def _decide_mcp(payload: Mapping[str, Any], called: Mapping[str, Any], *, broker
     server cannot name the chat it runs in, so its answer is found by the processes above it instead."""
     import passbook
     import passbook_access as access
+    import passbook_lineage
 
+    # The answer is found by the processes above this hook. Where they cannot be read (Windows), an answer here
+    # could never be spent, so the call is left to ask in PassBook as before.
+    if not passbook_lineage.table():
+        return None
     if broker is None:
         import passbook_broker as broker
     environ = {**os.environ}

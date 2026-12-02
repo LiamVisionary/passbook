@@ -206,6 +206,24 @@ def test_the_hook_says_it_can_ask_with_the_question_card():
 
 # ── PassBook's own MCP tools ───────────────────────────────────────────────
 
+from _platform import needs_a_process_table  # noqa: E402
+
+
+def test_an_mcp_call_is_left_alone_where_no_process_table_can_be_read(monkeypatch):
+    """On Windows the chat's answer could never be spent, so the call asks in PassBook, as before."""
+    import passbook_lineage
+    from passbook_hook import decide
+
+    monkeypatch.setattr(passbook_lineage, "table", lambda: {})
+
+    class Broker:
+        @staticmethod
+        def chat_offer(keys, **kwargs):
+            raise AssertionError("nothing is asked")
+
+    assert decide({"hook_event_name": "PreToolUse", "tool_name": "mcp__passbook__run_with_credentials",
+                   "tool_input": {"command": ["true"], "keys": ["K"]}}, broker=Broker) is None
+
 def test_passbooks_mcp_tools_are_read_as_the_server_reads_them():
     import passbook_broker
     from passbook_hook import mcp_call
@@ -224,6 +242,7 @@ def test_passbooks_mcp_tools_are_read_as_the_server_reads_them():
     assert mcp_call("mcp__passbook__proxy_request", {"url": "https://no.keys.test"}) is None
 
 
+@needs_a_process_table
 def test_an_mcp_call_gets_the_question_card_and_is_told_to_call_again():
     from passbook_hook import decide
 
@@ -248,6 +267,7 @@ def test_an_mcp_call_gets_the_question_card_and_is_told_to_call_again():
     assert asked["question"] is True and asked["keys"] == ["LM_STUDIO_MODEL"]
 
 
+@needs_a_process_table
 @pytest.mark.parametrize("step, said, decision", [("allow", "Allow once", "allow"), ("window", "1 week", "allow"),
                                                   ("deny", "Don't allow", "deny")])
 def test_the_mcp_call_after_the_answer_goes_on_or_stops(step, said, decision):

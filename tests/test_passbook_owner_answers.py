@@ -1998,6 +1998,7 @@ def _mcp_answered(transcript: Path, said: str) -> dict:
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_allow_once_in_the_question_runs_that_mcp_call_once(claude_chat, checked):
     assert _mcp_answered(claude_chat, "Allow once")["step"] == "allow"
     ran = _mcp_call()
@@ -2010,6 +2011,7 @@ def test_allow_once_in_the_question_runs_that_mcp_call_once(claude_chat, checked
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_an_hour_in_the_question_is_an_hour_for_the_mcp_call(claude_chat, checked):
     assert _mcp_answered(claude_chat, "1 hour")["step"] == "allow"
     assert _mcp_call().get("ok") is True
@@ -2018,6 +2020,7 @@ def test_an_hour_in_the_question_is_an_hour_for_the_mcp_call(claude_chat, checke
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_a_week_in_the_question_raises_touch_id_for_the_mcp_call(claude_chat, checked):
     assert _mcp_answered(claude_chat, "1 week")["step"] == "window"
     ran = _mcp_call()
@@ -2026,6 +2029,7 @@ def test_a_week_in_the_question_raises_touch_id_for_the_mcp_call(claude_chat, ch
 
 
 @pytestmark_broker
+@needs_a_process_table
 def test_dont_allow_in_the_question_stops_the_mcp_call_before_it_runs(claude_chat, checked):
     assert _mcp_answered(claude_chat, "Don't allow")["step"] == "deny"
 

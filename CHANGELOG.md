@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.59] — 2026-12-03
+
 ### Touch ID comes up as you pick "1 week", not after the agent's next turn
 
 Liam, 2026-12-03: "the one through the Scout notch, when I press 1 week, it usually takes like 5 to 10 seconds before

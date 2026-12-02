@@ -2052,3 +2052,71 @@ def test_only_that_chats_mcp_call_for_that_command_can_spend_the_answer(claude_c
     passbook_broker._ask({"op": "resolve", "id": outside["id"], "approve": False})
     time.sleep(0.5)
     assert _mcp_call().get("ok") is True, "and the chat's own call still has it"
+
+
+
+# ── Touch ID as the chat's answer comes in ────────────────────────────────
+#
+# Liam, 2026-12-02: "when I press 1 week, it usually takes like 5 to 10 seconds before I get the passkey prompt".
+# That was the agent's next turn. PassBook now hears the answer as the question card returns (PostToolUse).
+
+def _question_text(keys=("ALPHA",)) -> str:
+    return f"🔑 Let Claude Code use {', '.join(keys)}? For: a job"
+
+
+@pytestmark_broker
+def test_a_week_raises_touch_id_as_it_is_answered_before_the_agent_runs_again(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "1 week")
+    told = passbook_broker.chat_answered(_CHAT, _question_text(), "1 week")
+    assert told and told["asked"] is True
+    held = _waiting()
+    assert held["id"] == told["id"] and held["touch_id"] == "7d" and not held.get("stopped"), "Touch ID is up now"
+    assert any("PassBook asked for Touch ID as it was answered" in row.get("reason", "")
+               for row in passbook_stamp.read_stamps(limit=40))
+    # The owner's finger, here the vault password as the app's own answer would carry it.
+    assert _resolve(held["id"], remember="7d", password=PASSWORD)["ok"] is True
+    # The agent's re-run, seconds later, finds the key already granted.
+    assert _question(claude_chat)["needed"] is False
+    started = time.monotonic()
+    ran = _run_in_chat()
+    assert ran.stdout.strip() == f"held {len('a-value')}", ran.stderr
+    assert time.monotonic() - started < 6, "without waiting on anybody"
+
+
+@pytestmark_broker
+def test_a_rerun_before_the_finger_joins_the_request_touch_id_is_up_for(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "1 week")
+    first = passbook_broker.chat_answered(_CHAT, _question_text(), "")  # the answer read from the chat itself
+    assert first and first["asked"] is True
+    assert _question(claude_chat)["step"] == "window"
+    box, thread = _background(_run_in_chat)
+    time.sleep(1.5)
+    listed = (passbook_broker._ask({"op": "pending"}) or {}).get("pending") or []
+    assert [item["id"] for item in listed] == [first["id"]], "one request, not a second one or a second prompt"
+    _resolve(first["id"], remember="7d", password=PASSWORD)
+    thread.join(timeout=30)
+    assert box["result"].stdout.strip() == f"held {len('a-value')}"
+
+
+@pytestmark_broker
+@pytest.mark.parametrize("said", ["Allow once", "1 hour", "Don't allow"])
+def test_what_the_chat_answers_itself_is_left_to_the_rerun(claude_chat, checked, said):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, said)
+    assert passbook_broker.chat_answered(_CHAT, _question_text(), said)["asked"] is False
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == []
+
+
+@pytestmark_broker
+def test_an_answer_for_another_chat_or_other_keys_opens_nothing(claude_chat, checked):
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    _question(claude_chat)
+    _answered(claude_chat, "1 week")
+    assert passbook_broker.chat_answered("f8fe751f-0000-4000-8000-000000000999", _question_text(), "1 week")["asked"] is False
+    assert passbook_broker.chat_answered(_CHAT, _question_text(("BETA",)), "1 week")["asked"] is False
+    assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == []

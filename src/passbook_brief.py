@@ -463,6 +463,8 @@ HOOK_ARGS = ("hook", "claude-code")
 # PassBook's MCP form unseen, so these are asked about with the hook's question card too (passbook_hook.py).
 MCP_MATCHER = "mcp__.*passbook.*__(run_with_credentials|proxy_request)"
 HOOK_MATCHERS = ("Bash", MCP_MATCHER)
+# And as PassBook's question is answered, so a week raises Touch ID before the agent's next turn.
+HOOK_EVENTS = {"PreToolUse": HOOK_MATCHERS, "PostToolUse": ("AskUserQuestion",)}
 
 
 def hook_entry(command: str = "") -> dict[str, object]:
@@ -492,25 +494,30 @@ def _hook_register(path: Path, entry: dict[str, object], *, remove: bool) -> str
     hooks = data.get("hooks")
     if hooks is not None and not isinstance(hooks, dict):
         return "left alone: hooks is not an object"
-    groups = (hooks or {}).get("PreToolUse")
-    if groups is not None and not isinstance(groups, list):
-        return "left alone: PreToolUse is not a list"
-    groups = list(groups or [])
-    ours = [{"matcher": matcher, "hooks": [entry]} for matcher in HOOK_MATCHERS]
-    kept = [group for group in groups if not _is_ours(group)]
-    if remove:
-        if len(kept) == len(groups):
-            return "not registered"
-        updated = kept
-    else:
-        if all(group in groups for group in ours) and len(kept) == len(groups) - len(ours):
-            return "already registered"
-        updated = kept + ours
     hooks = dict(hooks or {})
-    if updated:
-        hooks["PreToolUse"] = updated
-    else:
-        hooks.pop("PreToolUse", None)
+    changed = False
+    for event, matchers in HOOK_EVENTS.items():
+        groups = hooks.get(event)
+        if groups is not None and not isinstance(groups, list):
+            return f"left alone: {event} is not a list"
+        groups = list(groups or [])
+        ours = [{"matcher": matcher, "hooks": [entry]} for matcher in matchers]
+        kept = [group for group in groups if not _is_ours(group)]
+        if remove:
+            updated = kept
+        elif all(group in groups for group in ours) and len(kept) == len(groups) - len(ours):
+            continue
+        else:
+            updated = kept + ours
+        if updated == groups:
+            continue
+        changed = True
+        if updated:
+            hooks[event] = updated
+        else:
+            hooks.pop(event, None)
+    if not changed:
+        return "not registered" if remove else "already registered"
     if hooks:
         data["hooks"] = hooks
     else:

@@ -630,6 +630,8 @@ def test_the_prompt_hook_is_added_beside_the_persons_own(claude_settings):
     assert groups[1:] == [{"matcher": "Bash", "hooks": hook},
                           {"matcher": "mcp__.*passbook.*__(run_with_credentials|proxy_request)", "hooks": hook}], \
         "and PassBook's own MCP tools, which Claude Code's app never draws PassBook's form for"
+    assert data["hooks"]["PostToolUse"] == [{"matcher": "AskUserQuestion", "hooks": hook}], \
+        "and as PassBook's question is answered, so Touch ID does not wait for the agent's next turn"
     assert brief.hooked(claude_settings)
 
 

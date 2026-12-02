@@ -4,6 +4,22 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Touch ID comes up as you pick "1 week", not after the agent's next turn
+
+Liam, 2026-12-03: "the one through the Scout notch, when I press 1 week, it usually takes like 5 to 10 seconds before
+I get the passkey prompt."
+
+The answer reached Claude Code at once. Touch ID then waited for the agent to take its next turn and run its command
+again: Claude Code's transcripts for 2026-12-02 show 1.8 to 7 seconds between the answer and that re-run (once 57).
+
+- PassBook's Claude Code hook now also runs as the question card returns (PostToolUse on AskUserQuestion). A week, a
+  month or until-ended opens the request and raises Touch ID right then. The agent's re-run finds the key already
+  granted, or joins that same request: one card, one prompt.
+- Once, an hour and Don't allow are unchanged: the chat answers those itself, at the re-run.
+- The app reads only the waiting requests before it asks for Touch ID (`approve --json`, 0.12 s, in place of the whole
+  state, 0.39 s).
+- `passbook brief install` (and `passbook update`) add the PostToolUse entry beside the others.
+
 ## [1.10.58] — 2026-12-03
 
 ### A key's note reaches the agent and its owner before the key is used

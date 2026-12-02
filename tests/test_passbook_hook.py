@@ -426,3 +426,39 @@ def test_passbook_run_says_the_note_before_it_starts(capsys):
     assert err == f"passbook: the owner's note on OPENAI_API_KEY: {NOTE}\n"
     passbook_cli._say_key_notes([])
     assert capsys.readouterr().err == "", "a whole-store run does not print every note in the store"
+
+
+# ── as PassBook's question is answered ─────────────────────────────────────
+
+_ASKED = {"questions": [{"question": "🔑 Let Claude Code use K? For: x", "header": "PassBook", "options": []},
+                        {"question": "Which colour?", "header": "Other", "options": []}]}
+
+
+@pytest.mark.parametrize("response", [
+    {"questions": [], "answers": {"🔑 Let Claude Code use K? For: x": "1 week", "Which colour?": "Blue"}},
+    'User has answered your questions: "🔑 Let Claude Code use K? For: x"="1 week", "Which colour?"="Blue".',
+])
+def test_the_answer_to_passbooks_question_is_read_in_either_shape(response):
+    from passbook_hook import answers_in
+
+    assert answers_in(_ASKED, response) == {"🔑 Let Claude Code use K? For: x": "1 week"}, "only PassBook's question"
+    assert answers_in(_ASKED, None) == {"🔑 Let Claude Code use K? For: x": ""}, "not found: the broker reads the chat"
+
+
+def test_passbook_is_told_as_the_question_is_answered_and_claude_code_is_told_nothing():
+    from passbook_hook import decide
+
+    told = []
+
+    class Broker:
+        @staticmethod
+        def chat_answered(session, question, said):
+            told.append((session, question, said))
+
+    out = decide({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "session_id": "s1",
+                  "tool_input": _ASKED, "tool_response": {"answers": {"🔑 Let Claude Code use K? For: x": "1 week"}}},
+                 broker=Broker)
+    assert out is None and told == [("s1", "🔑 Let Claude Code use K? For: x", "1 week")]
+    assert decide({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {
+        "questions": [{"question": "Which colour?", "header": "Other"}]}, "tool_response": {}}, broker=Broker) is None
+    assert len(told) == 1, "a question that is not PassBook's is none of its business"

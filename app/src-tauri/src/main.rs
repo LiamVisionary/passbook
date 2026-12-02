@@ -4589,7 +4589,11 @@ fn answer_from_link(app: tauri::AppHandle, link: answer::AnswerLink) {
                 let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus();
             }
         };
-        match state().map(|snapshot| answer::plan(&snapshot, &link, passbook_biometric::status().available)) {
+        // Only the waiting list, not the whole state: Touch ID comes up about a quarter of a second sooner
+        // (`approve --json` 0.12 s against `state` 0.39 s on the M2 Max, 2026-12-03).
+        let waiting = run_json(&["approve", "--json"])
+            .map(|listed| serde_json::json!({ "broker": { "pending": listed.get("pending").cloned().unwrap_or_default() } }));
+        match waiting.map(|snapshot| answer::plan(&snapshot, &link, passbook_biometric::status().available)) {
             Ok(answer::Plan::TouchId { prompt, args }) => {
                 // Cancelled or not recognised: the request waits, as it was, and nothing is shown.
                 if passbook_biometric::authenticate(&prompt).is_ok() {

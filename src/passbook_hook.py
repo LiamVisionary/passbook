@@ -295,8 +295,46 @@ def _note_gate(keys: list[str], payload: Mapping[str, Any], again: str) -> tuple
     return notes, _decision("deny", note_first(unread, again))
 
 
+def answers_in(tool_input: Mapping[str, Any], response: Any) -> dict[str, str]:
+    """PassBook's questions in an AskUserQuestion call and what was picked for each, {question: label}.
+
+    Claude Code's docs give no shape for this tool's response, so both seen forms are read: an `answers` map,
+    and the text the agent is given ("question"="label"). A question with no answer found maps to "".
+    """
+    asked = [str(q.get("question") or "") for q in (tool_input.get("questions") or [])
+             if isinstance(q, Mapping) and str(q.get("header") or "").strip() == "PassBook"]
+    found: dict[str, str] = {}
+    held = response.get("answers") if isinstance(response, Mapping) else None
+    if isinstance(held, Mapping):
+        found.update({str(k): str(v) for k, v in held.items()})
+    text = response if isinstance(response, str) else json.dumps(response) if response is not None else ""
+    for question in asked:
+        if question not in found:
+            match = re.search(re.escape(f'"{question}"="') + r'([^"]{1,80})"', text)
+            if match:
+                found[question] = match.group(1)
+    return {question: found.get(question, "") for question in asked}
+
+
+def answered(payload: Mapping[str, Any], *, broker=None) -> None:
+    """PostToolUse on AskUserQuestion: tell PassBook at once, so a week raises Touch ID without waiting for the
+    agent's next turn (passbook_broker._chat_answered). Says nothing to Claude Code."""
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
+    picked = answers_in(tool_input, payload.get("tool_response"))
+    if not picked:
+        return
+    if broker is None:
+        import passbook_broker as broker
+    session = str(payload.get("session_id") or "")
+    for question, said in picked.items():
+        broker.chat_answered(session, question, said)
+
+
 def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     """Claude Code's answer for this PreToolUse event, or None to say nothing."""
+    if str(payload.get("hook_event_name") or "") == "PostToolUse" and payload.get("tool_name") == "AskUserQuestion":
+        answered(payload, broker=broker)
+        return None
     if str(payload.get("hook_event_name") or "") != "PreToolUse":
         return None
     mode = str(payload.get("permission_mode") or "")

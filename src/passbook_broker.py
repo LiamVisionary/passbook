@@ -630,6 +630,9 @@ def _queue(app: str, keys: list[str], reason: str,
         if same is not None:
             # The same agent asking again for the same keys: one request, not a second card.
             revived = bool(same.pop("_stopped_at", None))
+            # Opened the moment the owner answered in the chat (_chat_answered): its Touch ID is already up.
+            ahead = bool(same.pop("_ahead", False))
+            revived = revived and not ahead
             same.pop("stopped", None)
             same["_waiters"] = int(same.get("_waiters") or 0) + 1
             if revived:
@@ -2305,7 +2308,7 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                             "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
                             "command_sha": command_sha, "transcript": transcript,
                             "tool_use_id": tool_use_id, "session": session,
-                            "question": question, "created": now, "roots": list(roots)}
+                            "question": question, "created": now, "roots": list(roots), "reason": reason}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
@@ -2790,6 +2793,78 @@ def _spend_mcp_answer(caller: Mapping[str, Any] | None, *, app: str, asked: list
     return _spend_question(held, asked=asked, app=app, workspace=workspace, root=root)
 
 
+# ── Touch ID as the chat's answer comes in ────────────────────────────────
+#
+# Liam, 2026-12-02: "when I press 1 week, it usually takes like 5 to 10 seconds before I get the passkey prompt".
+# The answer reached Claude Code at once; what followed was the agent's next turn. Claude Code's transcripts that day:
+# 1.8 to 7.0 seconds from the answer to the re-run (once 56.7), and Touch ID waited for the re-run. PassBook's hook
+# now also runs as the question card returns (PostToolUse on AskUserQuestion, passbook_hook.py), so a week or longer
+# opens the request and raises Touch ID then. The re-run joins that request, or finds the key already granted.
+
+
+def _chat_answered(payload: Mapping[str, Any], root: Path | None,
+                   caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    session = str(payload.get("session") or "")
+    question = str(payload.get("question") or "")
+    if not _TOOL_USE_ID.match(session) or not question:
+        return {"ok": True, "asked": False}
+    now = time.time()
+    with _PENDING_LOCK:
+        found = [(held["created"], name) for name, held in _TICKETS.items()
+                 if held.get("question") and held.get("session") == session and held["expires"] > now
+                 and not held.get("ahead") and all(key in question for key in held["keys"])]
+        held = _TICKETS.get(max(found)[1]) if found else None
+    if held is None:
+        return {"ok": True, "asked": False}
+    said = str(payload.get("said") or "")
+    for _ in range(4):  # the transcript may not hold the answer yet when the hook runs
+        if said:
+            break
+        said = _question_answer(held)
+        if not said:
+            time.sleep(0.25)
+    meaning, seconds = question_said(said)
+    span = _link_span(seconds) if meaning == "window" else ""
+    if not span:
+        return {"ok": True, "asked": False}  # once, an hour or no: the re-run answers those, as before
+    app, agent, keys = held["app"], held.get("agent") or "", list(held["keys"])
+    workspace, project = held["workspace"], held.get("project") or ""
+    with _PENDING_LOCK:
+        held["ahead"] = True
+        same = _open_request(app, agent, keys, workspace, project)
+        if same is not None:
+            request_id = same["id"]
+            same["touch_id"] = span
+        else:
+            request_id = secrets.token_hex(4)
+            _PENDING[request_id] = {
+                "id": request_id, "app": app, "keys": sorted(keys),
+                "reason": str(held.get("reason") or "asked in Claude Code's question card"),
+                "kind": "read", "agent": agent, "asker": access.agent_label(agent) if agent else app,
+                "account": "", "where": _where_of(caller), "picture": "", "agent_kind": "",
+                "workspace": workspace, "project": project, "_root": str(store_root(root)), "_waiters": 0,
+                "asked": access._stamp(access._now()), "decision": "", "event": threading.Event(),
+                "wait": int(_approval_timeout()),
+                "choices": [dict(choice) for choice in access.GRANT_CHOICES],
+                "_party": _party_of(caller), "touch_id": span,
+                # Nobody waits on it yet: kept like a request whose agent stopped waiting, for its re-run to join.
+                "_stopped_at": now, "_ahead": True,
+            }
+    _record("ask", keys, app=app, granted=False,
+            reason=f"{said} picked in Claude Code's question card: PassBook asked for Touch ID as it was answered",
+            workspace=workspace, root=root)
+    _ask_touch_id(request_id, span)
+    return {"ok": True, "asked": True, "id": request_id}
+
+
+def chat_answered(session: str, question: str, said: str = "", *, root: Path | None = None,
+                  timeout: float = 4.0) -> dict[str, Any] | None:
+    """The hook's report that PassBook's question was answered in Claude Code. None when no broker knows it."""
+    answer = _ask({"op": "chat_answered", "session": session, "question": question, "said": said},
+                  root=root, timeout=timeout)
+    return answer if isinstance(answer, dict) and answer.get("ok") else None
+
+
 def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                 caller: Mapping[str, Any] | None) -> dict[str, Any]:
     """For PassBook's Claude Code hook, before a `passbook run` is allowed to start.
@@ -2851,9 +2926,11 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                 _record("ask", asked, app=app, granted=False,
                         reason=f"{label} asked for in Claude Code's question card: answered in PassBook, "
                                "with Touch ID", workspace=workspace, root=root)
-                # The run that follows queues the request; PassBook then asks for Touch ID at once.
-                _wish_touch_id(app=app, agent=agent, workspace=workspace, project=project, keys=asked,
-                               span=_link_span(seconds), said=label)
+                # The run that follows queues the request; PassBook then asks for Touch ID at once. Not again when
+                # it already asked as the answer came in (_chat_answered).
+                if not (held or {}).get("ahead"):
+                    _wish_touch_id(app=app, agent=agent, workspace=workspace, project=project, keys=asked,
+                                   span=_link_span(seconds), said=label)
                 return {"ok": True, "needed": True, "step": "window", "said": label}
             # Never asked, or not answered: Claude Code's own prompt, once. Where that prompt is not
             # shown (bypassPermissions), PassBook's window asks instead.
@@ -3883,6 +3960,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _proxy(payload, root, caller)
     if operation == "chat_offer":
         return _chat_offer(payload, root, caller)
+    if operation == "chat_answered":
+        return _chat_answered(payload, root, caller)
     if operation == "rules":
         return _rules_op(payload, root, caller)
     if operation == "ledger":

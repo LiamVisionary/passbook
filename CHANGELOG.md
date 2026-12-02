@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.55] — 2026-12-02
+
 ### "1 week" in the chat's PassBook question brings up Touch ID at once
 
 Liam, 2026-12-02: "When I press 1 week in the Scout notch for the approval, it does nothing at all. It's supposed

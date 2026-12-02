@@ -202,3 +202,65 @@ def test_the_hook_says_it_can_ask_with_the_question_card():
     broker = _Broker(_CARD)
     hook.decide(_event("passbook run --only PEXELS_API_KEY -- curl x"), broker=broker)
     assert broker.asked[0]["question"] is True
+
+
+# ── PassBook's own MCP tools ───────────────────────────────────────────────
+
+def test_passbooks_mcp_tools_are_read_as_the_server_reads_them():
+    import passbook_broker
+    from passbook_hook import mcp_call
+
+    run = mcp_call("mcp__passbook__run_with_credentials",
+                   {"command": ["node", "", "deploy.js"], "keys": ["B", "A", " "], "reason": "ship"})
+    assert run == {"keys": ["A", "B"], "reason": "ship", "sha": passbook_broker.command_sha(["node", "deploy.js"])}
+    proxy = mcp_call("mcp__my-passbook__proxy_request",
+                     {"url": "https://api.x.test/v1?k={{API_KEY}}", "method": "post",
+                      "headers": {"Authorization": "Bearer {{TOKEN}}"}})
+    assert proxy["keys"] == ["API_KEY", "TOKEN"]
+    assert proxy["sha"] == passbook_broker.proxy_sha("POST", "https://api.x.test/v1?k={{API_KEY}}")
+    for name in ("mcp__passbook__list_credentials", "mcp__other__run_with_credentials", "Bash", "run_with_credentials"):
+        assert mcp_call(name, {"command": ["x"], "keys": ["A"]}) is None, name
+    assert mcp_call("mcp__passbook__run_with_credentials", {"command": ["x"], "keys": []}) is None
+    assert mcp_call("mcp__passbook__proxy_request", {"url": "https://no.keys.test"}) is None
+
+
+def test_an_mcp_call_gets_the_question_card_and_is_told_to_call_again():
+    from passbook_hook import decide
+
+    asked = {}
+
+    class Broker:
+        @staticmethod
+        def chat_offer(keys, **kwargs):
+            asked.update(keys=keys, **kwargs)
+            return {"ok": True, "needed": True, "step": "question",
+                    "card": {"ticket": "t", "keys": keys, "asker": "Claude Code",
+                             "question": {"header": "PassBook", "options": ["Allow once", "1 hour", "1 week", "Don't allow"]}}}
+
+    said = decide({"hook_event_name": "PreToolUse", "tool_name": "mcp__passbook__run_with_credentials",
+                   "permission_mode": "default", "session_id": "s", "tool_use_id": "toolu_1", "transcript_path": "/t",
+                   "tool_input": {"command": ["true"], "keys": ["LM_STUDIO_MODEL"], "reason": "test"}}, broker=Broker)
+    out = said["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny"
+    assert "AskUserQuestion" in out["permissionDecisionReason"]
+    assert "call the same tool again with exactly the same arguments" in out["permissionDecisionReason"]
+    assert asked["mcp"] is True and asked["prompt"] is False and asked["app"] == "claude-code"
+    assert asked["question"] is True and asked["keys"] == ["LM_STUDIO_MODEL"]
+
+
+@pytest.mark.parametrize("step, said, decision", [("allow", "Allow once", "allow"), ("window", "1 week", "allow"),
+                                                  ("deny", "Don't allow", "deny")])
+def test_the_mcp_call_after_the_answer_goes_on_or_stops(step, said, decision):
+    from passbook_hook import decide
+
+    class Broker:
+        @staticmethod
+        def chat_offer(keys, **kwargs):
+            return {"ok": True, "needed": True, "step": step, "said": said}
+
+    out = decide({"hook_event_name": "PreToolUse", "tool_name": "mcp__passbook__run_with_credentials",
+                  "permission_mode": "default", "tool_input": {"command": ["true"], "keys": ["K"]}},
+                 broker=Broker)["hookSpecificOutput"]
+    assert out["permissionDecision"] == decision
+    if step == "window":
+        assert "Touch ID" in out["permissionDecisionReason"]

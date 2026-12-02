@@ -459,6 +459,10 @@ def registered(runtime: Runtime, root: Path | None = None) -> bool:
 
 CLAUDE_SETTINGS = ".claude/settings.json"
 HOOK_ARGS = ("hook", "claude-code")
+# PassBook's own MCP tools that use a key, whatever the owner named the server: Claude Code's desktop app declines
+# PassBook's MCP form unseen, so these are asked about with the hook's question card too (passbook_hook.py).
+MCP_MATCHER = "mcp__.*passbook.*__(run_with_credentials|proxy_request)"
+HOOK_MATCHERS = ("Bash", MCP_MATCHER)
 
 
 def hook_entry(command: str = "") -> dict[str, object]:
@@ -492,16 +496,16 @@ def _hook_register(path: Path, entry: dict[str, object], *, remove: bool) -> str
     if groups is not None and not isinstance(groups, list):
         return "left alone: PreToolUse is not a list"
     groups = list(groups or [])
-    ours = {"matcher": "Bash", "hooks": [entry]}
+    ours = [{"matcher": matcher, "hooks": [entry]} for matcher in HOOK_MATCHERS]
     kept = [group for group in groups if not _is_ours(group)]
     if remove:
         if len(kept) == len(groups):
             return "not registered"
         updated = kept
     else:
-        if ours in groups and len(kept) == len(groups) - 1:
+        if all(group in groups for group in ours) and len(kept) == len(groups) - len(ours):
             return "already registered"
-        updated = kept + [ours]
+        updated = kept + ours
     hooks = dict(hooks or {})
     if updated:
         hooks["PreToolUse"] = updated

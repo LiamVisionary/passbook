@@ -1962,3 +1962,89 @@ def test_an_allow_a_hook_gave_is_recorded_after_the_command_ran(claude_chat, mon
     while not seen and time.monotonic() < deadline:
         time.sleep(0.02)
     assert seen and seen[0][1] == ["ALPHA"] and "allowed by a hook, not in the chat" in seen[0][2]["reason"]
+
+
+# ── an MCP call in Claude Code, answered with the chat's PassBook question ──
+#
+# Liam, 2026-12-02: "No card appeared. I got a Passbook macOS notification." Claude Code's app declines the MCP
+# form unseen, so PassBook's hook asks about `run_with_credentials` with the question card. Once or an hour is
+# spent by that chat's MCP call (found by the processes above the hook); a week or longer raises Touch ID.
+
+_MCP_ARGV = [sys.executable, "-c", "import os; print(len(os.environ.get('ALPHA', '')))"]
+
+
+def _mcp_question(transcript: Path) -> dict:
+    answer = passbook_broker.chat_offer(["ALPHA"], app="claude-code", reason="a job", project=passbook.project(),
+                                        agent="claude-code", transcript=str(transcript), tool_use_id=_CALL,
+                                        session=_CHAT, question=True, prompt=False, mcp=True,
+                                        command_hash=passbook_broker.command_sha(_MCP_ARGV))
+    assert answer and answer.get("ok"), answer
+    return answer
+
+
+def _mcp_call(argv=None, timeout: float = 30.0) -> dict:
+    """What `passbook mcp` sends for run_with_credentials, from a process inside this chat (this test's)."""
+    return passbook_broker._ask({"op": "spawn", "app": "claude-code", "agent": "claude-code", "keys": ["ALPHA"],
+                                 "command": list(argv or _MCP_ARGV), "reason": "a job",
+                                 "project": passbook.project()}, timeout=timeout) or {}
+
+
+def _mcp_answered(transcript: Path, said: str) -> dict:
+    access.write_policy({"default": {"mode": "always"}, "agents": {"mode": "ask"}})
+    first = _mcp_question(transcript)
+    assert first["step"] == "question" and first["card"]["keys"] == ["ALPHA"]
+    _answered(transcript, said)
+    return _mcp_question(transcript)
+
+
+@pytestmark_broker
+def test_allow_once_in_the_question_runs_that_mcp_call_once(claude_chat, checked):
+    assert _mcp_answered(claude_chat, "Allow once")["step"] == "allow"
+    ran = _mcp_call()
+    assert ran.get("ok") is True and ran["stdout"].strip() == str(len("a-value")), ran
+    assert access.sessions() == [], "once leaves nothing open"
+    box, thread = _background(_mcp_call)
+    assert _waiting()["keys"] == ["ALPHA"], "the answer was spent: the next call asks again"
+    passbook_broker._ask({"op": "resolve", "id": _waiting()["id"], "approve": False})
+    thread.join(timeout=20)
+
+
+@pytestmark_broker
+def test_an_hour_in_the_question_is_an_hour_for_the_mcp_call(claude_chat, checked):
+    assert _mcp_answered(claude_chat, "1 hour")["step"] == "allow"
+    assert _mcp_call().get("ok") is True
+    held = access.sessions()
+    assert held and held[0]["duration_seconds"] == 3600 and held[0]["keys"] == ["ALPHA"]
+
+
+@pytestmark_broker
+def test_a_week_in_the_question_raises_touch_id_for_the_mcp_call(claude_chat, checked):
+    assert _mcp_answered(claude_chat, "1 week")["step"] == "window"
+    ran = _mcp_call()
+    assert ran["denied"] == ["ALPHA"] and ran["why"]["ALPHA"] == "no answer in time", "nobody touched the sensor here"
+    assert _waiting()["touch_id"] == "7d" and access.sessions() == []
+
+
+@pytestmark_broker
+def test_dont_allow_in_the_question_stops_the_mcp_call_before_it_runs(claude_chat, checked):
+    assert _mcp_answered(claude_chat, "Don't allow")["step"] == "deny"
+
+
+@pytestmark_broker
+@needs_a_process_table
+@needs_a_posix_shell
+def test_only_that_chats_mcp_call_for_that_command_can_spend_the_answer(claude_chat, checked):
+    home, _ = checked
+    assert _mcp_answered(claude_chat, "Allow once")["step"] == "allow"
+    other = _background(lambda: _mcp_call(argv=[sys.executable, "-c", "print('something else')"]))
+    assert _waiting()["keys"] == ["ALPHA"], "another command asks for itself"
+    passbook_broker._ask({"op": "resolve", "id": _waiting()["id"], "approve": False})
+    other[1].join(timeout=20)
+    # A program outside this chat (handed to init, like any other app's) sends the very same call.
+    _from_outside(home, {"op": "spawn", "app": "claude-code", "agent": "claude-code", "keys": ["ALPHA"],
+                         "command": _MCP_ARGV, "reason": "a job", "project": passbook.project()})
+    outside = _waiting(timeout=10)
+    assert outside["keys"] == ["ALPHA"], "it was not given the chat's answer: it waits like any request"
+    passbook_broker._ask({"op": "resolve", "id": outside["id"], "approve": False})
+    time.sleep(0.5)
+    assert _mcp_call().get("ok") is True, "and the chat's own call still has it"

@@ -626,8 +626,10 @@ def test_the_prompt_hook_is_added_beside_the_persons_own(claude_settings):
     assert data["hooks"]["Stop"] == SETTINGS["hooks"]["Stop"]
     groups = data["hooks"]["PreToolUse"]
     assert groups[0] == SETTINGS["hooks"]["PreToolUse"][0]
-    assert groups[1] == {"matcher": "Bash", "hooks": [
-        {"type": "command", "command": '"/bin/passbook" hook claude-code', "timeout": 10}]}
+    hook = [{"type": "command", "command": '"/bin/passbook" hook claude-code', "timeout": 10}]
+    assert groups[1:] == [{"matcher": "Bash", "hooks": hook},
+                          {"matcher": "mcp__.*passbook.*__(run_with_credentials|proxy_request)", "hooks": hook}], \
+        "and PassBook's own MCP tools, which Claude Code's app never draws PassBook's form for"
     assert brief.hooked(claude_settings)
 
 
@@ -638,7 +640,20 @@ def test_the_prompt_hook_is_added_once_and_follows_the_command(claude_settings):
     brief.register_hook(_runtimes("claude"), root=claude_settings, command="/new/passbook")
     groups = json.loads((claude_settings / ".claude/settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
     ours = [g for g in groups if "hook claude-code" in g["hooks"][0]["command"]]
-    assert len(ours) == 1 and ours[0]["hooks"][0]["command"].startswith('"/new/passbook"')
+    assert len(ours) == 2 and all(g["hooks"][0]["command"].startswith('"/new/passbook"') for g in ours)
+    assert len(groups) == 3, "the old entries were replaced, not added to"
+
+
+def test_an_install_from_before_mcp_calls_were_asked_about_gains_them(claude_settings):
+    """1.10.56 and earlier registered the Bash entry alone; the next install adds the MCP one and keeps one Bash."""
+    path = claude_settings / ".claude/settings.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [
+        {"type": "command", "command": '"/bin/passbook" hook claude-code', "timeout": 10}]})
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    assert brief.register_hook(_runtimes("claude"), root=claude_settings, command="/bin/passbook")[0]["state"] == "registered"
+    groups = json.loads(path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert [g["matcher"] for g in groups] == ["Bash|Read", "Bash", brief.MCP_MATCHER]
 
 
 def test_taking_the_prompt_hook_out_leaves_the_settings_as_they_were(claude_settings):

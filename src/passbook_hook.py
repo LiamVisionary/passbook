@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -147,14 +148,56 @@ def _prompt_text(card: Mapping[str, Any]) -> str:
     return f"PassBook{where}: the agent never sees the key."
 
 
+# PassBook's own MCP tools that use a key. Claude Code's desktop app declines PassBook's MCP form unseen, so a
+# call to one of these is asked about with the same question card as `passbook run` (Liam, 2026-12-02: "No card
+# appeared. I got a Passbook macOS notification."). The server is whatever the owner named it ("passbook").
+_MCP_TOOL = re.compile(r"^mcp__([A-Za-z0-9_-]*passbook[A-Za-z0-9_-]*)__(run_with_credentials|proxy_request)$")
+# The name Claude Code gives itself over MCP, which is the app a call from its PassBook server goes by.
+MCP_CLIENT = "claude-code"
+
+
+def mcp_call(tool_name: str, tool_input: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Keys, reason and what a PassBook MCP call does, read as the server and the broker read them."""
+    found = _MCP_TOOL.match(str(tool_name or ""))
+    if not found:
+        return None
+    reason = str(tool_input.get("reason") or "")[:200]
+    if found.group(2) == "run_with_credentials":
+        argv = [str(part) for part in (tool_input.get("command") or []) if str(part) != ""] \
+            if isinstance(tool_input.get("command"), list) else []
+        keys = sorted({str(key).strip() for key in (tool_input.get("keys") or []) if str(key).strip()}) \
+            if isinstance(tool_input.get("keys"), list) else []
+        if not argv or not keys:
+            return None
+        import passbook_broker
+        return {"keys": keys, "reason": reason, "sha": passbook_broker.command_sha(argv)}
+    import passbook_broker
+    import passbook_grant
+    url = str(tool_input.get("url") or "")
+    body = tool_input.get("body")
+    body_text = "" if body is None else (body if isinstance(body, str) else json.dumps(body))
+    headers = tool_input.get("headers") if isinstance(tool_input.get("headers"), Mapping) else {}
+    keys = passbook_grant.placeholders(url, body_text, *[str(v) for v in headers.values()])
+    if not keys:
+        return None
+    return {"keys": keys, "reason": reason,
+            "sha": passbook_broker.proxy_sha(str(tool_input.get("method") or "GET"), url)}
+
+
 def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     """Claude Code's answer for this PreToolUse event, or None to say nothing."""
-    if str(payload.get("hook_event_name") or "") != "PreToolUse" or payload.get("tool_name") != "Bash":
+    if str(payload.get("hook_event_name") or "") != "PreToolUse":
         return None
     mode = str(payload.get("permission_mode") or "")
     if mode in _SILENT_MODES:
         return None
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
+    if payload.get("tool_name") != "Bash":
+        try:
+            called = mcp_call(str(payload.get("tool_name") or ""), tool_input)
+        except Exception:  # noqa: BLE001 - a hook that fails says nothing
+            called = None
+        return _decide_mcp(payload, called, broker=broker) if called else None
     command = str(tool_input.get("command") or "")
     if "passbook" not in command:
         return None
@@ -214,6 +257,44 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     }}
 
 
+def _decide_mcp(payload: Mapping[str, Any], called: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
+    """The question card for a PassBook MCP call. Claude Code's plain prompt is never used for these: the MCP
+    server cannot name the chat it runs in, so its answer is found by the processes above it instead."""
+    import passbook
+    import passbook_access as access
+
+    if broker is None:
+        import passbook_broker as broker
+    environ = {**os.environ}
+    environ.setdefault("PASSBOOK_AGENT", "claude-code")
+    agent = access.agent_runtime(environ) or "claude-code"
+    cwd = str(payload.get("cwd") or "")
+    try:
+        project = passbook.project(cwd=Path(cwd)) if cwd else passbook.project()
+    except Exception:  # noqa: BLE001
+        project = ""
+    answer = broker.chat_offer(called["keys"], app=MCP_CLIENT, reason=called["reason"], project=project,
+                               agent=agent, environ=environ, transcript=str(payload.get("transcript_path") or ""),
+                               tool_use_id=str(payload.get("tool_use_id") or ""),
+                               session=str(payload.get("session_id") or ""), question=True, prompt=False,
+                               mcp=True, command_hash=called["sha"])
+    step = str((answer or {}).get("step") or "")
+    said = str((answer or {}).get("said") or "")
+    if step == "allow":
+        return _decision("allow", f"PassBook: answered in this chat ({said}).")
+    if step == "deny":
+        return _decision("deny", f"PassBook: its owner answered \"{said}\". Nothing was run. "
+                                 "Do not call it again unless they ask you to.")
+    if step == "window":
+        return _decision("allow", f"PassBook: {said} is confirmed in PassBook with Touch ID, which it asks for "
+                                  "now. The call waits for that answer.")
+    card = (answer or {}).get("card")
+    if step == "question" and isinstance(card, Mapping) and card.get("ticket"):
+        return _decision("deny", question_instructions(card, called["reason"], again="call the same tool again "
+                                                       "with exactly the same arguments"))
+    return None
+
+
 def _decision(what: str, why: str) -> dict[str, Any]:
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": what,
                                    "permissionDecisionReason": why}}
@@ -229,7 +310,8 @@ OPTION_WORDS = {"Allow once": "This command, one time",
                 "Don't allow": "Nothing runs"}
 
 
-def question_instructions(card: Mapping[str, Any], reason: str) -> str:
+def question_instructions(card: Mapping[str, Any], reason: str,
+                          again: str = "run exactly the same command again, unchanged") -> str:
     keys = [str(key) for key in card.get("keys") or []]
     who = str(card.get("asker") or "This agent")
     question = f"{MARK} Let {who} use {', '.join(keys)}?" + (f" For: {reason.strip()}" if reason.strip() else "")
@@ -240,7 +322,7 @@ def question_instructions(card: Mapping[str, Any], reason: str) -> str:
                             "multiSelect": False, "options": options}]}
     return ("PassBook: this needs its owner's answer before it runs. Ask them now with the AskUserQuestion "
             "tool, using exactly this input: " + json.dumps(asked, ensure_ascii=False)
-            + " Then run exactly the same command again, unchanged, whatever they answer. "
+            + f" Then {again}, whatever they answer. "
               "Never answer it yourself and do not run anything else with these keys first.")
 
 

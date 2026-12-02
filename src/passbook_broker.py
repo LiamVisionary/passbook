@@ -581,6 +581,15 @@ def _take_touch_id_wish(app: str, agent: str, workspace: str, project: str, keys
     return {}
 
 
+def _touch_id_wished(app: str, agent: str, workspace: str, project: str, keys: Iterable[str]) -> bool:
+    now = time.time()
+    wanted = sorted(set(keys))
+    with _PENDING_LOCK:
+        return any(wish["expires"] > now and wish["app"] == app and wish["agent"] == (agent or "")
+                   and wish["workspace"] == workspace and wish["project"] == (project or "") and wish["keys"] == wanted
+                   for wish in _TOUCH_ID_WISHES)
+
+
 def _ask_touch_id(request_id: str, span: str) -> None:
     """Hand PassBook's app the request to confirm with Touch ID now. Never raises and never waits."""
     if sys.platform != "darwin" or os.environ.get("PASSBOOK_NO_LAUNCH") or os.environ.get("PASSBOOK_NO_NOTIFY"):
@@ -2270,7 +2279,8 @@ def _not_a_persons_allow(transcript: str, tool_use_id: str) -> str:
 def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project: str,
                policy: Mapping[str, Any], agent: str = "", *, prompt: bool = False,
                command_sha: str = "", transcript: str = "",
-               tool_use_id: str = "", session: str = "", question: bool = False) -> dict[str, Any] | None:
+               tool_use_id: str = "", session: str = "", question: bool = False,
+               roots: Sequence[int] = ()) -> dict[str, Any] | None:
     choices = access.chat_choices(policy)
     if not choices:
         return None
@@ -2295,7 +2305,7 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                             "prompt": prompt, "not_before": now + PROMPT_NOT_BEFORE if prompt else 0.0,
                             "command_sha": command_sha, "transcript": transcript,
                             "tool_use_id": tool_use_id, "session": session,
-                            "question": question, "created": now}
+                            "question": question, "created": now, "roots": list(roots)}
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
@@ -2552,7 +2562,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  reason: str, caller: Mapping[str, Any] | None = None,
                  chat: Mapping[str, Any] | None = None,
                  agent: str = "", waiting=None, account: str = "",
-                 face: Mapping[str, str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+                 face: Mapping[str, str] | None = None,
+                 command_sha: str = "") -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -2581,6 +2592,16 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                     workspace=workspace, root=root)
             allowed.extend(asked)
             asked = []
+    if asked and caller:
+        # The owner answered this chat's PassBook question for this very MCP call (passbook_hook.py).
+        said = _spend_mcp_answer(caller, app=app, asked=asked, workspace=workspace, project=project,
+                                 command_sha=command_sha, root=root)
+        if said == "approve":
+            allowed.extend(asked)
+            asked = []
+        elif said == "deny":
+            refused.extend((key, "declined") for key in asked)
+            asked = []
     if asked and isinstance(chat, Mapping):
         if chat.get("ticket") or chat.get("session"):
             said = _chat_answer(chat, app=app, asked=asked, workspace=workspace,
@@ -2591,7 +2612,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             elif said == "deny":
                 refused.extend((key, "declined") for key in asked)
                 asked = []
-        elif chat.get("offer"):
+        elif chat.get("offer") and not _touch_id_wished(app, agent, workspace, project, asked):
+            # (A span picked in the chat's question that is confirmed with Touch ID goes straight to PassBook.)
             card = _chat_card(app, asked, reason, workspace, project, policy, agent)
             if card is not None:
                 _record("ask", asked, app=app, granted=False, reason=reason or "asked in the agent's chat",
@@ -2712,6 +2734,62 @@ def _account_of(payload: Mapping[str, Any]) -> str:
     return said if access._EMAIL.match(said) else ""
 
 
+# ── an MCP call in Claude Code, answered in the chat's PassBook question ──
+#
+# Liam, 2026-12-02: "No card appeared. I got a Passbook macOS notification." Claude Code's desktop app declines
+# PassBook's MCP form unseen (seen 2026-11-29, again 14:21:09 that day), so an agent's `run_with_credentials`
+# could only wait in the window. PassBook's hook (passbook_hook.py) now stops that call and has the agent ask with
+# Claude Code's question card, as it does for `passbook run`. A week or longer then raises Touch ID ("Touch ID at
+# once"). Once or an hour is spent here by the MCP call that follows: the hook's ticket is bound to the processes
+# above the hook (the chat's own Claude Code process, under the app), and only an MCP call made from under one of
+# those, for the same keys and the same command, may spend it. A Bash `passbook run` names its chat by session id
+# instead (carry_chat_ticket); the MCP server is not known to be given it.
+
+
+def proxy_sha(method: str, url: str) -> str:
+    """What a question about a proxied request is bound to, like command_sha for a command."""
+    return command_sha(["proxy", str(method or "GET").upper(), str(url)])
+
+
+def _chat_roots(caller: Mapping[str, Any] | None) -> list[int]:
+    """The processes above the caller, short of the app every chat shares (the one launchd started)."""
+    pid = int((caller or {}).get("pid") or 0)
+    if not pid:
+        return []
+    try:
+        import passbook_lineage
+        parents = passbook_lineage.table()
+        above = passbook_lineage.chain(pid, parents)[1:]
+    except Exception:  # noqa: BLE001 - not knowing the chat means nothing can be spent by it
+        return []
+    return [ancestor for ancestor in above if int(parents.get(ancestor, 0)) > 1]
+
+
+def _spend_mcp_answer(caller: Mapping[str, Any] | None, *, app: str, asked: list[str], workspace: str,
+                      project: str, command_sha: str, root: Path | None) -> str:
+    """Spend the chat's answer for this MCP call. "approve", "deny", or "" when there is none."""
+    pid = int((caller or {}).get("pid") or 0)
+    if not pid:
+        return ""
+    try:
+        import passbook_lineage
+        mine = set(passbook_lineage.chain(pid, passbook_lineage.table())[1:])
+    except Exception:  # noqa: BLE001
+        return ""
+    now = time.time()
+    with _PENDING_LOCK:
+        found = [name for name, held in _TICKETS.items()
+                 if held.get("question") and held.get("roots") and held["expires"] > now
+                 and held["app"] == app and held["workspace"] == workspace and held["project"] == project
+                 and set(asked) <= set(held["keys"])
+                 and (not held.get("command_sha") or held["command_sha"] == command_sha)
+                 and mine & set(held["roots"])]
+        held = _TICKETS.pop(found[-1], None) if found else None
+    if held is None:
+        return ""
+    return _spend_question(held, asked=asked, app=app, workspace=workspace, root=root)
+
+
 def _chat_offer(payload: Mapping[str, Any], root: Path | None,
                 caller: Mapping[str, Any] | None) -> dict[str, Any]:
     """For PassBook's Claude Code hook, before a `passbook run` is allowed to start.
@@ -2784,7 +2862,8 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
         else:
             card = _chat_card(app, asked, reason, workspace, project, policy, agent, question=True,
                               command_sha=command_said, transcript=str(transcript),
-                              tool_use_id=tool_use_id, session=session)
+                              tool_use_id=tool_use_id, session=session,
+                              roots=_chat_roots(caller) if payload.get("mcp") else ())
             if card is None:
                 return {"ok": True, "needed": True, "card": None}
             _record("ask", asked, app=app, granted=False,
@@ -2945,7 +3024,8 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
+            command_sha=command_sha(command))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -3037,7 +3117,8 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
             wanted, app=app, policy=policy, root=root,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
-            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload))
+            agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
+            command_sha=proxy_sha(str(payload.get("method") or "GET"), url))
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -4348,7 +4429,7 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
                agent: str = "", command: Sequence[str] | None = None,
                environ: Mapping[str, str] | None = None,
                transcript: str = "", tool_use_id: str = "", session: str = "", question: bool = False,
-               prompt: bool = True,
+               prompt: bool = True, mcp: bool = False, command_hash: str = "",
                root: Path | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """The hook's question: would these keys wait on the owner, and may the chat answer?
 
@@ -4357,7 +4438,9 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
     payload: dict[str, Any] = {
         "op": "chat_offer", "app": app, "keys": list(keys), "reason": reason,
         "project": project, "workspace": _here(root), "agent": agent,
-        "command_sha": command_sha(command) if command else "",
+        "command_sha": command_hash or (command_sha(command) if command else ""),
+        # An MCP call: the answer is spent by that chat's MCP server, found by the processes above this hook.
+        "mcp": bool(mcp),
         "transcript": transcript, "tool_use_id": tool_use_id, "session": session,
         "question": bool(question),
         # False where Claude Code will not show its permission prompt (bypassPermissions): the question card

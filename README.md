@@ -1412,6 +1412,12 @@ so you answer where you are working:
   Allow for 1 week, 1 month or until I end it, marked "(Touch ID)": those grant
   nothing in the chat. PassBook asks for Touch ID at once for that span, and the
   agent's call carries on when you give it.
+- **PassBook's own MCP tools in Claude Code** (`run_with_credentials`,
+  `proxy_request`) are asked about with the same question card as `passbook
+  run`, because Claude Code's app never draws that form: PassBook's hook stops
+  the call, the agent asks, and calls again. Once or an hour is spent only by
+  an MCP call from that same chat, for the same keys and command; a week or
+  longer brings up Touch ID.
 
 **More than 10 keys at once.** An agent that knows what it needs names one to
 three keys. A request for more than ten (`WIDE_REQUEST` in

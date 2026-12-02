@@ -4,6 +4,22 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Claude Code's MCP calls are asked about with the question card
+
+Liam, 2026-12-02, after 1.10.56: "No card appeared. I got a Passbook macOS notification." Claude Code's desktop app
+declined PassBook's MCP form within a second without drawing it (14:21:09 to 14:21:10 that day), so the agent's
+`run_with_credentials` waited in PassBook's window and ran out.
+
+- PassBook's Claude Code hook now also stops a call to PassBook's own MCP tools that would wait (`run_with_credentials`,
+  `proxy_request`, under whatever name the server has) and has the agent ask with the same question card as
+  `passbook run`, then call the tool again with the same arguments.
+- **Allow once** and **1 hour** are spent by that chat's MCP call only: the answer is bound to the processes above the
+  hook (that chat's Claude Code process) and to the same keys and command. A program outside that chat, or another
+  command, sending the same call waits like any request.
+- **1 week** (or longer, typed) brings up Touch ID at once, as for `passbook run`.
+- `passbook brief install` registers the hook for these tools beside Bash; an install from before keeps one Bash
+  entry and gains the MCP one.
+
 ## [1.10.56] — 2026-12-02
 
 ### "1 week" on the chat's MCP card brings up Touch ID too

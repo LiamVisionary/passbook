@@ -60,6 +60,14 @@ class _Broker:
 
 
 @pytest.fixture(autouse=True)
+def _a_store_of_its_own(tmp_path, monkeypatch):
+    """The hook reads the owner's notes on keys from the store's account record, and remembers which chat was
+    shown them beside it. Never the developer's own."""
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path / "hive"))
+    monkeypatch.delenv("PASSBOOK_PROJECT", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _nothing_leaks_into_this_process(monkeypatch):
     """Found by the full suite: the hook once set PASSBOOK_AGENT in its own process, and
     every test after it ran as an agent. Whatever it says about itself stays in its question."""
@@ -284,3 +292,137 @@ def test_the_mcp_call_after_the_answer_goes_on_or_stops(step, said, decision):
     assert out["permissionDecision"] == decision
     if step == "window":
         assert "Touch ID" in out["permissionDecisionReason"]
+
+
+# ── the owner's note on a key ──────────────────────────────────────────────
+#
+# 2026-12-03: an agent asked for OPENAI_API_KEY (with MESHY and TRIPO keys) to try a model builder. The question
+# card carried no note, and Liam approved "1 week" twice on a key whose note says not to use it where his
+# ChatGPT subscription can do the job. "you should always read a note before accessing the key if there is a
+# note included in it." The note now reaches the agent before anything runs, and the owner in the question.
+
+NOTE = "Never use where Liam's ChatGPT subscription can do it (images: Codex image_gen); API bills per call."
+_TRIAL = ("passbook run --reason 'Tripo builder trial' --only OPENAI_API_KEY,MESHY_AMI_API_KEY "
+          "-- ./run-trial.sh")
+
+
+def _note(key: str = "OPENAI_API_KEY", note: str = NOTE) -> None:
+    import passbook_accounts
+
+    passbook_accounts.set_fields(key, {"email": "owner@example.com", "note": note})
+
+
+def _question_card(keys):
+    return {"ok": True, "needed": True, "step": "question", "card": {
+        "ticket": "T1cket_-", "keys": keys, "asker": "Claude Code",
+        "question": {"header": "PassBook", "options": ["Allow once", "1 hour", "1 week", "Don't allow"]}}}
+
+
+def test_a_noted_key_shows_the_agent_its_note_before_anything_is_asked_or_run():
+    _note()
+    broker = _Broker(_question_card(["OPENAI_API_KEY", "MESHY_AMI_API_KEY"]))
+    out = hook.decide(_event(_TRIAL), broker=broker)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny", "nothing runs before the note is read"
+    reason = out["permissionDecisionReason"]
+    assert NOTE in reason and "OPENAI_API_KEY" in reason
+    assert "MESHY_AMI_API_KEY" not in reason, "only the keys that have a note are named"
+    assert "stop and tell the owner" in reason and "same command again" in reason
+    assert "AskUserQuestion" not in reason, "the agent decides on the note before it asks anyone"
+    assert "owner@example.com" not in reason, "the note, never the email beside it"
+    assert broker.asked == [], "the broker is not even asked until the note has been read"
+
+
+def test_the_owners_question_carries_their_note():
+    _note()
+    hook.decide(_event(_TRIAL), broker=_Broker({}))  # the note, read once in this chat
+    broker = _Broker(_question_card(["OPENAI_API_KEY", "MESHY_AMI_API_KEY"]))
+    out = hook.decide(_event(_TRIAL), broker=broker)["hookSpecificOutput"]
+    assert broker.asked, "read once, the run goes on to the owner"
+    reason = out["permissionDecisionReason"]
+    asked = json.loads(reason[reason.index("{"):reason.rindex("}") + 1])
+    question = asked["questions"][0]["question"]
+    assert question.startswith("🔑 Let Claude Code use OPENAI_API_KEY, MESHY_AMI_API_KEY? For: Tripo builder trial")
+    assert f'Your note on OPENAI_API_KEY: "{NOTE}"' in question
+
+
+def test_claude_codes_own_prompt_leads_with_the_note():
+    _note("PEXELS_API_KEY", "Free tier only.")
+    line = "passbook run --reason 'fetch a photo' --only PEXELS_API_KEY -- curl https://api.pexels.com"
+    hook.decide(_event(line), broker=_Broker(_CARD))
+    out = hook.decide(_event(line), broker=_Broker(_CARD))["hookSpecificOutput"]
+    assert out["permissionDecision"] == "ask"
+    assert out["permissionDecisionReason"] == 'PassBook · your note on PEXELS_API_KEY: "Free tier only."'
+
+
+@pytest.mark.parametrize("answer", [
+    {"ok": True, "needed": False},          # allowed for a week: the key whose note nobody reads again
+    {"ok": True, "needed": True, "step": "allow", "said": "1 hour"},
+    None,                                   # no broker
+])
+def test_the_note_comes_first_even_when_nothing_would_ask(answer):
+    _note()
+    first = hook.decide(_event(_TRIAL), broker=_Broker(answer))
+    assert first["hookSpecificOutput"]["permissionDecision"] == "deny" and NOTE in json.dumps(first)
+    hook.decide(_event(_TRIAL), broker=_Broker(answer))  # read: the run goes on as it would have
+
+
+@pytest.mark.parametrize("mode", ["dontAsk", "bypassPermissions"])
+def test_the_note_reaches_the_agent_in_every_mode(mode):
+    _note()
+    out = hook.decide(_event(_TRIAL, permission_mode=mode), broker=_Broker(None))["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and NOTE in out["permissionDecisionReason"]
+
+
+def test_a_note_is_shown_once_a_chat_and_again_when_it_changes():
+    _note()
+    chat_a = "f8fe751f-5faa-48de-9d66-4b68886fadc9"
+    chat_b = "0c0ffee0-0000-4000-8000-000000000000"
+    assert hook.decide(_event(_TRIAL, session_id=chat_a), broker=_Broker(None)) is not None
+    assert hook.decide(_event(_TRIAL, session_id=chat_a), broker=_Broker(None)) is None, "read in this chat"
+    assert hook.decide(_event(_TRIAL, session_id=chat_b), broker=_Broker(None)) is not None, "another chat reads it"
+    _note(note="Do not use at all this week.")
+    said = hook.decide(_event(_TRIAL, session_id=chat_a), broker=_Broker(None))
+    assert said and "Do not use at all this week." in said["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_the_record_of_notes_read_names_nothing():
+    import passbook
+
+    _note()
+    hook.decide(_event(_TRIAL), broker=_Broker(None))
+    written = (passbook.root() / hook.NOTES_READ).read_text(encoding="utf-8")
+    for word in ("OPENAI_API_KEY", "ChatGPT", "f8fe751f", "owner@example.com"):
+        assert word not in written
+
+
+def test_a_key_without_a_note_is_not_stopped():
+    _note("SOME_OTHER_KEY")
+    broker = _Broker(_question_card(["MESHY_AMI_API_KEY"]))
+    reason = hook.decide(_event("passbook run --only MESHY_AMI_API_KEY -- ./run.sh"),
+                         broker=broker)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "AskUserQuestion" in reason and "note" not in reason.lower()
+
+
+@needs_a_process_table
+def test_an_mcp_call_on_a_noted_key_reads_the_note_first_and_the_owner_sees_it():
+    _note()
+    event = {"hook_event_name": "PreToolUse", "tool_name": "mcp__passbook__run_with_credentials",
+             "permission_mode": "default", "session_id": "s-1", "tool_use_id": "toolu_1", "transcript_path": "/t",
+             "tool_input": {"command": ["./run-trial.sh"], "keys": ["OPENAI_API_KEY"], "reason": "trial"}}
+    broker = _Broker(_question_card(["OPENAI_API_KEY"]))
+    first = hook.decide(event, broker=broker)["hookSpecificOutput"]
+    assert first["permissionDecision"] == "deny" and NOTE in first["permissionDecisionReason"]
+    assert "call the same tool again" in first["permissionDecisionReason"] and broker.asked == []
+    second = hook.decide(event, broker=broker)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "AskUserQuestion" in second and "Your note on OPENAI_API_KEY" in second
+
+
+def test_passbook_run_says_the_note_before_it_starts(capsys):
+    import passbook_cli
+
+    _note()
+    passbook_cli._say_key_notes(["MESHY_AMI_API_KEY", "OPENAI_API_KEY"])
+    err = capsys.readouterr().err
+    assert err == f"passbook: the owner's note on OPENAI_API_KEY: {NOTE}\n"
+    passbook_cli._say_key_notes([])
+    assert capsys.readouterr().err == "", "a whole-store run does not print every note in the store"

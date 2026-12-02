@@ -3447,6 +3447,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         passbook_broker._carried_chat()
 
 
+def _say_key_notes(keys: list[str]) -> None:
+    """The owner's note on each named key, on stderr before the command starts, so whoever runs it (an agent
+    without PassBook's Claude Code hook above all) reads it before the key is used. Only for keys named with
+    --only: a whole-store run would print every note in the store. Never stops the run."""
+    if not keys:
+        return
+    try:
+        import passbook_accounts
+
+        notes = passbook_accounts.notes_for(keys)
+    except Exception:  # noqa: BLE001
+        return
+    for key in keys:
+        if notes.get(key):
+            print(f"passbook: the owner's note on {key}: {notes[key]}", file=sys.stderr)
+
+
 def _cmd_run(args: argparse.Namespace, command: list[str]) -> int:
     who = caller("passbook-run", args)
     said, reason = _run_reason(args, command)
@@ -3475,6 +3492,7 @@ def _cmd_run(args: argparse.Namespace, command: list[str]) -> int:
         return _fail("This command puts the key itself on a service, and under --capture "
                      "it would put the stand-in there instead.",
                      "Run it without --capture.")
+    _say_key_notes(args.only)
     sealed = _sealed_run(command, who, args, reason)
     if sealed is not None:
         if plan and sealed == 0:

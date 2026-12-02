@@ -4,6 +4,25 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A key's note reaches the agent and its owner before the key is used
+
+2026-12-03: an agent ran `passbook run --only OPENAI_API_KEY,...` for a model-builder trial. The hook's question card
+said only "Let Claude Code use OPENAI_API_KEY? For: ...", and Liam answered "1 week" twice on a key whose note says
+"Never use where Liam's ChatGPT subscription can do it". The note was in the account record all along, but only
+`passbook check` and the MCP listings read it, and the agent had called neither. Liam: "you should always read a note
+before accessing the key if there is a note included in it."
+
+- The Claude Code hook stops the first `passbook run` (or PassBook MCP call) in a chat that names a key with a note,
+  in every permission mode and whether or not the key would wait on its owner, and shows the agent the note: if the
+  job goes against it, stop and tell the owner; if not, run the same command again, which is its acknowledgement.
+  Shown once a chat, and again when the note changes. What was shown is remembered as hashes only
+  (`hook-notes-read.json` beside the store).
+- The owner's question card, and Claude Code's own permission prompt, carry the note ("Your note on KEY: ...").
+- `passbook run --only KEY` prints the note on stderr before the command starts, for agents without the hook.
+- MCP `run_with_credentials` puts the note in the owner's question and returns it as `notes` with the answer.
+- One reader for all of them, `passbook_accounts.notes_for`, which keeps a closed umbrella's note from a project
+  outside it, as the MCP listing already did.
+
 ## [1.10.57] — 2026-12-03
 
 ### Claude Code's MCP calls are asked about with the question card

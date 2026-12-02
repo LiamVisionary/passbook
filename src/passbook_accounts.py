@@ -139,6 +139,40 @@ def get(key: str, root: Path | None = None) -> dict | None:
     return read(root).get(key)
 
 
+def notes_for(names: Iterable[str], *, project: str | None = None, root: Path | None = None) -> dict[str, str]:
+    """The owner's note on each of these keys that has one, by key name: what the key is for, or when not to
+    use it. The note only, never the email beside it.
+
+    Every place a key is asked for shows these before the key is used: the MCP listing, `passbook run`, and
+    the Claude Code hook's question (Liam, 2026-12-03: "you should always read a note before accessing the
+    key if there is a note included in it", after a key was approved for a use its note forbids).
+
+    A key in a closed umbrella that `project` is outside of keeps its note to itself, as in the MCP listing:
+    the note may name the projects that share it. Never fails: a damaged record reads as no notes.
+    """
+    try:
+        records = read(root)
+    except Exception:  # noqa: BLE001
+        return {}
+    notes = {name: str(records[name]["note"]) for name in dict.fromkeys(str(n) for n in names)
+             if isinstance(records.get(name), Mapping) and records[name].get("note")}
+    if not notes:
+        return {}
+    try:
+        import passbook
+        import passbook_access as access
+
+        policy = access.read_policy(root)
+        here = passbook.project() if project is None else project
+        for name in list(notes):
+            held = access.umbrella_for_key(name, policy)
+            if held and held.get("reach") != "everyone" and here not in (held.get("projects") or []):
+                notes.pop(name)
+    except Exception:  # noqa: BLE001 - no policy to read: the owner's word is still worth showing
+        pass
+    return notes
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 

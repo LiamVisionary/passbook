@@ -24,6 +24,10 @@ the agent's commands run as the same person, so an agent that set out to could
 ask the broker for a ticket itself. Liam chose this knowing that (2026-11-30);
 every answer is recorded, and `passbook policy --chat off` stops it.
 
+A key with a note from its owner (what it is for, when not to use it) is
+stopped once a chat before anything else, with the note in front of the agent,
+and the owner's question carries the note too (`_note_gate`, 2026-12-03).
+
 Whatever goes wrong, this prints nothing and Claude Code carries on as it would
 without the hook: the run then asks in PassBook, as before.
 """
@@ -35,6 +39,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
@@ -142,9 +147,12 @@ def prompt_title(card: Mapping[str, Any], said: str, argv: list[str]) -> str:
     return f"{title} · {reason}" if reason else title
 
 
-def _prompt_text(card: Mapping[str, Any]) -> str:
+def _prompt_text(card: Mapping[str, Any], notes: Mapping[str, str] | None = None) -> str:
     workspace = str(card.get("workspace") or "")
     where = f" (workspace {workspace})" if workspace and workspace != "main" else ""
+    if notes:
+        # The owner's own note leads: it is what this Allow should be weighed against.
+        return f"PassBook{where} · your note on {notes_said(notes)}"
     return f"PassBook{where}: the agent never sees the key."
 
 
@@ -154,6 +162,7 @@ def _prompt_text(card: Mapping[str, Any]) -> str:
 _MCP_TOOL = re.compile(r"^mcp__([A-Za-z0-9_-]*passbook[A-Za-z0-9_-]*)__(run_with_credentials|proxy_request)$")
 # The name Claude Code gives itself over MCP, which is the app a call from its PassBook server goes by.
 MCP_CLIENT = "claude-code"
+_MCP_AGAIN = "call the same tool again with exactly the same arguments"
 
 
 def mcp_call(tool_name: str, tool_input: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -184,26 +193,138 @@ def mcp_call(tool_name: str, tool_input: Mapping[str, Any]) -> dict[str, Any] | 
             "sha": passbook_broker.proxy_sha(str(tool_input.get("method") or "GET"), url)}
 
 
+# The owner's note on a key: what it is for, or when not to use it (passbook_accounts.notes_for). On 2026-12-03 an
+# agent asked for OPENAI_API_KEY to try a model builder, and the question card said nothing of the key's note ("Never
+# use where Liam's ChatGPT subscription can do it ... API bills per call"); Liam approved "1 week" twice before he
+# saw what it was for. Liam: "you should always read a note before accessing the key if there is a note included in
+# it." So a noted key is stopped the first time a chat asks for it, with the note in front of the agent and the
+# choice to stop there, and the owner's question carries the note too. Running the same command again is the
+# agent's acknowledgement; a changed note is shown again.
+NOTES_READ = "hook-notes-read.json"
+_NOTES_KEPT = 14 * 24 * 3600  # long enough for any chat; the file stays small
+
+
+def key_notes(keys: list[str], project: str | None = None) -> dict[str, str]:
+    """The owner's notes on these keys, in their order. Never fails."""
+    try:
+        import passbook_accounts
+
+        found = passbook_accounts.notes_for(keys, project=project)
+    except Exception:  # noqa: BLE001
+        return {}
+    return {key: found[key] for key in keys if found.get(key)}
+
+
+def _note_mark(chat: str, key: str, note: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(f"{chat}\n{key}\n{note}".encode("utf-8")).hexdigest()[:32]
+
+
+def _notes_file(root: Path | None = None) -> Path:
+    if root is None:
+        import passbook
+
+        root = passbook.root()
+    return Path(root) / NOTES_READ
+
+
+def unread_notes(notes: Mapping[str, str], chat: str, *, root: Path | None = None) -> dict[str, str]:
+    """The notes this chat has not been shown yet (or has, before they changed)."""
+    try:
+        seen = json.loads(_notes_file(root).read_text(encoding="utf-8")).get("read") or {}
+    except (OSError, ValueError, AttributeError):
+        seen = {}
+    return {key: note for key, note in notes.items() if _note_mark(chat, key, note) not in seen}
+
+
+def mark_notes_read(notes: Mapping[str, str], chat: str, *, root: Path | None = None,
+                    now: float | None = None) -> None:
+    """Remember that this chat was shown these notes. Kept by a hash: no key name, chat or note is written."""
+    now = time.time() if now is None else now
+    target = _notes_file(root)
+    try:
+        seen = json.loads(target.read_text(encoding="utf-8")).get("read") or {}
+        seen = {mark: at for mark, at in seen.items() if isinstance(at, (int, float)) and now - at < _NOTES_KEPT}
+    except (OSError, ValueError, AttributeError):
+        seen = {}
+    for key, note in notes.items():
+        seen[_note_mark(chat, key, note)] = now
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(f".{os.getpid()}.tmp")
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"read": seen}, handle)
+        os.replace(temporary, target)
+    except OSError:
+        pass  # not remembered: the note is shown again next time, which is the safe way to be wrong
+
+
+def notes_said(notes: Mapping[str, str]) -> str:
+    """The notes as one line: 'OPENAI_API_KEY: "Never use ..."'."""
+    return "; ".join(f"{key}: \"{note.strip()}\"" for key, note in notes.items())
+
+
+def note_first(notes: Mapping[str, str], again: str = "run exactly the same command again, unchanged") -> str:
+    """What the agent is told the first time it asks for a noted key in this chat. Nothing has run."""
+    which = "this key" if len(notes) == 1 else "these keys"
+    return (f"PassBook: nothing was run. The owner left a note on {which}, which you must read before using "
+            f"it: {notes_said(notes)}. If what you are doing goes against the note, do not use the key and do "
+            "not ask for it: stop and tell the owner, and do the job the way the note says. Only if it does "
+            f"not, {again}; that says you have read the note.")
+
+
+def _note_gate(keys: list[str], payload: Mapping[str, Any], again: str) -> tuple[dict[str, str], dict | None]:
+    """The notes on these keys, and Claude Code's answer when this chat has not been shown them yet."""
+    cwd = str(payload.get("cwd") or "")
+    try:
+        import passbook
+
+        project = passbook.project(cwd=Path(cwd)) if cwd else passbook.project()
+    except Exception:  # noqa: BLE001
+        project = None
+    notes = key_notes(keys, project)
+    chat = str(payload.get("session_id") or payload.get("transcript_path") or "")
+    if not notes or not chat:
+        return notes, None  # with no chat to remember it by, the note still rides on the question below
+    unread = unread_notes(notes, chat)
+    if not unread:
+        return notes, None
+    mark_notes_read(unread, chat)
+    return notes, _decision("deny", note_first(unread, again))
+
+
 def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     """Claude Code's answer for this PreToolUse event, or None to say nothing."""
     if str(payload.get("hook_event_name") or "") != "PreToolUse":
         return None
     mode = str(payload.get("permission_mode") or "")
-    if mode in _SILENT_MODES:
-        return None
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), Mapping) else {}
     if payload.get("tool_name") != "Bash":
         try:
             called = mcp_call(str(payload.get("tool_name") or ""), tool_input)
         except Exception:  # noqa: BLE001 - a hook that fails says nothing
             called = None
-        return _decide_mcp(payload, called, broker=broker) if called else None
+        if not called:
+            return None
+        # The note comes first, in every mode and whether or not the key would wait on its owner: a key
+        # allowed for a week is the one whose note nobody reads again.
+        notes, stop = _note_gate(called["keys"], payload, again=_MCP_AGAIN)
+        if stop:
+            return stop
+        return None if mode in _SILENT_MODES else _decide_mcp(payload, {**called, "notes": notes}, broker=broker)
     command = str(tool_input.get("command") or "")
     if "passbook" not in command:
         return None
     run = find_run(command)
     if not run or not run["keys"] or not run["argv"]:
         return None  # no --only: the whole store, which the window is better at showing
+    notes, stop = _note_gate(run["keys"], payload, again="run exactly the same command again, unchanged")
+    if stop:
+        return stop
+    if mode in _SILENT_MODES:
+        return None
 
     import passbook
     import passbook_access as access
@@ -243,7 +364,8 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     if step != "question" and mode in _NO_PROMPT_MODES:
         return None  # Claude Code's own prompt would not be shown: PassBook's window asks
     if step == "question":
-        return _decision("deny", question_instructions(card, run["reason"] or str(tool_input.get("description") or "")))
+        return _decision("deny", question_instructions(card, run["reason"] or str(tool_input.get("description") or ""),
+                                                       notes=notes))
     # The command runs exactly as the agent wrote it: the broker holds the ticket for
     # this chat and this command, and `run` says which chat it is in. Only the title
     # changes, and that is also how HivemindOS knows a key request when it sees one.
@@ -252,7 +374,7 @@ def decide(payload: Mapping[str, Any], *, broker=None) -> dict[str, Any] | None:
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "ask",
-        "permissionDecisionReason": _prompt_text(card),
+        "permissionDecisionReason": _prompt_text(card, notes),
         "updatedInput": updated,
     }}
 
@@ -295,8 +417,8 @@ def _decide_mcp(payload: Mapping[str, Any], called: Mapping[str, Any], *, broker
                                   "now. The call waits for that answer.")
     card = (answer or {}).get("card")
     if step == "question" and isinstance(card, Mapping) and card.get("ticket"):
-        return _decision("deny", question_instructions(card, called["reason"], again="call the same tool again "
-                                                       "with exactly the same arguments"))
+        return _decision("deny", question_instructions(card, called["reason"], again=_MCP_AGAIN,
+                                                       notes=called.get("notes")))
     return None
 
 
@@ -316,10 +438,16 @@ OPTION_WORDS = {"Allow once": "This command, one time",
 
 
 def question_instructions(card: Mapping[str, Any], reason: str,
-                          again: str = "run exactly the same command again, unchanged") -> str:
+                          again: str = "run exactly the same command again, unchanged",
+                          notes: Mapping[str, str] | None = None) -> str:
     keys = [str(key) for key in card.get("keys") or []]
     who = str(card.get("asker") or "This agent")
     question = f"{MARK} Let {who} use {', '.join(keys)}?" + (f" For: {reason.strip()}" if reason.strip() else "")
+    # The owner answers with their own note in front of them (2026-12-03: "1 week", twice, on a key whose note
+    # said not to use it for this). Only the notes on keys this question is about.
+    shown = {key: note for key, note in (notes or {}).items() if key in keys}
+    if shown:
+        question += f" · Your note on {notes_said(shown)}"
     options = [{"label": label, "description": OPTION_WORDS.get(label, "")}
                for label in (card.get("question") or {}).get("options") or OPTION_WORDS]
     asked = {"questions": [{"question": question, "header": str((card.get("question") or {}).get("header")

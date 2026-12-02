@@ -234,6 +234,42 @@ def test_a_closed_umbrellas_key_keeps_its_note_from_an_outsider(machine, monkeyp
     assert _call(_session(), "check_credentials", {"names": ["OPENAI_API_KEY"]})["notes"] == {"OPENAI_API_KEY": NOTE}
 
 
+def test_notes_for_keeps_a_closed_umbrellas_note_from_an_outsider(machine):
+    """The one function every place that asks for a key reads notes through (the hook, `run`, this server)."""
+    import passbook_accounts as accounts
+
+    _note_openai()
+    assert accounts.notes_for(["OPENAI_API_KEY", "ADMIN_TOKEN"], project="x") == {"OPENAI_API_KEY": NOTE}
+    policy = access.read_policy()
+    access.create_umbrella("client work", policy)
+    access.put_under_umbrella("client-work", ["OPENAI_API_KEY"], policy)
+    access.add_umbrella_projects("client-work", ["acme"], policy)
+    access.write_policy(policy)
+    assert accounts.notes_for(["OPENAI_API_KEY"], project="somewhere-else") == {}
+    assert accounts.notes_for(["OPENAI_API_KEY"], project="acme") == {"OPENAI_API_KEY": NOTE}
+
+
+def test_running_a_noted_key_puts_the_note_in_the_owners_question_and_the_answer(machine, monkeypatch):
+    """2026-12-03: approved twice for a use its note forbids, because nothing put the note in front of anyone."""
+    import passbook_broker
+
+    _note_openai()
+    seen = {}
+    monkeypatch.setattr(passbook_broker, "running", lambda *a, **k: True)
+
+    def owner(payload, state, *, running, doing):
+        seen["doing"] = doing
+        return {"ok": True, "code": 0, "stdout": ""}
+
+    monkeypatch.setattr(mcp, "_use_through_owner", owner)
+    monkeypatch.setattr(mcp, "_record_run_sinks", lambda *a, **k: [])
+    answer = _call(_session(), "run_with_credentials",
+                   {"command": ["true"], "keys": ["OPENAI_API_KEY", "ADMIN_TOKEN"], "reason": "trial"})
+    assert seen["doing"].splitlines() == ["Command: true", f"Your note on OPENAI_API_KEY: {NOTE}"]
+    assert answer["notes"] == {"OPENAI_API_KEY": NOTE}
+    assert "owner@example.com" not in json.dumps(answer) + seen["doing"]
+
+
 def test_agents_are_told_to_read_a_keys_note(machine):
     state: dict = {"root": None}
     reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",

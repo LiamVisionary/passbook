@@ -584,6 +584,12 @@ def _tool_run_with_credentials(arguments: Mapping[str, Any],
         running = float(passbook_grant.DEFAULT_TIMEOUT)
     except ImportError:
         running = 90.0
+    # The owner's note on these keys rides on the question they may be shown, and back to the agent with the
+    # answer (passbook_accounts.notes_for). Agents are told to read notes first; this is for the ones that did not.
+    notes = _notes_for_run(keys)
+    doing = "Command: " + " ".join(command)[:160]
+    if notes:
+        doing += "\nYour note on " + "; ".join(f"{key}: {note}" for key, note in notes.items())
     answer = _use_through_owner({
         "op": "spawn", "app": _client_name(state), "agent": _client_name(state),
         "account": _account_here(), **_face_here(),
@@ -591,13 +597,24 @@ def _tool_run_with_credentials(arguments: Mapping[str, Any],
         "cwd": str(arguments.get("cwd") or ""),
         "reason": str(arguments.get("reason") or "")[:200],
         "project": passbook.project(), "workspace": passbook.workspace() or "main",
-    }, state, running=running, doing="Command: " + " ".join(command)[:160]) or {}
+    }, state, running=running, doing=doing) or {}
     if not answer:
         return {"ok": False, "error": "the broker did not answer"}
     recorded = _record_run_sinks(command, keys, str(arguments.get("cwd") or ""), answer)
     if recorded:
         answer = {**answer, "recordedServices": recorded}
+    if notes:
+        answer = {**answer, "notes": notes}
     return answer
+
+
+def _notes_for_run(keys: list[str]) -> dict[str, str]:
+    try:
+        import passbook_accounts
+
+        return passbook_accounts.notes_for(keys)
+    except Exception:  # noqa: BLE001 - a note that cannot be read never stops the call
+        return {}
 
 
 def _tool_proxy_request(arguments: Mapping[str, Any],

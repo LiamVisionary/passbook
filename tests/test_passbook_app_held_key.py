@@ -402,8 +402,10 @@ def test_the_window_is_told_who_holds_a_workspaces_key(home, keystore):
 
 
 def test_the_login_agent_starts_the_app_and_keeps_nothing_running():
-    plist = passbook_harden.app_vault_agent_plist(Path("/Applications/PassBook.app/Contents/MacOS/passbook-app"))
-    assert plist["ProgramArguments"] == ["/Applications/PassBook.app/Contents/MacOS/passbook-app", "--open-vault"]
+    program = Path("/Applications/PassBook.app/Contents/MacOS/passbook-app")
+    plist = passbook_harden.app_vault_agent_plist(program)
+    # `str(program)`, not the text above: this suite also runs on Windows, where the same path prints with backslashes.
+    assert plist["ProgramArguments"] == [str(program), "--open-vault"]
     assert plist["RunAtLoad"] is True and "KeepAlive" not in plist
 
 

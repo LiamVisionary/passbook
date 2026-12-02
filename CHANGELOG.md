@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.52] — 2026-12-02
+
 ### Six holes from a review on 2026-12-02, closed
 
 Liam, 2026-12-02: "make sure that there's no other holes by which people can get access to the keys, or the keys

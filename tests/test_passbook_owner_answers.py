@@ -434,6 +434,7 @@ def test_a_chat_that_can_ask_gets_a_card_instead_of_a_wait(checked):
     card = answer["approval"]
     assert card["app"] == "agent" and card["keys"] == ["ALPHA"] and card["ticket"]
     assert [choice["for"] for choice in card["choices"]] == ["", "1h"]
+    assert [choice["for"] for choice in card["touch_choices"]] == ["7d", "30d", "forever"], "offered, for Touch ID"
     assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == [], "nothing was queued twice"
 
 
@@ -452,13 +453,21 @@ def test_a_chat_answer_is_spent_once_and_recorded(checked):
 
 
 @pytestmark_broker
-def test_a_chat_answer_gives_what_the_window_gives_without_touch_id(checked):
-    """Asking for a month or for ever through a chat gets this one use; an hour is an hour."""
-    for asked in ("30d", "forever"):
-        card = _use(chat={"offer": True})["approval"]
-        ran = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": asked})
-        assert ran.get("ok") is True, asked
-        assert access.sessions() == [], f"{asked} through a chat left nothing open"
+@pytest.mark.parametrize("asked", ["7d", "30d", "forever"])
+def test_a_week_or_longer_from_a_chat_goes_to_touch_id_and_grants_nothing_there(checked, asked):
+    """It used to be a quiet "once". Liam, 2026-12-02: pressing 1 week in the chat's card must bring up Touch ID."""
+    card = _use(chat={"offer": True})["approval"]
+    ran = _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": asked})
+    assert ran["denied"] == ["ALPHA"] and ran["why"]["ALPHA"] == "no answer in time", "nobody touched the sensor here"
+    assert access.sessions() == [], f"{asked} through a chat granted nothing by itself"
+    held = _waiting()
+    assert held["keys"] == ["ALPHA"] and held["touch_id"] == asked, "PassBook was asked to raise Touch ID for it"
+    assert any("picked in the agent's chat: PassBook asked for Touch ID at once" in row.get("reason", "")
+               for row in passbook_stamp.read_stamps(limit=40))
+
+
+@pytestmark_broker
+def test_an_hour_from_a_chat_is_an_hour(checked):
     card = _use(chat={"offer": True})["approval"]
     _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "1h"})
     held = access.sessions()
@@ -473,7 +482,7 @@ def test_an_old_any_length_setting_is_once_and_off_is_never(checked):
     card = _use(chat={"offer": True})["approval"]
     assert [choice["for"] for choice in card["choices"]] == ["", "1h"]
     _use(chat={"ticket": card["ticket"], "answer": "approve", "remember": "forever"})
-    assert access.sessions() == []
+    assert access.sessions() == [], "until ended is never granted from a chat"
 
     access.set_chat_answers("off", policy)
     access.write_policy(policy)
@@ -937,8 +946,30 @@ def test_the_question_is_drawn_in_the_chat_and_the_answer_runs_the_command(check
     assert "agent is asking to use this key" in card["message"]
     assert "ALPHA" in card["message"] and "deploy the site" in card["message"]
     assert "a-value" not in json.dumps(card)
-    assert card["requestedSchema"]["properties"]["answer"]["enum"] == ["Allow once", "Allow for 1 hour", "Don't allow"]
+    assert card["requestedSchema"]["properties"]["answer"]["enum"] == [
+        "Allow once", "Allow for 1 hour", "Allow for 1 week (Touch ID)", "Allow for 1 month (Touch ID)",
+        "Allow until I end it (Touch ID)", "Don't allow"]
     assert access.sessions() == [], "once leaves nothing open"
+
+
+@pytestmark_broker
+def test_1_week_in_the_chats_card_raises_touch_id_and_the_call_runs_once_it_is_given(checked):
+    """Liam, 2026-12-02: "the MCP card that appears in the chat, if I press 1 week, it also surfaces the Touch ID".
+    The card's answer grants nothing; PassBook is asked to raise Touch ID for this request and span, and the
+    agent's call waits for it. Here the owner's proof is the vault password, as the app's own answer would be."""
+    chat = _Chat(elicitation=True, person=_picks("Allow for 1 week (Touch ID)"))
+    try:
+        box, thread = _background(lambda: chat.call("run_with_credentials", RUN, request_id=7))
+        held = _waiting()
+        assert held["keys"] == ["ALPHA"] and held["touch_id"] == "7d"
+        assert access.sessions() == [], "nothing was granted by the card itself"
+        assert _resolve(held["id"], remember="7d", password=PASSWORD)["ok"] is True
+        thread.join(timeout=30)
+    finally:
+        chat.close()
+    assert box["result"].get("ok") is True and box["result"]["stdout"].strip() == str(len("a-value"))
+    granted = access.sessions()
+    assert granted and granted[0]["duration_seconds"] == 7 * 86400 and granted[0]["keys"] == ["ALPHA"]
 
 
 @pytestmark_broker

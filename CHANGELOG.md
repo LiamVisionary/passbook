@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### "1 week" on the chat's MCP card brings up Touch ID too
+
+Liam, 2026-12-02: "We need to make sure that the MCP card that appears in the chat, if I press 1 week, it also
+surfaces the Touch ID."
+
+The card `passbook mcp` draws in a chat offered Allow once and Allow for 1 hour, and nothing longer. A longer
+span that did come back from it was quietly granted as once.
+
+- The card now also offers **Allow for 1 week**, **Allow for 1 month** and **Allow until I end it**, each marked
+  "(Touch ID)". Picking one grants nothing in the chat: PassBook asks for Touch ID at once for that request and
+  span (as 1.10.55 does for the question card), and the agent's call waits and runs once you give it.
+- A week, a month or until-ended answered through any chat is never turned into "once" any more: it goes to
+  Touch ID or, unanswered, waits in PassBook.
+
 ## [1.10.55] — 2026-12-02
 
 ### "1 week" in the chat's PassBook question brings up Touch ID at once

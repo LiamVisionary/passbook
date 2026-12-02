@@ -556,14 +556,14 @@ def _link_span(seconds: int) -> str:
 
 
 def _wish_touch_id(*, app: str, agent: str, workspace: str, project: str, keys: Iterable[str],
-                   span: str, said: str) -> None:
+                   span: str, said: str, where: str = "Claude Code's question card") -> None:
     if not span:
         return
     now = time.time()
     with _PENDING_LOCK:
         _TOUCH_ID_WISHES[:] = [wish for wish in _TOUCH_ID_WISHES if wish["expires"] > now]
         _TOUCH_ID_WISHES.append({"app": app, "agent": agent or "", "workspace": workspace, "project": project or "",
-                                 "keys": sorted(set(keys)), "span": span, "said": said,
+                                 "keys": sorted(set(keys)), "span": span, "said": said, "where": where,
                                  "expires": now + TOUCH_ID_WISH_SECONDS})
 
 
@@ -638,7 +638,7 @@ def _queue(app: str, keys: list[str], reason: str,
     if joined is not None:
         if wish:
             _record("ask", keys, app=app, granted=False,
-                    reason=f"{wish['said']} picked in Claude Code's question card: PassBook asked for Touch ID at once",
+                    reason=f"{wish['said']} picked in {wish['where']}: PassBook asked for Touch ID at once",
                     workspace=workspace, root=root)
             _ask_touch_id(joined[0], wish["span"])
         if revived:
@@ -678,7 +678,7 @@ def _queue(app: str, keys: list[str], reason: str,
         return request_id, event
     if wish:
         _record("ask", keys, app=app, granted=False,
-                reason=f"{wish['said']} picked in Claude Code's question card: PassBook asked for Touch ID at once",
+                reason=f"{wish['said']} picked in {wish['where']}: PassBook asked for Touch ID at once",
                 workspace=workspace, root=root)
         _ask_touch_id(request_id, wish["span"])
     notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
@@ -2299,6 +2299,8 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
     return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
+            # Longer spans the chat may offer: picked, they grant nothing there and raise Touch ID in PassBook.
+            "touch_choices": access.chat_touch_choices(policy),
             "expires_in": int(lasts)}
 
 
@@ -2520,6 +2522,16 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
         return "deny"
     allowed = {choice["for"] for choice in access.chat_choices(policy)}
     remember = str(chat.get("remember") or "").strip().lower()
+    if remember in {choice["for"] for choice in access.chat_touch_choices(policy)}:
+        # A week or longer is never granted in a chat. It was a quiet "once" until 2026-12-02; now the request
+        # goes to PassBook, which asks for Touch ID at once for this span (see "Touch ID at once").
+        label = next((choice["label"] for choice in access.GRANT_CHOICES if choice["for"] == remember), remember)
+        _record("ask", asked, app=app, granted=False,
+                reason=f"{label} picked in the agent's chat: answered in PassBook, with Touch ID",
+                workspace=workspace, root=root)
+        _wish_touch_id(app=app, agent=held.get("agent") or "", workspace=workspace, project=project,
+                       keys=asked, span=remember, said=label, where="the agent's chat")
+        return ""
     if remember not in allowed:
         remember = ""
     span = "once"

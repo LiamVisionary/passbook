@@ -1919,6 +1919,17 @@ def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
             if not choice["for"] or (choice["for"] != GRANT_FOREVER and _seconds(choice["for"]) < 7 * 86400)]
 
 
+def chat_touch_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The longer spans a chat may offer: picking one grants nothing in the chat, it raises Touch ID in PassBook.
+
+    Liam, 2026-12-02: "the MCP card that appears in the chat, if I press 1 week, it also surfaces the Touch ID."
+    """
+    if chat_answers(policy) == "off":
+        return []
+    shorter = {choice["for"] for choice in chat_choices(policy)}
+    return [dict(choice) for choice in GRANT_CHOICES if choice["for"] not in shorter]
+
+
 # ── a request for many keys at once ────────────────────────────────────────
 #
 # An agent that names what it needs asks for one to three keys. One that asks for

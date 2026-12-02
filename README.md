@@ -1408,6 +1408,10 @@ so you answer where you are working:
   the conversation: `passbook mcp` asks it to. Claude Code's desktop app says it
   can, then declines each form in under a second without drawing it; PassBook
   takes an answer that fast as nobody's, and the request waits in PassBook.
+  The form offers Allow once and Allow for 1 hour, which it grants itself, and
+  Allow for 1 week, 1 month or until I end it, marked "(Touch ID)": those grant
+  nothing in the chat. PassBook asks for Touch ID at once for that span, and the
+  agent's call carries on when you give it.
 
 **More than 10 keys at once.** An agent that knows what it needs names one to
 three keys. A request for more than ten (`WIDE_REQUEST` in
@@ -1419,7 +1423,9 @@ span, once included. Seeing one is a reason to find out what asked, not only to
 decline it: `passbook approve --json` shows the folder and app it came from.
 
 A chat may give what PassBook's window gives without Touch ID: once, an hour or
-a day. A week or longer is answered in PassBook, with Touch ID. That is because
+a day. A week or longer is answered in PassBook, with Touch ID, which comes up
+by itself the moment you pick it in the chat (the question card's "1 week", or
+the form's "(Touch ID)" choices). That is because
 the chat, its hooks and the agent's commands all run as you: the model cannot
 press a button, but an agent that set out to cheat could produce an answer for
 itself; the window's Touch ID it cannot. Every chat answer is recorded, and so

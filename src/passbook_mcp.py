@@ -684,14 +684,16 @@ def _approval_wait() -> float:
         return 60.0
 
 
-def _card_labels(choices: Any) -> dict[str, str]:
-    """Button text for each span the owner allows a chat answer to grant, in order."""
+def _card_labels(choices: Any, touch: Any = None) -> dict[str, str]:
+    """Button text for each span, in order: what a chat answer may grant, then the longer ones, which raise
+    Touch ID in PassBook when picked and grant nothing here (`touch_choices`)."""
     labels: dict[str, str] = {}
-    for choice in choices if isinstance(choices, list) else []:
-        span = str((choice or {}).get("for") or "")
-        said = str((choice or {}).get("label") or span)
-        labels["Allow once" if not span else
-               "Allow until I end it" if span == "forever" else f"Allow for {said}"] = span
+    for listed, marked in ((choices, ""), (touch, " (Touch ID)")):
+        for choice in listed if isinstance(listed, list) else []:
+            span = str((choice or {}).get("for") or "")
+            said = str((choice or {}).get("label") or span)
+            labels[("Allow once" if not span else
+                    "Allow until I end it" if span == "forever" else f"Allow for {said}") + marked] = span
     return labels
 
 
@@ -717,7 +719,7 @@ def _show_card(card: Mapping[str, Any], doing: str, state: Mapping[str, Any]) ->
     """Put the question in the chat. ("approve", span), ("deny", ""), ("closed", ""), or None
     when this chat could not ask, in which case the request waits in PassBook instead."""
     ask_client = state.get("ask_client")
-    labels = _card_labels(card.get("choices"))
+    labels = _card_labels(card.get("choices"), card.get("touch_choices"))
     if not callable(ask_client) or not labels:
         return None
     reply = ask_client("elicitation/create", {

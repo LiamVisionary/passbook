@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.57] — 2026-12-03
+
 ### Claude Code's MCP calls are asked about with the question card
 
 Liam, 2026-12-02, after 1.10.56: "No card appeared. I got a Passbook macOS notification." Claude Code's desktop app

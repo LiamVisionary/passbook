@@ -182,7 +182,14 @@ def find_binding(tx: Transaction, ident: str, workspace: str = "") -> tuple[str,
     record of its own beside it.
     """
     first = tx.get("binding", ident)
-    if not workspace or (first and first.get("workspace") == workspace):
+    if not workspace:
+        # A request that names no workspace is for the first connection still live: once the first one is
+        # disconnected, the next one answers for it, so a host that never names a workspace keeps working.
+        if first and not first.get("revokedAt"):
+            return ident, first
+        live = bindings_of(tx, ident)
+        return (binding_record_id(tx, live[0]), live[0]) if live else (ident, first)
+    if first and first.get("workspace") == workspace:
         return ident, first
     extra_id = _extra_binding_id(ident, workspace)
     extra = tx.get("binding", extra_id)

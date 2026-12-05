@@ -143,3 +143,19 @@ def test_every_signed_action_accepts_the_connection_it_names(root):
     paused = app.call("pause", {"paused": True, "connection": "client"})
     assert paused["ok"] and paused["binding"]["workspace"] == "client" and paused["binding"]["paused"]
     assert not app.call("state")["binding"].get("paused")  # the first connection is untouched
+
+
+def test_once_the_first_connection_is_gone_the_next_answers_for_it(root):
+    """A host that names no workspace keeps working when the owner disconnects the first one and keeps another."""
+    app = Installation(root)
+    assert app.connect()["ok"]
+    _plain_workspace(root, "client", "Client", {"CLIENT_KEY": "synthetic-client"})
+    assert app.connect(workspace="client", createWorkspace=False, password="client-password-long-enough")["ok"]
+    assert app.call("revoke", {"disconnect": True})["ok"]  # the first, hivemindos
+    state = app.call("state")
+    assert state["ok"] and state["binding"]["workspace"] == "client", state
+    assert [row["workspace"] for row in state["connections"]] == ["client"]
+    assert _values(app, ["CLIENT_KEY"])["values"].get("CLIENT_KEY") == "synthetic-client"
+    # Connecting the first workspace again takes its old record back and becomes the first again.
+    assert app.connect(password=PASSWORD)["ok"]
+    assert app.call("state")["binding"]["workspace"] == "hivemindos"

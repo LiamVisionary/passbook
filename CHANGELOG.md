@@ -21,6 +21,8 @@ require signing in with that account's password obv)".
   "Same as <workspace>" with that workspace's password. PassBook takes it only once it opens that workspace. They stay
   two keys that open with one password: changing one later leaves the other as it was. The create-workspace form
   offers the same choice, and `passbook profile create --same-as WORKSPACE` does it from the command line.
+- A request that names no workspace goes to the first connection still live, so disconnecting the first workspace and
+  keeping another does not leave HivemindOS "not connected".
 - A new password and its confirmation sit side by side in the authorization window, so it fits PassBook's smallest
   window (860x600) with the password choice shown. It did not fit there before.
 - The buttons on the sign-in and create-workspace cards draw at 14px: their `font` shorthand was invalid and dropped.

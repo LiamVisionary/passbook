@@ -2053,29 +2053,24 @@ def _stale_tick(changed: bool) -> None:
         return
 
 
-def _stale_in_background(*extra: str) -> None:
-    """`passbook stale --fix` as its own process, detached, so whatever started it does not wait on a walk of
-    the home folder. Its lines (files and variable names, never values) go to stale.log beside the store."""
+def _stale_in_background() -> None:
+    """The service starts the scan so it can identify the process that asks for keys."""
     try:
-        import subprocess
-
+        import passbook_broker
         import passbook_stale
 
         if passbook_stale.off():
             return
-        descriptor = passbook_stale.log_handle()
-        # Started from `sync`, this process is the broker's child and its environment holds every key: none of
-        # that goes to a process that outlives it. The sweep opens what it needs itself.
-        held = set(passbook.key_names())
-        env = {name: value for name, value in os.environ.items() if name not in held and name != "PASSBOOK_GRANT"}
-        env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH", "")) if part)
-        subprocess.Popen([sys.executable, "-m", "passbook_cli", "stale", "--fix", "--quiet", "--app", "passbook-stale",
-                          *extra], stdin=subprocess.DEVNULL, stdout=descriptor, stderr=descriptor,
-                         start_new_session=True, env=env, close_fds=True)
-        os.close(descriptor)
-    except Exception:  # noqa: BLE001
-        return
+        reply = passbook_broker._ask({"op": "background_scan", "workspace": passbook.workspace(),
+                                      "project": passbook.project(),
+                                      "roots": [str(path.resolve()) for path in passbook_stale.roots()]})
+        if reply is None or reply.get("error") == "unknown operation" or reply.get("code") == "local-scan":
+            # Keep a standalone or differently scoped scan in its original environment.
+            passbook_stale.launch_background(os.environ, Path(passbook.root()))
+        elif not reply.get("ok"):
+            print(reply.get("error") or "Could not start the background scan.", file=sys.stderr)
+    except (ImportError, OSError) as error:
+        print(f"Could not start the background scan: {error}", file=sys.stderr)
 
 
 def cmd_stale(args: argparse.Namespace) -> int:

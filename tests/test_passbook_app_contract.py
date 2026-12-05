@@ -1306,6 +1306,28 @@ def _run_in_node(script: str):
     return json.loads(done.stdout)
 
 
+def test_scan_banners_explain_the_request_before_a_long_key_list():
+    import passbook_access as access
+
+    requests = [{"id": str(n), "kind": "read", "asker": access.SCAN_NAME, "scan_purpose": access.SCAN_PURPOSE,
+                 "keys": [f"SAMPLE_KEY_{i}" for i in range(n)]} for n in (3, 15)]
+    requests.append({"id": "other", "kind": "read", "asker": "Claude Code (not verified)",
+                     "reason": access.SCAN_PURPOSE, "keys": ["ANOTHER_KEY"]})
+    ui = _window_source("announce", "askerOf", "plainReason", "splitReason")
+    banners = _run_in_node(ui + """
+        const sent = [], announced = new Set(), canNotify = true;
+        let unseenAnnounced = 0, lastAnnounced = "";
+        const window = {__TAURI__: {notification: {sendNotification: n => sent.push(n.body)}}};
+        announce(%s);
+        console.log(JSON.stringify(sent));
+    """ % json.dumps(requests))
+    for n, banner in zip((3, 15), banners):
+        assert banner.splitlines()[0] == f"{access.SCAN_NAME} needs {n} keys to {access.SCAN_PURPOSE}."
+        assert "SAMPLE_KEY_0" in banner.splitlines()[1]
+    assert "12 more" in banners[1]
+    assert banners[2].startswith("Claude Code (not verified) is asking to use ANOTHER_KEY")
+
+
 def test_the_chevron_opens_a_row_whatever_is_selected():
     """With a key's name still highlighted from a double-click, every chevron on the page did nothing.
 

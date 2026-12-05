@@ -127,6 +127,18 @@ def test_a_borrowed_name_is_asked_under_a_name_of_its_own(machine):
     assert _as(600, agent="codex-mcp-client")["agent"] == access.unvouched("codex")
 
 
+@pytest.mark.parametrize("operation", ["request", "spawn", "proxy", "chat_offer"])
+def test_a_scan_approval_cannot_be_used_by_a_caller_naming_the_scan(machine, tmp_path, operation):
+    access.open_session(duration="7d", keys=["ALPHA"], agent=access.SCAN_AGENT, root=tmp_path, workspace="main")
+    for name in (access.SCAN_AGENT, access.SCAN_NAME):
+        reply = _as(501, op=operation, app="passbook-stale", agent=name,
+                    scan_purpose=access.SCAN_PURPOSE, reason=access.SCAN_PURPOSE)
+        assert reply["agent"] == access.unvouched(access.SCAN_AGENT)
+        assert not access.session_covers("passbook-stale", "ALPHA", root=tmp_path,
+                                         workspace="main", agent=reply["agent"])
+    assert _as(303, op=operation, app="passbook-stale", agent=access.SCAN_AGENT)["agent"] == "claude-code"
+
+
 def test_an_agent_with_no_signed_program_is_known_by_what_it_says(machine):
     assert _as(501, agent="hermes")["agent"] == "hermes"
     assert "agent" not in _as(501)

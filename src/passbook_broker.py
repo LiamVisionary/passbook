@@ -354,7 +354,8 @@ def _phone_round(request_id: str, item: Mapping[str, Any], root: Path) -> None:
     try:
         import passbook_phone
         seconds = _approval_timeout()
-        sent = passbook_phone.ask(rid=request_id, app=item["app"], keys=list(item["keys"]), reason=item["reason"],
+        name = item["asker"] if item.get("scan_purpose") else item["app"]
+        sent = passbook_phone.ask(rid=request_id, app=name, keys=list(item["keys"]), reason=item["reason"],
                                   kind=item["kind"], workspace=item["workspace"], seconds=seconds, root=root)
         if not sent:
             return
@@ -654,7 +655,8 @@ def _queue(app: str, keys: list[str], reason: str,
                     workspace=workspace, root=root)
             _ask_touch_id(joined[0], wish["span"])
         if revived:
-            notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
+            notify(kind, access.agent_label(agent) if agent else app, sorted(keys),
+                   scan=agent == access.SCAN_AGENT)
             _ask_phones(joined[0])
         return joined
     request_id = secrets.token_hex(4)
@@ -663,9 +665,9 @@ def _queue(app: str, keys: list[str], reason: str,
         _PENDING[request_id] = {
             "id": request_id, "app": app, "keys": sorted(keys), "reason": reason,
             "kind": kind,
-            # The agent behind it, when the caller said it was one, and the name to
-            # show for it. Both are the caller's own word, like `app`.
+            # The identity the service established for the request and its display name.
             "agent": agent, "asker": access.agent_label(agent) if agent else app,
+            **({"scan_purpose": access.SCAN_PURPOSE} if agent == access.SCAN_AGENT else {}),
             # The account the agent says it is signed in to (its word), and what the
             # system reports about the asking process: its folder, the app it runs
             # under, whether it came in over SSH (passbook_lineage.where_from).
@@ -693,7 +695,7 @@ def _queue(app: str, keys: list[str], reason: str,
                 reason=f"{wish['said']} picked in {wish['where']}: PassBook asked for Touch ID at once",
                 workspace=workspace, root=root)
         _ask_touch_id(request_id, wish["span"])
-    notify(kind, access.agent_label(agent) if agent else app, sorted(keys))
+    notify(kind, access.agent_label(agent) if agent else app, sorted(keys), scan=agent == access.SCAN_AGENT)
     _ask_phones(request_id)
     return request_id, event
 
@@ -920,7 +922,7 @@ def _wake_the_window() -> bool:
         return False
 
 
-def notify(kind: str, app: str, keys: list[str]) -> None:
+def notify(kind: str, app: str, keys: list[str], *, scan: bool = False) -> None:
     """Put the request in front of the person, outside the app window.
 
     The PassBook window is usually not the one you are looking at, and a
@@ -944,6 +946,8 @@ def notify(kind: str, app: str, keys: list[str]) -> None:
     verb = {"add": "wants to add", "modify": "wants to change",
             "delete": "wants to remove"}.get(kind, "is asking to use")
     body = f"{app} {verb} {named or 'a credential'}"
+    if scan:
+        body = f"{app} needs {len(keys)} {'key' if len(keys) == 1 else 'keys'} to {access.SCAN_PURPOSE}.\n{named}"
     try:
         if sys.platform == "darwin":
             if _wake_the_window():
@@ -2687,6 +2691,49 @@ def _signed_agent_of(pid: int) -> str | None:
     return ""
 
 
+# Only children the service started with its own fixed scan command can use the scan's approvals.
+_SCAN_LOCK = threading.Lock()
+_SCAN_CHILDREN: dict[tuple[str, str], subprocess.Popen] = {}
+
+
+def _schedule_scan(payload: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
+    import passbook_stale
+
+    if passbook_stale.off():
+        return {"ok": True}
+    # A client may restrict its scan to a folder. Never substitute the service's whole home
+    # or let a client choose a new search location for a service-owned scan.
+    if payload.get("roots") != [str(path.resolve()) for path in passbook_stale.roots()]:
+        return {"ok": False, "code": "local-scan"}
+    env = _workspace_environ(str(payload.get("workspace") or ""), root)
+    name = env["HIVE_WORKSPACE"]
+    if name != passbook.ROOT_WORKSPACE_ID and name not in passbook.workspaces(env):
+        return {"ok": False, "error": "unknown workspace"}
+    project = str(payload.get("project") or "")
+    if project and passbook.project({passbook.PROJECT_ENV_VAR: project}) != project:
+        return {"ok": False, "error": "invalid project"}
+    env[passbook.PROJECT_ENV_VAR] = project
+    target = store_root(root)
+    # Scheduling is a hint. The service decides for itself that maintenance is due or a key
+    # changed since the last full pass. A socket caller cannot invent work by supplying a reason.
+    record = passbook_stale.read(target)
+    if not passbook_stale.due(record):
+        last_full = record["lastFull"]
+        stores = passbook._scoped_paths(env)
+        changed = any(path.is_file() and path.stat().st_mtime >= last_full for path in stores)
+        retired = any(float(item.get("at") or 0) >= last_full for item in record["retired"].values())
+        if not changed and not retired:
+            return {"ok": True}
+    slot = (str(target), name)
+    with _SCAN_LOCK:
+        for key, child in list(_SCAN_CHILDREN.items()):
+            if child.poll() is not None:
+                del _SCAN_CHILDREN[key]
+        if slot not in _SCAN_CHILDREN:
+            _SCAN_CHILDREN[slot] = passbook_stale.launch_background(env, target, cwd=target)
+    return {"ok": True}
+
+
 def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | None) -> Mapping[str, Any]:
     """Put the agent the system vouches for in place of the one the caller names.
 
@@ -2703,6 +2750,17 @@ def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | Non
     A caller that has left the agent's process tree altogether (a job handed to launchd) is not under it,
     and is whatever the default rule makes of an ordinary program. Closing that is the default's to do.
     """
+    claimed = access.agent_name(payload.get("agent"))
+    if payload.get("app") == "passbook-stale" and payload.get("op") in {"request", "spawn"}:
+        pid = (caller or {}).get("pid")
+        with _SCAN_LOCK:
+            own_scan = any(child.pid == pid and child.poll() is None for child in _SCAN_CHILDREN.values())
+        if own_scan:
+            return {**payload, "agent": access.SCAN_AGENT, "reason": access.SCAN_PURPOSE,
+                    "account": "", "picture": "", "agent_kind": ""}
+    display_claim = claimed or str(payload.get("app") or "").strip()
+    if display_claim.casefold() in {access.SCAN_AGENT, access.SCAN_NAME.casefold()}:
+        payload = {**payload, "agent": access.unvouched(access.SCAN_AGENT)}
     if str(payload.get("op") or "").strip().lower() not in _AGENT_MATTERS or not _signed_agents_on():
         return payload
     signed = _signed_agent_of(int((caller or {}).get("pid") or 0))
@@ -3865,6 +3923,11 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": True, "pid": os.getpid(), "spec_version": SPEC_VERSION,
                 "managed_integrations": 1, "web_links": 1, "capture": 1, "prompt_tickets": 1,
                 "version": _RUNNING_VERSION}
+    if operation == "background_scan":
+        try:
+            return _schedule_scan(payload, root)
+        except (ValueError, OSError) as error:
+            return {"ok": False, "error": str(error)}
     if operation == "managed":
         import passbook_integrations
         return passbook_integrations.handle(payload, store_root(root), sys.modules[__name__])

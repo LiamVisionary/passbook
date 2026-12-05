@@ -115,6 +115,10 @@ pub fn prompt(item: &Value, span: &str) -> String {
         _ if !label.is_empty() => format!("for {label}"),
         other => format!("for {other}"),
     };
+    let purpose = clean(text(item, "scan_purpose"), 90);
+    if !purpose.is_empty() {
+        return format!("let the {who} {purpose} {how_long} using {what}");
+    }
     format!("let {who} {verb} {what} {how_long}")
 }
 
@@ -199,6 +203,16 @@ mod tests {
             assert_eq!(plan(&one, &link("47196afb", span), true),
                        Plan::TouchId { prompt: words.into(), args: args.into_iter().map(String::from).collect() }, "{span}");
         }
+    }
+
+    #[test]
+    fn the_scan_confirmation_names_its_purpose_before_the_keys() {
+        let mut scan = snapshot(json!(["A_KEY", "B_KEY", "C_KEY"]), "read");
+        let item = &mut scan["broker"]["pending"][0];
+        item["asker"] = json!("PassBook background scan");
+        item["scan_purpose"] = json!("find and update old copies of replaced keys on this device");
+        let Plan::TouchId { prompt, .. } = plan(&scan, &link("47196afb", "7d"), true) else { panic!() };
+        assert_eq!(prompt, "let the PassBook background scan find and update old copies of replaced keys on this device for 1 week using A_KEY, B_KEY and 1 more");
     }
 
     #[test]

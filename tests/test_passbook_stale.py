@@ -254,3 +254,47 @@ def test_a_process_that_started_before_the_replacement_is_named_for_a_restart(mo
         {"app": "fresh", "pid": 42, "age_seconds": 5, "keys": ["OPENROUTER_API_KEY"], "command": ["node"]}]})
     named = stale.holders({"OPENROUTER_API_KEY": now - 60})
     assert named == [{"app": "ami-server", "pid": 41, "keys": ["OPENROUTER_API_KEY"], "command": "node server.js"}]
+
+
+def test_background_scan_request_names_the_scan_and_explains_why(machine):
+    import json
+
+    # The detached maintenance job starts from an agent-marked environment.
+    machine.env["CLAUDECODE"] = "1"
+    holding = machine.run("secure", "--profile-name", "Owner", "--password-stdin", stdin="throwaway-password-123\n")
+    try:
+        assert holding.returncode == 0, holding.stderr
+        rule = machine.run("policy", "--mode", "ask", "--app", "passbook-stale")
+        assert rule.returncode == 0, rule.stderr
+        run = machine.run("sync", "--maintenance", "--apply", "--json")
+        assert run.returncode == 0, run.stderr
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            rows = json.loads(machine.run("approve", "--json").stdout)["pending"]
+            for row in rows:
+                if row["app"] == "passbook-stale":
+                    assert row["asker"] == "PassBook background scan"
+                    assert row["scan_purpose"] in row["reason"]
+                    assert "old copies" in row["scan_purpose"] and "this device" in row["scan_purpose"]
+                    assert not row["account"] and not row["picture"]
+                    machine.run("approve", row["id"], "--deny")
+                    return
+            time.sleep(0.1)
+        pytest.fail("no scan request reached the broker")
+    finally:
+        machine.run("broker", "stop")
+
+
+
+def test_service_checks_whether_its_scan_is_due_and_keeps_its_own_roots(tmp_path, monkeypatch):
+    import passbook_broker as broker
+
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path))
+    monkeypatch.setenv("PASSBOOK_STALE", "on")
+    monkeypatch.setenv("PASSBOOK_STALE_ROOTS", str(tmp_path))
+    record = stale.read(tmp_path)
+    record["lastFull"] = time.time()
+    stale.write(record, tmp_path)
+    monkeypatch.setattr(stale, "launch_background", lambda *_: pytest.fail("unexpected scan"))
+    assert broker._schedule_scan({"roots": [str(tmp_path.resolve())], "workspace": "main"}, tmp_path)["ok"]
+    assert broker._schedule_scan({"roots": ["/"], "workspace": "main"}, tmp_path)["code"] == "local-scan"

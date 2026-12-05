@@ -453,7 +453,10 @@ def mode_for(app: str, key: str, policy: Mapping[str, Any], *, agent: bool = Fal
 # in a shell profile, and then every command on the machine would be an agent.
 
 AGENTS_APP = "@agents"
-AGENT_LABELS = {"claude-code": "Claude Code", "codex": "Codex", "cursor": "Cursor",
+SCAN_AGENT = "passbook-background-scan"
+SCAN_NAME = "PassBook background scan"
+SCAN_PURPOSE = "find and update old copies of replaced keys on this device"
+AGENT_LABELS = {SCAN_AGENT: SCAN_NAME, "claude-code": "Claude Code", "codex": "Codex", "cursor": "Cursor",
                 "gemini-cli": "Gemini CLI", "hermes": "Hermes"}
 _AGENT_SIGNS = (("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"),
                 ("CODEX_SANDBOX_NETWORK_DISABLED", "codex"), ("CURSOR_TRACE_ID", "cursor"),

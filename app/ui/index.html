@@ -2275,6 +2275,7 @@ Use the copy button to put it on the clipboard."
       announced.add(request.id);
       const names = (request.keys || []).slice(0, 3).join(", ");
       const rest = (request.keys || []).length - 3;
+      const named = `${names || "a key"}${rest > 0 ? ` and ${rest} more` : ""}`;
       const verb = { add: "wants to add", modify: "wants to change",
                      delete: "wants to remove" }[request.kind] || "is asking to use";
       const reason = splitReason(request.reason).why;
@@ -2283,8 +2284,9 @@ Use the copy button to put it on the clipboard."
       try {
         api.sendNotification({
           title: "PassBook",
-          body: `${askerOf(request) || "A program"} ${verb} ${names || "a key"}${
-            rest > 0 ? ` and ${rest} more` : ""}${reason ? `\n${reason}` : ""}`,
+          body: request.scan_purpose
+            ? `${askerOf(request)} needs ${request.keys.length} ${request.keys.length === 1 ? "key" : "keys"} to ${request.scan_purpose}.\n${named}`
+            : `${askerOf(request) || "A program"} ${verb} ${named}${reason ? `\n${reason}` : ""}`,
         });
       } catch { /* a refused notification must not stop the request */ }
     }
@@ -5700,7 +5702,9 @@ Use the copy button to put it on the clipboard."
     const keys = p.keys || [];
     const what = wideRequest(p) ? `all ${wideCount(p)} keys at once`
       : `${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`;
-    return `let ${who} use ${what}` + (span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "");
+    const duration = span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "";
+    if (p.scan_purpose) return `let the ${who} ${p.scan_purpose}${duration || " this once"} using ${what}`;
+    return `let ${who} use ${what}${duration}`;
   }
   /** The red block, with the tick and (where there is no Touch ID) the password box. `where` keeps the
    *  focused card's fields apart from the same request's card on the page underneath it. */

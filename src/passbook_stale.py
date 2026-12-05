@@ -40,6 +40,8 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -490,6 +492,25 @@ def log_handle(where: Path | None = None) -> int:
     except OSError:
         pass
     return os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+
+def launch_background(environ: Mapping[str, str], where: Path, *, cwd: Path | None = None) -> subprocess.Popen:
+    """Start only the installed scan command. Its inputs and log stay on this machine."""
+    import passbook
+    import passbook_access as access
+
+    held = set(passbook.key_names(environ))
+    inherited = {"PASSBOOK_GRANT", "PASSBOOK_AGENT_PICTURE", "PASSBOOK_AGENT_KIND", "CLAUDE_CODE_USER_EMAIL"}
+    env = {name: value for name, value in access.without_agent_markers(environ).items()
+           if name not in held and name not in inherited}
+    cli = Path(__file__).resolve().with_name("passbook_cli.py")
+    env["PYTHONPATH"] = str(cli.parent)
+    # Until the service identifies its child, this is only a claim (including on an older service).
+    env["PASSBOOK_AGENT"] = access.unvouched(access.SCAN_AGENT)
+    with os.fdopen(log_handle(where), "ab") as log:
+        return subprocess.Popen([sys.executable, str(cli), "stale", "--fix", "--quiet", "--app", "passbook-stale"],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, cwd=cwd,
+                                start_new_session=True, close_fds=True)
 
 
 def off() -> bool:

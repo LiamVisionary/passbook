@@ -2133,3 +2133,28 @@ def test_every_app_logo_the_window_draws_is_embedded_and_served():
         assert f'include_bytes!("../../ui/marks/{name}.png")' in rust, name
         assert f'"/marks/{name}.png" =>' in rust, name
     assert (REPO / "app/ui/marks/lobe-icons-LICENSE").is_file() and (REPO / "app/ui/marks/SOURCES.md").is_file()
+
+
+def test_profile_create_same_as_takes_only_the_other_workspaces_password(machine):
+    """PassBook's create-workspace form offers "the same password as" another workspace. The CLI it calls must
+    check that password by opening that workspace, and must not judge it as a new one (an older workspace may have
+    a password from before the 12-character rule)."""
+    made = _cli("profile", "create", "Owner", "--use", "--workspace", "first", "--password-stdin",
+                home=machine, stdin=VAULT_PASSWORD + "\n")
+    assert made.returncode == 0, made.stderr[-400:]
+
+    wrong = _cli("profile", "create", "Owner", "--use", "--workspace", "second", "--same-as", "first",
+                 "--password-stdin", home=machine, stdin="a different long password\n")
+    assert wrong.returncode == 1 and "not the password of first" in wrong.stderr
+    assert "Traceback" not in wrong.stderr
+
+    itself = _cli("profile", "create", "Owner", "--use", "--workspace", "first", "--same-as", "first",
+                  "--password-stdin", home=machine, stdin=VAULT_PASSWORD + "\n")
+    assert itself.returncode == 1 and "its own password" in itself.stderr
+
+    right = _cli("profile", "create", "Owner", "--use", "--workspace", "second", "--same-as", "first",
+                 "--password-stdin", home=machine, stdin=VAULT_PASSWORD + "\n")
+    assert right.returncode == 0, right.stderr[-400:]
+    import passbook_vault as vault
+    env = {"HIVE_HOME": str(machine)}
+    assert vault.password_opens(VAULT_PASSWORD, root=vault.workspace_root("second", environ=env))

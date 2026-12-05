@@ -168,8 +168,12 @@ def _request(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mapp
         raise ManagedError("This operation is restricted by your key permissions.", "policy-denied")
     raw = _raw(root, binding["workspace"])
     missing = [key for key in candidate["keys"] if not raw.get(key)]
-    alias_id = hashlib.sha256(canonical([candidate["installationId"], candidate["agentId"],
-                                        candidate["idempotencyKey"]]).encode()).hexdigest()
+    # Per connection: one app connected to two workspaces keeps their retries apart. The first connection keeps the
+    # key it always had, so a retry already in flight still finds its request.
+    scope = [candidate["installationId"], candidate["agentId"], candidate["idempotencyKey"]]
+    if binding.get("workspace") != (tx.get("binding", candidate["installationId"]) or {}).get("workspace"):
+        scope.append(candidate["workspace"])
+    alias_id = hashlib.sha256(canonical(scope).encode()).hexdigest()
     alias = tx.get("request-key", alias_id)
     if alias:
         if alias["digest"] != candidate["digest"]:
@@ -182,7 +186,7 @@ def _request(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mapp
     # Agent-local idempotency namespace prevents one agent from learning or
     # taking over another agent's operation by guessing its retry key.
     for row in tx.all("request"):
-        if all(row.get(key) == candidate[key] for key in ("installationId", "agentId", "idempotencyKey")):
+        if all(row.get(key) == candidate[key] for key in ("installationId", "workspace", "agentId", "idempotencyKey")):
             if row["digest"] != candidate["digest"]:
                 raise ManagedError("This retry changed the requested operation.", "idempotency-conflict")
             row["missingKeys"] = missing
@@ -191,7 +195,8 @@ def _request(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mapp
     # Concurrent retries from the same task collapse only when the complete
     # operation matches. A larger permission never joins a smaller request.
     for row in tx.all("request"):
-        if (row["installationId"] == candidate["installationId"] and row["digest"] == candidate["digest"]
+        if (row["installationId"] == candidate["installationId"] and row.get("workspace") == candidate["workspace"]
+                and row["digest"] == candidate["digest"]
                 and row["status"] == "pending" and row["expiresMs"] > now_ms()):
             tx.put("request-key", alias_id, {"requestId": row["id"], "digest": candidate["digest"]})
             return row, candidate

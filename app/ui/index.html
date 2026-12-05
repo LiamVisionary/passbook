@@ -1052,7 +1052,10 @@
                            inset 0 0 0 1px rgba(255, 255, 255, .14),
                            0 4px 10px -4px var(--gav-cast, rgba(0, 0, 0, .35)); }
   .gwho .gav.add { font-size: 22px; box-shadow: inset 0 0 0 2px var(--line2); }
-  .gcard button { min-height: 46px; border: 0; border-radius: 10px; font: 600 14px inherit; cursor: pointer; }
+  /* Longhand: `font: 600 14px inherit` is not a valid shorthand, so it was dropped and these buttons kept the
+     platform's small default. */
+  .gcard button { min-height: 46px; border: 0; border-radius: 10px; font-family: inherit; font-size: 14px;
+                  font-weight: 600; cursor: pointer; }
   /* The one colour in this file that was written down instead of named. It was
      a near-black brown, chosen when the accent was amber, and it stayed put
      when the accent went blue — black text on a blue button. `--accent-ink` is
@@ -1082,6 +1085,13 @@
     border-radius: 10px; background: var(--chip); color: var(--ink1); font: inherit; font-size: 14px; outline: 0;
   }
   .gcard input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  /* A new workspace's password: a new one, or the same as a workspace that has one (proven by typing it). */
+  .gcard .gsame { display: flex; flex-wrap: wrap; gap: 6px; }
+  .gcard .gsame button { min-height: 32px; padding: 0 12px; border-radius: 99px;
+    font-family: inherit; font-size: 12.5px; font-weight: 500;
+    background: var(--chip); color: var(--ink2); border: 1px solid var(--line) !important; }
+  .gcard .gsame button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent);
+    border-color: var(--accent) !important; font-weight: 600; }
   /* One line, a switch on the right — the shape every settings row in this app
      already has. It was a bare `input type=checkbox` inside a label that is
      `display: grid`, so it stacked above its own words at whatever size the
@@ -1316,6 +1326,13 @@
   }
   .akey input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
   .akey .ahint { font-size: 11px; color: var(--ink3); }
+  /* A workspace without a password: a new one, or the same as a workspace that has one. */
+  .asame { display: flex; flex-wrap: wrap; gap: 6px; }
+  .apair { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .asame button { min-height: 30px; padding: 0 12px; border-radius: 99px; cursor: pointer;
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    background: var(--paper); color: var(--ink2); border: 1px solid var(--line2); }
+  .asame button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
   .asent {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     min-height: 40px; padding: 0 12px; border: 1px solid var(--line2);
@@ -6910,6 +6927,10 @@ Use the copy button to put it on the clipboard."
   }
 
   function gateCreate() {
+    // A workspace may take the password of one that already has one: two keys that open with the same password,
+    // not one key. Offered only for workspaces that have a password, and taken only once that password opens it.
+    const keyed = workspaceRows().filter((row) => row.has_vault);
+    const same = keyed.find((row) => row.id === gateView.sameAs);
     return `
       <section class="gcard">
         <div class="gwho">
@@ -6921,11 +6942,18 @@ Use the copy button to put it on the clipboard."
         </div>
         <form data-gform="create">
           <label>Workspace name
-            <input id="g-name" type="text" autocomplete="off" maxlength="40" required />
+            <input id="g-name" type="text" autocomplete="off" maxlength="40" required value="${esc(gateView.name || "")}" />
           </label>
-          <label>Its password
-            <input id="g-newpw" type="password" autocomplete="new-password" minlength="12" required />
-            <span class="sub">${NEW_PASSWORD_HINT}</span>
+          ${keyed.length ? `<div class="gsame" role="radiogroup" aria-label="Its password">
+            <button type="button" role="radio" aria-checked="${same ? "false" : "true"}" data-gsame="">A new password</button>
+            ${keyed.map((row) => `<button type="button" role="radio" aria-checked="${same?.id === row.id ? "true" : "false"}"
+              data-gsame="${esc(row.id)}">Same as ${esc(row.label)}</button>`).join("")}
+          </div>` : ""}
+          <label>${same ? `${esc(same.label)}'s password` : "Its password"}
+            <input id="g-newpw" type="password" autocomplete="${same ? "current-password" : "new-password"}" ${same ? "" : 'minlength="12"'} required />
+            <span class="sub">${same
+              ? "Both open with it. Each keeps its own key, so changing one password later leaves the other as it is."
+              : NEW_PASSWORD_HINT}</span>
           </label>
           <button class="gprimary" type="submit" ${gateView.busy ? "disabled" : ""}>
             ${gateView.busy ? "Creating…" : "Create workspace"}</button>
@@ -7132,9 +7160,16 @@ Use the copy button to put it on the clipboard."
     });
 
     gate.querySelectorAll("[data-gnew]").forEach((b) => b.onclick = () => {
-      gateView = { mode: "create", chosen: null, error: "", busy: false, hint: "" };
+      gateView = { mode: "create", chosen: null, error: "", busy: false, hint: "", sameAs: "", name: "" };
       paintGate();
       document.getElementById("g-name")?.focus();
+    });
+    gate.querySelectorAll("[data-gsame]").forEach((b) => b.onclick = () => {
+      gateView.name = document.getElementById("g-name")?.value ?? "";
+      gateView.sameAs = b.dataset.gsame || "";
+      gateView.error = "";
+      paintGate();
+      document.getElementById("g-newpw")?.focus();
     });
 
     gate.querySelectorAll("[data-gback]").forEach((b) => b.onclick = () => {
@@ -7200,11 +7235,12 @@ Use the copy button to put it on the clipboard."
         fresh: document.getElementById("g-newpw")?.value ?? "",
       };
       const wanted = gateView.wantPasskey === true;
+      if (form.dataset.gform === "create") gateView.name = typed.name;  // kept when a refusal repaints the form
       gateView.busy = true; gateView.error = ""; paintGate();
       try {
         if (form.dataset.gform === "create") {
           const { name, fresh: password } = typed;
-          vault = await invoke("vault_create_workspace", { name, password });
+          vault = await invoke("vault_create_workspace", { name, password, sameAs: gateView.sameAs || null });
           state = await invoke("state");
           gateView = { mode: "pick", chosen: null, error: "", busy: false, hint: "" };
         } else {

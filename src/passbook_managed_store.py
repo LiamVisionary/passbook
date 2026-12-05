@@ -158,9 +158,75 @@ class Transaction:
         return [json.loads(row[0]) for row in self.connection.execute("SELECT body FROM records WHERE kind=?", (kind,))]
 
 
+# ── one app, several workspaces ─────────────────────────────────────────────
+#
+# An app installation (HivemindOS) may be connected to several workspaces at once (Liam, 2026-12-06: "what if i want
+# to connect more than 1 passbook workspace to hivemindos?"). Its first connection keeps the record it always had,
+# under the installation id alone, so a connection made before this change, its approval seal and its background
+# access carry on untouched. Each further workspace gets its own record, `<installation id>@<workspace>`. A signed
+# request names the workspace it means in its body's `connection`; one that names none means the first connection,
+# which is what every request meant before.
+
+CONNECTION_FIELD = "connection"
+
+
+def _extra_binding_id(ident: str, workspace: str) -> str:
+    return f"{ident}@{workspace}"
+
+
+def find_binding(tx: Transaction, ident: str, workspace: str = "") -> tuple[str, dict[str, Any] | None]:
+    """The record id and row of this installation's connection to `workspace` ("" means its first one).
+
+    For a workspace with no connection yet, the id is where a new one would be kept: the first record when the
+    installation has no live connection there (a disconnected first connection is reused, as it always was), or a
+    record of its own beside it.
+    """
+    first = tx.get("binding", ident)
+    if not workspace or (first and first.get("workspace") == workspace):
+        return ident, first
+    extra_id = _extra_binding_id(ident, workspace)
+    extra = tx.get("binding", extra_id)
+    if extra:
+        return extra_id, extra
+    if not first or first.get("revokedAt"):
+        return ident, None
+    return extra_id, None
+
+
+def binding_record_id(tx: Transaction, binding: Mapping[str, Any]) -> str:
+    """Where this connection row is kept."""
+    return find_binding(tx, str(binding["installationId"]), str(binding.get("workspace") or ""))[0]
+
+
+def put_binding(tx: Transaction, binding: Mapping[str, Any]) -> None:
+    tx.put("binding", binding_record_id(tx, binding), binding)
+
+
+def bindings_of(tx: Transaction, ident: str, *, live: bool = True) -> list[dict[str, Any]]:
+    """Every connection this installation holds, its first one first."""
+    rows = [row for row in tx.all("binding") if row.get("installationId") == ident
+            and (not live or not row.get("revokedAt"))]
+    first = tx.get("binding", ident)
+    head = first.get("workspace") if first else None
+    return sorted(rows, key=lambda row: (row.get("workspace") != head, str(row.get("connectedAt") or "")))
+
+
+def requested_workspace(envelope: Mapping[str, Any]) -> str:
+    """The workspace a signed request names (its body's `connection`); "" for the first connection."""
+    body_json = envelope.get("bodyJson")
+    if not isinstance(body_json, str) or CONNECTION_FIELD not in body_json:
+        return ""
+    try:
+        body = json.loads(body_json)
+    except ValueError:
+        return ""
+    value = body.get(CONNECTION_FIELD) if isinstance(body, dict) else None
+    return value.strip()[:64] if isinstance(value, str) else ""
+
+
 def verify(envelope: Mapping[str, Any], tx: Transaction) -> dict[str, Any]:
     ident = str(envelope.get("installationId") or "")
-    binding = tx.get("binding", ident)
+    _, binding = find_binding(tx, ident, requested_workspace(envelope))
     if not binding or binding.get("revokedAt"):
         raise ManagedError("Connect PassBook to this app first.", "not-connected")
     return _verify_proof(envelope, tx, binding)

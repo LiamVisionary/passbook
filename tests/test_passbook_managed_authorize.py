@@ -116,3 +116,29 @@ def test_begin_reuses_pending_request_after_an_older_denial(root, monkeypatch):
     clock += 10_001
     current = begin(app)["request"]["id"]
     assert begin(app)["request"]["id"] == current
+
+
+def test_a_connected_app_asks_for_another_workspace_and_takes_a_proven_password(root, monkeypatch):
+    """Liam, 2026-12-06: "what if i want to connect more than 1 passbook workspace to hivemindos?" A second request
+    lists what the app already has, and the window may give the new workspace the first one's password."""
+    clock = authorize.now_ms()
+    monkeypatch.setattr(authorize, "now_ms", lambda: clock)
+    app = Installation(root)
+    first = begin(app)["request"]["id"]
+    assert approve(app, first)["request"]["status"] == "approved"
+
+    clock += 10_001  # one request per ten seconds, as for any app
+    second = begin(app)
+    assert second["ok"], second
+    second_id = second["request"]["id"]
+    inspected = owner(app, "authorize-inspect", second_id)
+    assert inspected["ok"] and inspected["connected"] == ["main"] and inspected["workspace"] is None
+
+    wrong = owner(app, "authorize-decide", second_id, decision="allow", workspace="client", background=False,
+                  consent=True, createWorkspace=True, password="not the main password at all", sameAs="main")
+    assert not wrong["ok"] and wrong["code"] == "authentication-failed"
+    clock += 1_001  # a failed attempt waits a second before the next
+    right = owner(app, "authorize-decide", second_id, decision="allow", workspace="client", background=False,
+                  consent=True, createWorkspace=True, password=PASSWORD, sameAs="main")
+    assert right["ok"] and right["request"]["status"] == "approved", right
+    assert [row["workspace"] for row in app.call("state")["connections"]] == ["main", "client"]

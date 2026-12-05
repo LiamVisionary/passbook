@@ -437,8 +437,13 @@ def create_profile(
     password: str,
     root: Path | None = None,
     make_active: bool = False,
+    proven: bool = False,
 ) -> dict[str, Any]:
     """Create a profile with a fresh data key, opened by a password.
+
+    `proven`: the caller has just opened another workspace with this same password (`password_opens`), because the
+    person chose "the same password as" that workspace. It is not judged again as a new password: it already guards
+    keys, and may be older than today's rules.
 
     A password is required rather than optional: a profile whose only factor was
     the machine's keystore would be a vault that unlocks itself, which is the
@@ -457,7 +462,8 @@ def create_profile(
     _require_crypto()
     if not str(label).strip():
         raise VaultError("A profile needs a label")
-    check_new_password(password)
+    if not proven:
+        check_new_password(password)
 
     vault = read_vault(root=root)
     profile_id = _b64(os.urandom(9))
@@ -809,6 +815,22 @@ def unlock_with_password(profile_id: str, password: str, *, root: Path | None = 
     raise InvalidFactor("Wrong password")
 
 
+def password_opens(password: str, *, root: Path) -> bool:
+    """Whether this password opens the workspace whose vault sits at `root` (its active profile).
+
+    The check behind "use the same password as another workspace": that choice is only offered with the other
+    workspace's own password, so a workspace never takes a password its owner did not prove.
+    """
+    profile_id = active_profile_id(root=root)
+    if not profile_id or not isinstance(password, str) or not password:
+        return False
+    try:
+        unlock_with_password(profile_id, password, root=root)
+    except VaultError:
+        return False
+    return True
+
+
 def unlock_with_passkey(
     profile_id: str, *, credential_id: str, prf_secret: bytes, root: Path | None = None,
 ) -> bytes:
@@ -1033,16 +1055,17 @@ def initialize_store(
     password: str, *, root: Path, path: Path, expected: str,
     recovered: Mapping[str, str] = (),
     before_commit=None,
+    proven: bool = False,
 ) -> dict[str, Any]:
     import passbook
     with passbook.store_lock(path):
         return _initialize_store(password, root=root, path=path, expected=expected,
-                                 recovered=recovered, before_commit=before_commit)
+                                 recovered=recovered, before_commit=before_commit, proven=proven)
 
 
 def _initialize_store(
     password: str, *, root: Path, path: Path, expected: str,
-    recovered: Mapping[str, str] = (), before_commit=None,
+    recovered: Mapping[str, str] = (), before_commit=None, proven: bool = False,
 ) -> dict[str, Any]:
     """Give an unconfigured workspace its first profile and seal its store.
 
@@ -1109,7 +1132,7 @@ def _initialize_store(
         with tempfile.TemporaryDirectory(prefix=".passbook-init-", dir=root) as temporary:
             staging = Path(temporary)
             _write_private(vault_path(staging), {**existing, "skip": sorted(patterns)})
-            profile = create_profile("Owner", password=password, root=staging)
+            profile = create_profile("Owner", password=password, root=staging, proven=proven)
             dek = unlock_with_password(profile["id"], password, root=staging)
             sealed = {
                 name: seal_value(name, recovered.get(name, value), dek, profile_id=profile["id"])

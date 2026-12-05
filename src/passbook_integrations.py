@@ -114,15 +114,16 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     label = text(body.get("name") or app, limit=100)
     if body.get("consent") is not True:
         raise ManagedError("Approve this connection to continue.", "consent-required")
-    previous = tx.get("binding", ident)
+    first = tx.get("binding", ident)
     rows = _workspace_rows(root)
-    workspace = text(body.get("workspace") or (previous or {}).get("workspace") or ("main" if not rows else app), limit=64)
+    workspace = text(body.get("workspace") or (first or {}).get("workspace") or ("main" if not rows else app), limit=64)
     path = workspace_path(root, workspace)
     known = {row["id"] for row in rows}
     if workspace not in known and not body.get("createWorkspace") and rows:
         raise ManagedError("Choose an existing workspace or create a new one.", "workspace-required")
-    if previous and previous["workspace"] != workspace and not previous.get("revokedAt"):
-        raise ManagedError("Disconnect the existing workspace before connecting another.", "already-connected")
+    # One app may hold a connection to several workspaces (managed_store.find_binding): connecting another one adds
+    # a connection beside the first instead of refusing until it is disconnected.
+    record_id, previous = managed_store.find_binding(tx, ident, workspace)
     background = body.get("background") is True
     if background:
         import passbook_keystore
@@ -134,7 +135,16 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     existing_profile = vault.active_profile_id(root=target)
     if not isinstance(password, str) or not password or len(password) > 4096:
         raise ManagedError("Enter your PassBook password.", "authentication-required")
-    if not existing_profile and vault.password_problem(password):
+    # A workspace with no password of its own gets one here: a new one, or "the same password as" another workspace
+    # (Liam, 2026-12-06), taken only when it opens that workspace. They stay two locks that share a password.
+    same_as = text(body.get("sameAs"), limit=64) if not existing_profile else ""
+    if same_as:
+        if same_as == workspace or same_as not in known:
+            raise ManagedError("Choose the workspace whose password to use.", "authentication-required")
+        if not vault.password_opens(password, root=workspace_path(root, same_as).parent):
+            name = next((row["name"] for row in rows if row["id"] == same_as), same_as)
+            raise ManagedError(f"That is not the password of {name}.", "authentication-failed")
+    if not existing_profile and not same_as and vault.password_problem(password):
         # A password being chosen here, for a vault this makes. One that already exists opens with what it has.
         raise ManagedError(vault.password_problem(password), "authentication-required")
     recovered = {}
@@ -147,7 +157,7 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
         # initialize_store fails closed on foreign ciphertext. Enrollment must
         # recover/join that workspace, never silently overwrite its key.
         try:
-            vault.initialize_store(password, root=target, path=path, expected=expected)
+            vault.initialize_store(password, root=target, path=path, expected=expected, proven=bool(same_as))
         except vault.VaultError as exc:
             raise ManagedError("This workspace needs recovery before it can connect. Open its existing PassBook workspace.",
                                "workspace-recovery-required") from exc
@@ -177,7 +187,7 @@ def _connect(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction, b
     connected["approval"] = managed_store.authority_seal("binding", connected, dek)
     # Reconnecting the same identity preserves exact agent grants. A revoked
     # installation starts with none; reconnecting never resurrects old authority.
-    tx.put("binding", ident, connected)
+    tx.put("binding", record_id, connected)
     answer = broker._signin({"workspace": workspace, "password": password, "duration": "forever", "app": app}, root, None)
     if not answer.get("ok"):
         raise ManagedError("PassBook connected, but could not open this workspace. Please unlock it.", "locked")
@@ -250,17 +260,37 @@ def _expire(tx: Transaction) -> None:
             tx.put("request", request["id"], request)
 
 
+def _mine(row: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+    """Whether a request, grant or lease belongs to this one connection: its app, and its workspace.
+
+    A row made before an app could hold several connections names its workspace too (every request and grant has
+    always carried it), so the first connection keeps every row it had.
+    """
+    return (row.get("installationId") == binding.get("installationId")
+            and row.get("workspace", binding.get("workspace")) == binding.get("workspace"))
+
+
 def _state(root: Path, tx: Transaction, binding: Mapping[str, Any] | None, broker: Any) -> dict[str, Any]:
     import passbook_keystore
     _expire(tx)
     ident = (binding or {}).get("installationId")
     requests = [_public_request(row) for row in tx.all("request")
-                if ident and row["installationId"] == ident and row["status"] == "pending"]
+                if binding and _mine(row, binding) and row["status"] == "pending"]
     grants = [{k: v for k, v in row.items() if k not in {"installationId", "expiresMs", "fingerprint", "createdAt"}}
-              for row in tx.all("grant") if ident and row["installationId"] == ident and not row.get("revokedAt")
+              for row in tx.all("grant") if binding and _mine(row, binding) and not row.get("revokedAt")
               and (not row.get("expiresMs") or row["expiresMs"] > now_ms())]
+    # Every connection this app holds, so it can list them; `binding` stays the one this request was about (the
+    # first connection when it named none), which is all an app from before several connections reads.
+    connections = []
+    for row in managed_store.bindings_of(tx, ident) if ident else []:
+        same = row.get("workspace") == (binding or {}).get("workspace")
+        # Only the connection asked about may open its workspace to answer; the rest are read as they stand.
+        connections.append({**_public_binding(row), "state": _ready(row, root, broker) if same else
+                            "paused" if row.get("paused") else
+                            "ready" if broker._held_dek(row["workspace"])[0] is not None else "locked"})
     return {"ok": True, "state": _ready(binding, root, broker) if binding else "unconfigured",
-            "binding": _public_binding(binding) if binding else None, "workspaces": _workspace_rows(root),
+            "binding": _public_binding(binding) if binding else None, "connections": connections,
+            "workspaces": _workspace_rows(root),
             "requests": sorted(requests, key=lambda row: row["createdAt"]), "grants": grants,
             "auth": {"password": True, "hostProof": bool(binding),
                      "backgroundAvailable": passbook_keystore.available()}}
@@ -268,7 +298,7 @@ def _state(root: Path, tx: Transaction, binding: Mapping[str, Any] | None, broke
 
 def require_request(tx: Transaction, binding: Mapping[str, Any], request_id: Any) -> dict[str, Any]:
     row = tx.get("request", text(request_id, limit=64, required=True))
-    if not row or row["installationId"] != binding["installationId"]:
+    if not row or not _mine(row, binding):
         raise ManagedError("This approval request is no longer available.", "request-not-found")
     if row["expiresMs"] <= now_ms():
         raise ManagedError("This approval request has expired.", "request-expired")
@@ -329,11 +359,11 @@ def _decision(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Map
 
 
 def _revoke(body: Mapping[str, Any], root: Path, tx: Transaction, binding: dict[str, Any]) -> dict[str, Any]:
-    ident = binding["installationId"]
+    # Pausing or disconnecting is this one connection's: another workspace the app is connected to keeps its own.
     grant_id = text(body.get("grantId"), limit=64)
     if grant_id:
         grant = tx.get("grant", grant_id)
-        if not grant or grant["installationId"] != ident:
+        if not grant or not _mine(grant, binding):
             raise ManagedError("This permission is no longer available.", "grant-not-found")
         grant["revokedAt"] = stamp()
         tx.put("grant", grant_id, grant)
@@ -342,16 +372,16 @@ def _revoke(body: Mapping[str, Any], root: Path, tx: Transaction, binding: dict[
         if body.get("disconnect") is True:
             binding["revokedAt"] = stamp()
             for lease in tx.all("peer-lease"):
-                if lease["installationId"] == ident and not lease.get("revokedAt"):
+                if _mine(lease, binding) and not lease.get("revokedAt"):
                     lease["revokedAt"] = now_ms()
                     tx.put("peer-lease", lease["recordId"], lease)
-        tx.put("binding", ident, binding)
+        managed_store.put_binding(tx, binding)
         for grant in tx.all("grant"):
-            if grant["installationId"] == ident and not grant.get("revokedAt"):
+            if _mine(grant, binding) and not grant.get("revokedAt"):
                 grant["revokedAt"] = stamp()
                 tx.put("grant", grant["id"], grant)
     for row in tx.all("request"):
-        if row["installationId"] == ident and row["status"] in {"pending", "approved"} and (not grant_id or row.get("grantId") == grant_id):
+        if _mine(row, binding) and row["status"] in {"pending", "approved"} and (not grant_id or row.get("grantId") == grant_id):
             row["status"] = "cancelled"
             tx.put("request", row["id"], row)
     record(root, binding, "unlink", request_id=grant_id)
@@ -367,7 +397,7 @@ def pause_workspace(workspace: str, root: Path) -> None:
         for binding in tx.all("binding"):
             if not workspace or binding["workspace"] == workspace:
                 binding["paused"] = True
-                tx.put("binding", binding["installationId"], binding)
+                managed_store.put_binding(tx, binding)
 
 
 def managed_workspace(workspace: str, root: Path) -> bool:
@@ -425,6 +455,10 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
             binding = verify(envelope, tx)
             _require_approved(binding, root, broker)
             body = verified_body(envelope)
+            # `connection` only chose the binding above (managed_store.find_binding). The handlers below act on that
+            # binding and check their own fields, so it is taken out here once rather than allowed in each of them.
+            if isinstance(body, dict):
+                body = {name: value for name, value in body.items() if name != managed_store.CONNECTION_FIELD}
             if action in {"state", "requests"}:
                 return _state(root, tx, binding, broker)
             if action == "credential-names":
@@ -436,7 +470,7 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
                 if not isinstance(body.get("paused"), bool):
                     raise ManagedError("Choose whether to pause background access.")
                 binding["paused"] = body["paused"]
-                tx.put("binding", binding["installationId"], binding)
+                managed_store.put_binding(tx, binding)
                 return _state(root, tx, binding, broker)
             if action in {"peer-authorize", "peer-trust", "peer-refresh", "peer-leases", "peer-revoke"}:
                 import passbook_managed_lease

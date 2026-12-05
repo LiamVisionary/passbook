@@ -83,6 +83,26 @@ consent, owner password, and background preference. Existing workspaces require
 their own password. Foreign ciphertext without a recoverable profile is preserved
 and reported as `workspace-recovery-required`.
 
+## Several workspaces, and one password for two
+
+One installation may be connected to several workspaces. Its first connection
+keeps the record it always had; each further one is its own binding, with its
+own grants, leases, requests and pause and background state. A signed request
+names the workspace it is for in an optional `connection` field of its body; a
+request without one is for the first connection, so a host that knows nothing
+of this works as before. A request naming a workspace the installation never
+connected is refused with `not-connected`. `state` lists every live connection
+under `connections`, and `revoke` with a `connection` disconnects only that one.
+
+A workspace with no password of its own may take the password of one that has
+one: `connect` and `authorize-decide` accept `sameAs`, the other workspace's id,
+with that workspace's password. PassBook takes it only once it opens that
+workspace, and does not judge it as a new password, so a workspace locked before
+the 12-character rule can lend its password. The two remain two keys that open
+with the same password: changing one later leaves the other as it was.
+`passbook profile create --same-as WORKSPACE` does the same for a workspace made
+in the window.
+
 ## Operations and approvals
 
 Signed `request` and `use` carry `agentId`, key names, operation, exact HTTPS
@@ -264,8 +284,13 @@ the workspace and background access. The code identifies the requesting
 installation, not a verified publisher or signed executable. Owners should
 continue only after starting the request themselves and comparing both codes.
 
+`authorize-inspect` also lists the workspaces the installation is already
+connected to (`connected`), and the window offers the first one it lacks; a
+second request is how a connected host asks for another workspace.
+
 The desktop submits `authorize-decide` with the exact request ID, owner password,
-workspace, explicit consent and background choice through CLI stdin. Approval
+workspace, explicit consent and background choice (and `sameAs` when the owner
+chose another workspace's password) through CLI stdin. Approval
 uses the existing password-verified connection path; a link cannot bypass it.
 Approval is single use. Failed password attempts are bounded to five per request
 with a one-second retry interval. Declining needs no password because it grants

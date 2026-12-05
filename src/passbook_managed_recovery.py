@@ -17,6 +17,7 @@ import passbook
 import passbook_backup as backup
 import passbook_link as link
 import passbook_vault as vault
+import passbook_managed_store as managed_store
 from passbook_managed_store import (ManagedError, Transaction, _verify_proof, canonical, identifier,
                                    installation_id, now_ms, verified_body)
 
@@ -177,7 +178,7 @@ def _recover(body: Mapping[str, Any], ident: str, root: Path, tx: Transaction) -
         raise ManagedError("The sending device could not be verified.", "peer-verification-failed")
     if row["status"] == "committed":
         _, profile = _password_key(root, row["workspace"], password)
-        binding = tx.get("binding", ident)
+        _, binding = managed_store.find_binding(tx, ident, row["workspace"])
         if not binding or binding["workspace"] != row["workspace"] or profile != row.get("profile"):
             raise ManagedError("This recovery no longer matches the connected workspace.", "recovery-changed")
         return {"recovered": row["keys"], "recoveryCompleted": True}

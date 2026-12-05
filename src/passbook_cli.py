@@ -4535,7 +4535,11 @@ def cmd_profile_create(args: argparse.Namespace) -> int:
     if module is None:
         return _fail("The vault is not installed on this machine.", "Run:  passbook install")
     try:
-        password = _ask_password(NEW_PASSWORD_PROMPT, confirm=True, new=True,
+        # The same password as another workspace is that workspace's password, asked once and checked below, never
+        # judged as a new one.
+        matching = bool((getattr(args, "same_as", "") or "").strip())
+        password = _ask_password("That workspace's password: " if matching else NEW_PASSWORD_PROMPT,
+                                 confirm=not matching, new=not matching,
                                  from_stdin=getattr(args, "password_stdin", False))
     except (EOFError, KeyboardInterrupt):
         print()
@@ -4543,14 +4547,22 @@ def cmd_profile_create(args: argparse.Namespace) -> int:
     except ValueError as error:
         return _fail(str(error))
     where = getattr(args, "workspace", "") or ""
+    same_as = (getattr(args, "same_as", "") or "").strip()
     try:
+        # "The same password as" another workspace: taken only when it opens that workspace, so nobody can give a
+        # workspace a password its owner never proved. Two locks that share a password, not one: changing either
+        # later leaves the other as it was.
+        if same_as and same_as == where:
+            return _fail("A workspace cannot share its own password; name another workspace.")
+        if same_as and not module.password_opens(password, root=module.workspace_root(same_as)):
+            return _fail(f"That is not the password of {same_as}.")
         # A workspace's key lives beside its own store. Naming one here is how a
         # workspace stops sharing the machine's vault and gets its own.
         root = module.workspace_root(where) if where else None
         if root is not None:
             root.mkdir(parents=True, exist_ok=True)
         made = module.create_profile(args.label, password=password, root=root,
-                                     make_active=getattr(args, "use", False))
+                                     make_active=getattr(args, "use", False), proven=bool(same_as))
     except module.VaultError as error:
         return _fail(str(error))
     except (OSError, ValueError) as error:
@@ -10029,6 +10041,8 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="give this workspace a key of its own")
     profile_create.add_argument("--password-stdin", dest="password_stdin",
         action="store_true", help="read the password from stdin instead of prompting")
+    profile_create.add_argument("--same-as", dest="same_as", default="", metavar="WORKSPACE",
+                                help="use the password of this workspace (checked by opening it)")
     profile_create.set_defaults(json=False, func=cmd_profile_create)
 
     profile_use = profile_subs.add_parser("use", help="make a profile the active one")

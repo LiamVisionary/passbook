@@ -3495,18 +3495,23 @@ async fn set_stay_open(on: bool, password: String) -> Result<Value, String> {
 /// questions. Creating one here is what makes them the same question: its own
 /// library, its own key.
 #[tauri::command(async)]
-fn vault_create_workspace(name: String, password: String) -> Result<Value, String> {
+fn vault_create_workspace(name: String, password: String, same_as: Option<String>) -> Result<Value, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("Give the workspace a name.".into());
     }
-    too_short_for_a_vault(&password)?;
+    // "The same password as" another workspace is that workspace's password: the CLI takes it only once it opens
+    // that workspace, and does not judge it as a new one.
+    let same_as = same_as.map(|other| other.trim().to_string()).filter(|other| !other.is_empty());
+    if same_as.is_none() {
+        too_short_for_a_vault(&password)?;
+    }
     let _ = run(&["broker", "start"]);
-    run_with_password(
-        &["profile", "create", "Owner", "--use", "--workspace", name.as_str(),
-          "--password-stdin"],
-        &password,
-    )?;
+    let mut args = vec!["profile", "create", "Owner", "--use", "--workspace", name.as_str(), "--password-stdin"];
+    if let Some(other) = same_as.as_deref() {
+        args.extend(["--same-as", other]);
+    }
+    run_with_password(&args, &password)?;
     vault_state()
 }
 
@@ -4735,8 +4740,10 @@ fn dismiss_authorization(id: String) -> Result<(), String> { authorize::dismiss(
 
 #[tauri::command(async)]
 fn decide_authorization(id: String, decision: String, workspace: String, create_workspace: bool,
-                        background: bool, consent: bool, password: String) -> Result<Value, String> {
-    authorize::decide(id, decision, workspace, create_workspace, background, consent, password)
+                        background: bool, consent: bool, password: String,
+                        same_as: Option<String>) -> Result<Value, String> {
+    authorize::decide(id, decision, workspace, create_workspace, background, consent, password,
+                      same_as.unwrap_or_default())
 }
 
 /// Store a set of keys in one go, and clear the request that asked for them.

@@ -2,7 +2,7 @@
 // This sheet uses names-only broker metadata. Passwords go only to the native
 // decision command; the requesting application receives a signed status poll.
 window.createPassbookAuthorization = function ({ invoke, container, esc, repaint }) {
-  let current = null, choice = "", background = false, consent = false;
+  let current = null, choice = "", sameAs = "", background = false, consent = false;
   let busy = false, error = "", done = null, failure = null, needsReload = false, generation = 0;
   const freshName = (rows) => {
     let name = "hivemindos", suffix = 1;
@@ -11,6 +11,13 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
   };
   const selected = () => current?.workspaces.find((row) => row.id === choice);
   const creating = () => choice === "new" || !selected()?.hasProfile;
+  // HivemindOS may be connected to several workspaces; the ones it has are marked, and the first it lacks is offered.
+  const connected = (id) => (current?.connected || []).includes(id);
+  // A workspace without a password may take the password of one that has one: two keys that open with the same
+  // password, not one. PassBook takes it only once it opens that workspace.
+  const keyed = () => (current?.workspaces || []).filter((row) => row.hasProfile && row.id !== choice);
+  const matching = () => (creating() ? keyed().find((row) => row.id === sameAs) : undefined);
+  const nameOf = (row) => (row.id === "main" && !row.hasProfile ? "HivemindOS (your existing keys)" : row.name);
   function paint(force = false) {
     if (!current && !done && !failure) return false;
     const paintedId = failure ? `failure-${failure.id}` : done ? `done-${done.request.id}` : current.request.id;
@@ -36,14 +43,27 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       <p class="aorigin">Allow this application to use a workspace for connected services and individually approved agent tasks.</p>
       <p class="aorigin">Match this code with HivemindOS: <b>${esc(current.request.code)}</b></p></div>
       <form class="akeys" id="authorize-form">
-        <div class="akey"><label class="aplain" for="authorize-workspace">Workspace</label><select id="authorize-workspace" ${busy || current.workspace ? "disabled" : ""}>
-          ${rows.map((row) => `<option value="${esc(row.id)}" ${choice === row.id ? "selected" : ""}>${esc(row.id === "main" && !row.hasProfile ? "HivemindOS (your existing keys)" : row.name)}</option>`).join("")}
-          ${!current.workspace ? `<option value="new" ${choice === "new" ? "selected" : ""}>Create a HivemindOS workspace</option>` : ""}
-        </select></div>
-        <div class="akey"><label class="aplain" for="authorize-password">${creating() ? "Create a PassBook password" : "PassBook password"}</label>
-          <input id="authorize-password" type="password" autocomplete="${creating() ? "new-password" : "current-password"}" maxlength="4096" ${creating() ? 'minlength="12"' : ""} required ${busy ? "disabled" : ""}>
-          ${creating() ? '<span class="ahint">12 characters or more. Three or four unrelated words is enough.</span>' : ""}</div>
-        ${creating() ? '<div class="akey"><label class="aplain" for="authorize-confirm">Confirm password</label><input id="authorize-confirm" type="password" autocomplete="new-password" maxlength="4096" required></div>' : ""}
+        <div class="akey"><label class="aplain" for="authorize-workspace">Workspace</label><select id="authorize-workspace" ${busy ? "disabled" : ""}>
+          ${rows.map((row) => `<option value="${esc(row.id)}" ${choice === row.id ? "selected" : ""}>${esc(nameOf(row))}${connected(row.id) ? " (connected)" : ""}</option>`).join("")}
+          <option value="new" ${choice === "new" ? "selected" : ""}>Create a HivemindOS workspace</option>
+        </select>
+          ${connected(choice) ? '<span class="ahint">HivemindOS already uses this workspace. Authorizing it again replaces that connection.</span>' : ""}</div>
+        ${creating() && keyed().length ? `<div class="asame" role="radiogroup" aria-label="Its password">
+            <button type="button" role="radio" aria-checked="${matching() ? "false" : "true"}" data-auth-same="" ${busy ? "disabled" : ""}>A new password</button>
+            ${keyed().map((row) => `<button type="button" role="radio" aria-checked="${matching()?.id === row.id ? "true" : "false"}" data-auth-same="${esc(row.id)}" ${busy ? "disabled" : ""}>Same as ${esc(row.name)}</button>`).join("")}
+          </div>` : ""}
+        ${(() => {
+          const same = matching(), fresh = creating() && !same;
+          const label = same ? `${esc(same.name)}'s password` : fresh ? "Create a PassBook password" : `${esc(nameOf(selected()))}'s password`;
+          // A new password and its confirmation sit side by side where the card is wide enough, so the window keeps
+          // its height when the password choice is shown above them.
+          const field = `<div class="akey"><label class="aplain" for="authorize-password">${label}</label>
+          <input id="authorize-password" type="password" autocomplete="${fresh ? "new-password" : "current-password"}" maxlength="4096" ${fresh ? 'minlength="12"' : ""} required ${busy ? "disabled" : ""}>
+          ${same ? '<span class="ahint">Both open with it. Each keeps its own key, so changing one password later leaves the other as it is.</span>' : ""}</div>`;
+          return fresh ? `<div class="akey"><div class="apair">${field}
+          <div class="akey"><label class="aplain" for="authorize-confirm">Confirm password</label><input id="authorize-confirm" type="password" autocomplete="new-password" maxlength="4096" required ${busy ? "disabled" : ""}></div></div>
+          <span class="ahint">12 characters or more. Three or four unrelated words is enough.</span></div>` : field;
+        })()}
         <label class="aorigin"><input id="authorize-background" type="checkbox" ${background ? "checked" : ""} ${busy || !current.backgroundAvailable ? "disabled" : ""}> Keep approved tasks running while I am away</label>
         ${!current.backgroundAvailable ? '<p class="aorigin">Background access is unavailable on this device. Approved tasks can use keys while PassBook is open.</p>' : ""}
         <label class="aorigin"><input id="authorize-consent" type="checkbox" ${consent ? "checked" : ""} ${busy ? "disabled" : ""}> I approve this workspace and background choice for HivemindOS</label>
@@ -52,7 +72,10 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
         <div class="arow"><button class="aghost" type="button" data-auth-deny ${busy ? "disabled" : ""}>Decline</button>
           <button class="aprimary" type="submit" ${busy || !consent ? "disabled" : ""}>${busy ? "Authorizing…" : "Authorize HivemindOS"}</button></div>
       </form><button class="alink" data-auth-later ${busy ? "disabled" : ""}>Close and decide later</button></div></div>`;
-    container.querySelector("#authorize-workspace").onchange = (event) => { choice = event.target.value; consent = false; error = ""; paint(true); };
+    container.querySelector("#authorize-workspace").onchange = (event) => { choice = event.target.value; sameAs = ""; consent = false; error = ""; paint(true); };
+    container.querySelectorAll("[data-auth-same]").forEach((button) => button.onclick = () => {
+      sameAs = button.dataset.authSame || ""; error = ""; paint(true); container.querySelector("#authorize-password")?.focus();
+    });
     container.querySelector("#authorize-background").onchange = (event) => { background = event.target.checked; };
     container.querySelector("#authorize-consent").onchange = (event) => { consent = event.target.checked; container.querySelector('[type="submit"]').disabled = !consent; };
     container.querySelector("#authorize-password").oninput = () => { error = ""; container.querySelector('[role="alert"]')?.remove(); };
@@ -64,7 +87,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
     container.querySelector("#authorize-form").onsubmit = (event) => {
       event.preventDefault();
       const password = container.querySelector("#authorize-password").value;
-      if (creating() && password !== container.querySelector("#authorize-confirm").value) {
+      if (creating() && !matching() && password !== container.querySelector("#authorize-confirm").value) {
         error = "The passwords do not match."; paint(true); return;
       }
       void decide("allow", password);
@@ -77,7 +100,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
     busy = true; error = ""; paint(true);
     try {
       done = await invoke("decide_authorization", { id, decision, workspace: choice === "new" ? freshName(current.workspaces) : choice,
-        createWorkspace: creating(), background, consent, password });
+        createWorkspace: creating(), background, consent, password, sameAs: matching()?.id || null });
       current = null;
     } catch (caught) { error = String(caught); }
     finally { password = ""; busy = false; paint(true); if (needsReload) { needsReload = false; void load(); } }
@@ -91,7 +114,12 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       if (next?.ok === false) { failure = next; current = null; done = null; repaint(); paint(true); return; }
       if (!next || current?.request.id === next.request.id) return;
       current = next; done = null; failure = null; error = ""; consent = false;
-      choice = next.workspace || (next.workspaces.some((row) => row.id === "main" && !row.hasProfile) ? "main" : "new");
+      sameAs = "";
+      // Nothing connected yet: the machine's existing keys, as before. Already connected: the first workspace
+      // HivemindOS does not have yet, since a second request is how it asks for another.
+      const others = (next.connected || []).length ? next.workspaces.filter((row) => !(next.connected || []).includes(row.id)) : [];
+      choice = next.workspace || ((next.connected || []).length ? (others[0]?.id || "new")
+        : next.workspaces.some((row) => row.id === "main" && !row.hasProfile) ? "main" : "new");
       background = next.backgroundAvailable;
       repaint(); paint(true); container.querySelector("input")?.focus();
     } catch (caught) {

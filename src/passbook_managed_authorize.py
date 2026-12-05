@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+import passbook_managed_store as managed_store
+
 from passbook_managed_store import (ManagedError, _verify_proof, identifier,
                                    installation_id, now_ms, verified_body)
 
@@ -66,7 +68,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     if not isinstance(body, dict):
         raise ManagedError("This app authorization is invalid.")
     allowed = {"requestId"} if action != "authorize-decide" else {
-        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password"}
+        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs"}
     if set(body) - allowed:
         raise ManagedError("This app authorization contains unsupported information.")
     row = _request(body, tx)
@@ -86,9 +88,11 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         raise ManagedError("This app authorization has already been answered.", "already-resolved")
     if action == "authorize-inspect":
         import passbook_keystore
-        binding = tx.get("binding", row["installationId"])
+        # The app may connect several workspaces (managed_store.find_binding), so the window lists the ones it
+        # already has and offers the rest; it no longer pins the choice to the one connected first.
+        connected = [binding["workspace"] for binding in managed_store.bindings_of(tx, row["installationId"])]
         return {"ok": True, "request": summary, "workspaces": _workspace_rows(root),
-                "workspace": binding["workspace"] if binding and not binding.get("revokedAt") else None,
+                "workspace": None, "connected": connected,
                 "backgroundAvailable": passbook_keystore.available()}
     if action != "authorize-decide":
         raise ManagedError("This app authorization is not supported.")
@@ -112,7 +116,8 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     try:
         result = _connect({"publicKey": row["publicKey"], "app": row["app"], "name": "HivemindOS",
                            "workspace": workspace, "createWorkspace": body.get("createWorkspace") is True,
-                           "background": body["background"], "consent": True, "password": body.get("password")},
+                           "background": body["background"], "consent": True, "password": body.get("password"),
+                           "sameAs": body.get("sameAs") or ""},
                           row["installationId"], root, tx, broker)
     except ManagedError as exc:
         # Return inside the transaction so bounded failed attempts are retained.

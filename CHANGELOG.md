@@ -4,6 +4,27 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### HivemindOS can use several workspaces, and a workspace can take another's password
+
+Liam, 2026-12-06: "what if i want to connect more than 1 passbook workspace to hivemindos?", and of a workspace with no
+password of its own: "ask for a password mandatory with the option to use same password as another account (would
+require signing in with that account's password obv)".
+
+- One app can be connected to several workspaces. Approving a second request from HivemindOS adds a connection beside
+  the first instead of refusing it. Each keeps its own approvals and its own pause and background switches, and
+  disconnecting one leaves the rest. Signed requests name the workspace in `connection`; one that names none is for
+  the first connection, as before (docs/MANAGED_PROTOCOL.md, "Several workspaces, and one password for two").
+- "Authorize HivemindOS?" marks the workspaces it already has, offers the first it lacks, and no longer locks the
+  workspace list once one is connected. A workspace with its own password asks for "<name>'s password"; it never says
+  "Create a PassBook password" for one that has one.
+- A workspace without a password (a new one, or one made before workspaces had their own) is given a new password, or
+  "Same as <workspace>" with that workspace's password. PassBook takes it only once it opens that workspace. They stay
+  two keys that open with one password: changing one later leaves the other as it was. The create-workspace form
+  offers the same choice, and `passbook profile create --same-as WORKSPACE` does it from the command line.
+- A new password and its confirmation sit side by side in the authorization window, so it fits PassBook's smallest
+  window (860x600) with the password choice shown. It did not fit there before.
+- The buttons on the sign-in and create-workspace cards draw at 14px: their `font` shorthand was invalid and dropped.
+
 ### A key's first trip to a website is a question in PassBook, not a refusal
 
 Liam, 2026-12-05, after an agent's `proxy_request` for the Alchemy keys came back "has no allowed destinations;

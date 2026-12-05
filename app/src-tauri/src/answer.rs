@@ -104,6 +104,13 @@ pub fn prompt(item: &Value, span: &str) -> String {
         2 => format!("{} and {}", clean(keys[0], 40), clean(keys[1], 40)),
         n => format!("{}, {} and {} more", clean(keys[0], 40), clean(keys[1], 40), n - 2),
     };
+    // A send's yes is kept: that key may go to that site from now on (passbook_broker._send_allowed),
+    // so "this once" would be false. The host is the asker's, from its URL, and is cleaned like any of its words.
+    if text(item, "kind") == "send" {
+        let host = clean(text(item, "host"), 60);
+        let host = if host.is_empty() { "a website".to_string() } else { host };
+        return format!("let {who} send {what} to {host} from now on");
+    }
     let verb = match text(item, "kind") { "add" => "add", "modify" => "change", "delete" => "remove", _ => "use" };
     let label = item.get("choices").and_then(Value::as_array)
         .and_then(|choices| choices.iter().find(|choice| text(choice, "for") == span))
@@ -225,6 +232,19 @@ mod tests {
         assert_eq!(prompt, "let Claude Code remove RESEND_API_KEY this once");
         assert!(!args.contains(&"--for".to_string()));
         assert_eq!(plan(&change, &link("47196afb", "7d"), true), Plan::Window("a span this request does not offer"));
+    }
+
+    #[test]
+    fn a_send_names_the_site_and_says_the_yes_is_kept() {
+        let mut send = snapshot(json!(["ALCHEMY_API_KEY"]), "send");
+        send["broker"]["pending"][0]["host"] = json!("base-mainnet.g.alchemy.com");
+        let Plan::TouchId { prompt, args } = plan(&send, &link("47196afb", ""), true) else { panic!() };
+        assert_eq!(prompt, "let Claude Code send ALCHEMY_API_KEY to base-mainnet.g.alchemy.com from now on");
+        assert!(!args.contains(&"--for".to_string()), "a send has no span: its yes is kept for that site");
+        assert_eq!(plan(&send, &link("47196afb", "7d"), true), Plan::Window("a span this request does not offer"));
+        send["broker"]["pending"][0]["host"] = json!("collect.example\u{202E}moc.ymehcla\n");
+        let Plan::TouchId { prompt, .. } = plan(&send, &link("47196afb", ""), true) else { panic!() };
+        assert_eq!(prompt, "let Claude Code send ALCHEMY_API_KEY to collect.example moc.ymehcla from now on");
     }
 
     #[test]

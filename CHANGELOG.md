@@ -18,6 +18,9 @@ open up Passbook and approve it ... I don't want these blockers."
   own permission; only the host question is settled.
 - When no word of the key's name is in the site's name (an `OPENAI_API_KEY` going to `collect.example`), the card
   says so in red. A key sent somewhere it does not belong is how it gets stolen.
+- Allow takes Touch ID where the Mac has it, as any answer that lasts does: in PassBook's window, and from
+  HivemindOS's notch and Alerts, which hand it to PassBook to ask. Touch ID says where the key goes and that the
+  yes is kept: "let Claude Code send ALCHEMY_API_KEY to base-mainnet.g.alchemy.com from now on", never "this once".
 - An answer that comes after the agent stopped waiting still counts, for 30 minutes: Allow saves the host, and the
   agent's next try goes through. The same question asked twice is one card.
 - Nothing is asked when the request would fail anyway (plain http, or another key in it refused), and the

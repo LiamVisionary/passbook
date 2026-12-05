@@ -898,6 +898,9 @@ struct WideRequest {
     wide: bool,
     /// The request's vault opens with a password, so a device without Touch ID can still prove its owner.
     has_password: bool,
+    /// A key's first trip to a website. Its yes is kept for that key and site (passbook_broker._send_allowed),
+    /// so it is a standing answer whatever span the page sent, and is proved like one.
+    send: bool,
 }
 
 /// Fewer than this is never wide, whatever the state says: a CLI that sent no number gets the shipped one.
@@ -931,6 +934,7 @@ fn wide_request_in(snapshot: &Value, id: &str) -> WideRequest {
     WideRequest {
         wide: keys.len() as u64 > limit,
         has_password: row.and_then(|row| row.get("has_password")).and_then(Value::as_bool).unwrap_or(false),
+        send: item.get("kind").and_then(Value::as_str) == Some("send"),
     }
 }
 
@@ -957,7 +961,7 @@ async fn resolve(
     };
     let touch = passbook_biometric::status().available;
     let mut proved_by_password = false;
-    if approve && (wide.wide || is_standing_grant(&remember)) && touch {
+    if approve && (wide.wide || wide.send || is_standing_grant(&remember)) && touch {
         let prompt = approval_prompt(asking.as_deref());
         tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
             .await
@@ -1515,6 +1519,16 @@ mod answering_many_keys {
         assert!(!wide_request_in(&snapshot(10, Some(10), true), "abc").wide);
         assert!(wide_request_in(&snapshot(11, Some(10), true), "abc").wide);
         assert!(wide_request_in(&snapshot(500, Some(10), true), "abc").wide);
+    }
+
+    #[test]
+    fn a_send_is_known_from_the_brokers_list_not_the_page() {
+        let mut state = snapshot(1, Some(10), true);
+        assert!(!wide_request_in(&state, "abc").send);
+        state["broker"]["pending"][0]["kind"] = json!("send");
+        let send = wide_request_in(&state, "abc");
+        assert!(send.send && !send.wide, "one key going to a new site is a standing answer, not a wide one");
+        assert!(!wide_request_in(&state, "zzz").send, "a request no longer waiting asks for nothing");
     }
 
     #[test]

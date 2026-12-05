@@ -5738,6 +5738,8 @@ Use the copy button to put it on the clipboard."
     const what = wideRequest(p) ? `all ${wideCount(p)} keys at once`
       : `${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`;
     const duration = span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "";
+    // A send's yes is kept for that site (main.rs `resolve` asks Touch ID for it as a standing answer).
+    if (p.kind === "send") return `let ${who} send ${what} to ${p.host || "a website"} from now on`;
     if (p.scan_purpose) return `let the ${who} ${p.scan_purpose}${duration || " this once"} using ${what}`;
     return `let ${who} use ${what}${duration}`;
   }
@@ -5814,6 +5816,12 @@ Use the copy button to put it on the clipboard."
     const what = keys.length === 1 ? keys[0] : `these ${keys.length} keys`;
     if (!approve) return { title: "Not allowed", line: `${who} was told no. It can ask again if it needs ${keys.length === 1 ? "it" : "them"}.` };
     const label = (p.choices || state?.access?.grant_choices || []).find((c) => c.for === span)?.label || "";
+    if (p.kind === "send") {
+      // Kept, not once: passbook_broker._send_allowed binds the site to the key, late answers included.
+      const sent = keys.length === 1 ? keys[0] : `These ${keys.length} keys`;
+      return { title: "Allowed", line: `${sent} can go to ${p.host || "this site"} from now on.`
+                 + (p.stopped ? ` ${who}'s next try goes through.` : "") };
+    }
     if (p.stopped && !span) {
       return { title: "Allowed", line: `${who}'s next try can use ${what}, once, within ${Math.round(lateSeconds() / 60)} minutes.` };
     }

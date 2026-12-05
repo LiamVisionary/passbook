@@ -27,6 +27,8 @@ require signing in with that account's password obv)".
   window (860x600) with the password choice shown. It did not fit there before.
 - The buttons on the sign-in and create-workspace cards draw at 14px: their `font` shorthand was invalid and dropped.
 
+## [1.10.61] — 2026-12-06
+
 ### A key's first trip to a website is a question in PassBook, not a refusal
 
 Liam, 2026-12-05, after an agent's `proxy_request` for the Alchemy keys came back "has no allowed destinations;

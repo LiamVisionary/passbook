@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.62] — 2026-12-06
+
 ### HivemindOS can use several workspaces, and a workspace can take another's password
 
 Liam, 2026-12-06: "what if i want to connect more than 1 passbook workspace to hivemindos?", and of a workspace with no

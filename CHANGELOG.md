@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.61] — 2026-12-06
+
 ### A key's first trip to a website is a question in PassBook, not a refusal
 
 Liam, 2026-12-05, after an agent's `proxy_request` for the Alchemy keys came back "has no allowed destinations;

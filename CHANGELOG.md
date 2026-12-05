@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.60] — 2026-12-05
+
 ### "Approve this change?" takes Touch ID, and a passkey
 
 Liam, 2026-12-05: the screen that approves a change to your rules was the one approval with no Touch ID or passkey.
@@ -18,6 +20,13 @@ It only ever drew a password box. The service already accepted a passkey for it;
   `passbook signin --passkey` takes it. The window offers "Approve with a passkey" where a passkey ceremony can run.
   That is never inside the desktop window today (its web view has no platform authenticator), the same as pairing's
   passkey button.
+
+### The background scan for old copies of keys is started by the service, and says what it is for
+
+- The scan that finds and updates old copies of replaced keys on this device is started by PassBook's service, not by
+  the command that noticed it was due. Only a scan the service started itself is shown as "PassBook background scan".
+- Its requests, notifications and Touch ID prompt say what the keys are for ("to find and update old copies of
+  replaced keys on this device") before naming them. With an older service running, the scan starts as before.
 
 ## [1.10.59] — 2026-12-03
 

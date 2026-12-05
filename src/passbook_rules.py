@@ -34,6 +34,12 @@ lives in the signed-in broker and nowhere else.
   a passkey, or its recovery code, checked by the broker. Those are the things a
   program running as the owner does not have. A claim about who is asking is not
   one of them.
+- **Or Touch ID in PassBook's own window.** The window asks for it and then runs
+  `policy --accept --touch-id`. The broker cannot see the prompt; it takes that
+  only from a command the signed PassBook app started itself, as the system
+  reports the caller's parent. That is the footing a standing approval given in
+  the window already stands on (Liam, 2026-12-05: this screen should offer what
+  the others do).
 - **A ticket for a few minutes.** After one proof the broker can hand back a
   random ticket that stands in for it for fifteen minutes, so somebody changing
   several rules in the window is asked once. It is given only to a caller that
@@ -57,6 +63,12 @@ lives in the signed-in broker and nowhere else.
 - **The broker is a program the owner's account runs.** Something that can
   replace it, or the command line the window calls, is outside what a file's MAC
   can answer.
+- **Touch ID is the app's word, not a secret.** The password, a passkey and the
+  recovery code open the vault in the broker. Touch ID does not: it rests on the
+  code signature of the app that asked for it. Something that can make the signed
+  app run a command of its choosing is past this check, as it is past a standing
+  approval given in the window. Where signatures cannot be asked about (not
+  macOS), Touch ID is refused here and the password is asked for.
 
 This file is the format and the comparisons, with no I/O beyond reading and
 writing the sealed copy. The broker holds the key and decides.

@@ -4,6 +4,21 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### "Approve this change?" takes Touch ID, and a passkey
+
+Liam, 2026-12-05: the screen that approves a change to your rules was the one approval with no Touch ID or passkey.
+It only ever drew a password box. The service already accepted a passkey for it; nothing above the service sent one.
+
+- Approve now brings up Touch ID on a Mac that has it, as the key approvals do. "Use your password instead" is one
+  press away, and a Mac without Touch ID sees the screen as before.
+- The service takes Touch ID for a rules change only from a command the signed PassBook app started itself, the same
+  check a standing approval given in the window passes. A program that says "Touch ID was done" is refused. This is a
+  lower bar than the password: Touch ID rests on the app's code signature, not on something that opens the vault.
+- `passbook policy --accept --passkey CREDENTIAL_ID` approves with a passkey, its PRF secret on stdin, the way
+  `passbook signin --passkey` takes it. The window offers "Approve with a passkey" where a passkey ceremony can run.
+  That is never inside the desktop window today (its web view has no platform authenticator), the same as pairing's
+  passkey button.
+
 ## [1.10.59] — 2026-12-03
 
 ### Touch ID comes up as you pick "1 week", not after the agent's next turn

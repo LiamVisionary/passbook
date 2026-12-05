@@ -664,7 +664,7 @@ fn rules_ticket() -> bool {
 #[tauri::command(async)]
 fn rules_confirm(password: String, expect: String) -> Result<Value, String> {
     let password = Zeroizing::new(password);
-    if !(expect.len() == 64 && expect.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if !is_digest(&expect) {
         return Err("That change is no longer the one waiting. Look at what is there now.".into());
     }
     let (args, line): (Vec<&str>, Zeroizing<String>) = match (password.is_empty(), owner_ticket()) {
@@ -674,7 +674,53 @@ fn rules_confirm(password: String, expect: String) -> Result<Value, String> {
         (false, _) => (vec!["policy", "--accept", "--password-stdin", "--want-ticket", "--expect", expect.as_str(), "--json"],
                        Zeroizing::new(format!("{}\n", password.as_str()))),
     };
-    let (_, out, complaint) = run_with_stdin(&args, line.as_str())?;
+    put_rules_in_force(&args, line.as_str())
+}
+
+/// The same, with a passkey the page has just exercised: its PRF output opens the vault in the broker, as
+/// for sign-in. Reached only where the page can run the ceremony (`passkeysPossible`), as pairing is.
+#[tauri::command(async)]
+fn rules_confirm_passkey(credential_id: String, prf_secret: String, expect: String) -> Result<Value, String> {
+    let prf_secret = Zeroizing::new(prf_secret);
+    if !is_digest(&expect) {
+        return Err("That change is no longer the one waiting. Look at what is there now.".into());
+    }
+    if credential_id.trim().is_empty() || prf_secret.trim().is_empty() {
+        return Err("That passkey returned nothing to approve with.".into());
+    }
+    let line = Zeroizing::new(format!("{}\n", prf_secret.trim()));
+    put_rules_in_force(&["policy", "--accept", "--passkey", credential_id.trim(), "--want-ticket",
+                         "--expect", expect.as_str(), "--json"], line.as_str())
+}
+
+/// The same, with Touch ID, asked here before anything is run. The broker cannot see the prompt; it takes
+/// `--touch-id` only from a command this signed app started itself (passbook_broker `_owner_proof`), the
+/// footing a standing approval given in this window already stands on (`resolve`).
+#[tauri::command(async)]
+async fn rules_confirm_touch_id(expect: String) -> Result<Value, String> {
+    if !is_digest(&expect) {
+        return Err("That change is no longer the one waiting. Look at what is there now.".into());
+    }
+    if !passbook_biometric::status().available {
+        return Err("Touch ID is not available on this Mac. Type your PassBook password to approve the change.".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| passbook_biometric::authenticate("change the rules your keys are used by"))
+        .await
+        .map_err(|error| format!("Could not wait for {error}"))??;
+    tauri::async_runtime::spawn_blocking(move || {
+        put_rules_in_force(&["policy", "--accept", "--touch-id", "--want-ticket", "--expect", expect.as_str(), "--json"], "")
+    })
+    .await
+    .map_err(|error| format!("Could not wait for {error}"))?
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Run one `policy --accept`, keep the ticket it earns on this side, and hand the page the new state.
+fn put_rules_in_force(args: &[&str], line: &str) -> Result<Value, String> {
+    let (_, out, complaint) = run_with_stdin(args, line)?;
     let mut answer: Value = serde_json::from_str(&out)
         .map_err(|_| if complaint.is_empty() { "PassBook did not answer.".to_string() } else { complaint })?;
     // The ticket stays on this side. The page learns only that the change is in force.
@@ -4963,7 +5009,7 @@ fn main() {
             backup_list, backup_passphrase, backup_store, backup_restore, backup_remove,
             phone_add, phone_check, phone_confirm, phone_list, phone_remove,
             team_invite, team_list, team_remove, team_activity,
-            rules_ticket, rules_confirm, rules_discard, vault_change_password
+            rules_ticket, rules_confirm, rules_confirm_passkey, rules_confirm_touch_id, rules_discard, vault_change_password
         ])
         .run(tauri::generate_context!())
         .expect("PassBook failed to start");

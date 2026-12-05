@@ -1489,9 +1489,10 @@ The service keeps its own copy of the rules, sealed under a key made from the
 vault's key, and holds it in memory from the moment you sign in. A command still
 writes the policy file, and what it wrote is a **change waiting for you**:
 
-- **In the window** you are asked once, "Confirm it is you", with what would
-  change and a box for the vault's password. For the next fifteen minutes the
-  changes you make in the window go straight into force.
+- **In the window** you are asked once, "Approve this change?", with what would
+  change. Approve asks for Touch ID where the Mac has it, and the vault's password
+  otherwise (or when you pick "Use your password instead"). For the next fifteen
+  minutes the changes you make in the window go straight into force.
 - **In a terminal** the command that made the change asks for the password and
   puts it in force.
 - **An agent, a script, a hand edit** leave it waiting. The command says so, and
@@ -1499,11 +1500,13 @@ writes the policy file, and what it wrote is a **change waiting for you**:
 
 ```bash
 passbook policy --accept      # put the waiting change in force (asks for the password)
+passbook policy --accept --passkey CREDENTIAL_ID   # or with a passkey: its PRF secret on stdin
 passbook policy --discard     # throw it away; the rules in force stay as they are
 ```
 
-A password, a passkey or the recovery code is what counts. What a command says
-about itself does not. Standing approvals are kept the same way: a line added to
+A password, a passkey or the recovery code is what counts, and Touch ID in
+PassBook's own window: the service takes that only from a command the signed app
+started itself. What a command says about itself does not. Standing approvals are kept the same way: a line added to
 `passbook-sessions.json` by anything but the service is not an approval.
 
 What this does not do. With the vault locked there is no key, and nothing is

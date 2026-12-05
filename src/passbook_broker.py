@@ -1309,10 +1309,20 @@ def _write_rules(policy: Mapping[str, Any], root: Path | None) -> None:
         passbook_rules.write_sealed(store_root(root), held["policy"], held["key"])
 
 
-def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, str]:
+def _owner_proof(payload: Mapping[str, Any], root: Path | None,
+                 caller: Mapping[str, Any] | None = None) -> tuple[str, str]:
     """(how the caller proved it is the owner, "") or ("", why not).
 
-    A ticket, the vault's password, a passkey, or the recovery code. Nothing the caller says about itself.
+    A ticket, the vault's password, a passkey, the recovery code, or Touch ID in PassBook's own window.
+    Nothing the caller says about itself.
+
+    Touch ID is the one of these the broker cannot check for itself. It is taken on the same footing as a
+    standing approval given in the window (`_answer_proof`): the command came straight from the signed
+    PassBook app, which runs its own command line only when its window is pressed and asks for Touch ID
+    before it sends `window` (main.rs, `rules_confirm_touch_id`). Liam, 2026-12-05, asked that this screen
+    offer what the others do. A program running as the owner can set `window` too; what it cannot do is be
+    the signed app's child, which the system answers, not the caller. Where signatures cannot be asked
+    about, it is refused: there is nothing to lean on but the caller's word.
     """
     now = time.time()
     offered = str(payload.get("ticket") or "")
@@ -1323,6 +1333,11 @@ def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, st
             if offered and secrets.compare_digest(token, offered):
                 _OWNER_TICKETS[token] = now + OWNER_TICKET_SECONDS
                 return "ticket", ""
+    if payload.get("window"):
+        if caller and _answered_through(caller, [], "") == "PassBook window":
+            return "Touch ID in the PassBook window", ""
+        return "", ("Touch ID approves a change to the rules only in PassBook's own window. "
+                    "Approve it there, or with the vault's password.")
     if payload.get("password"):
         if _owner_password_ok(str(payload["password"]), passbook.ROOT_WORKSPACE_ID, root):
             return "password", ""
@@ -1349,7 +1364,7 @@ def _owner_proof(payload: Mapping[str, Any], root: Path | None) -> tuple[str, st
     except Exception:  # noqa: BLE001 — a wrong code and a missing vault are both "no"
         return "", "That did not open this vault, so nothing was changed."
     return "", ("A change to the rules needs the owner's approval: PassBook's password, a passkey, "
-                "or the recovery code.")
+                "the recovery code, or Touch ID in PassBook's window.")
 
 
 def _owner_ticket() -> str:
@@ -1396,7 +1411,7 @@ def _rules_op(payload: Mapping[str, Any], root: Path | None,
                     reason="a waiting change to the rules was discarded")
         return {"ok": True, "discarded": bool(status["pending"])}
     if step == "ticket":
-        proof, why = _owner_proof(payload, root)
+        proof, why = _owner_proof(payload, root, caller)
         if not proof:
             return {"ok": False, "code": "owner-required", "error": why}
         return {"ok": True, "ticket": _owner_ticket() if proof != "ticket" else str(payload.get("ticket"))}
@@ -1407,7 +1422,7 @@ def _rules_op(payload: Mapping[str, Any], root: Path | None,
         return {"ok": False, "code": "changed", "changes": status["changes"], "digest": status["digest"],
                 "error": "The rules were changed again after that was asked, so nothing was approved. "
                          "Look at what is waiting now."}
-    proof, why = _owner_proof(payload, root)
+    proof, why = _owner_proof(payload, root, caller)
     if not proof:
         return {"ok": False, "code": "owner-required", "error": why,
                 "changes": status["changes"], "digest": status["digest"], "pending": status["pending"]}

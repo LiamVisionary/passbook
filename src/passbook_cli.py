@@ -695,6 +695,16 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     proof: dict = {}
     if args.ticket_stdin:
         proof["ticket"] = sys.stdin.readline().strip()
+    elif args.passkey:
+        # The PRF secret, base64url, the way `signin --passkey` takes it. The broker opens the vault with it.
+        proof["credential_id"] = args.passkey
+        proof["prf_secret"] = sys.stdin.readline().strip()
+        if not proof["prf_secret"]:
+            return out({"ok": False, "code": "owner-required", "error": "No PRF secret arrived on stdin."},
+                       "No PRF secret arrived on stdin.", 1)
+    elif args.touch_id:
+        # Said only by the PassBook app, after Touch ID. The broker believes it only from that app's own child.
+        proof["window"] = True
     elif args.password_stdin:
         proof["password"] = sys.stdin.readline().rstrip("\n")
     elif sys.stdin.isatty():
@@ -10959,11 +10969,14 @@ def build_parser() -> argparse.ArgumentParser:
                             help="derive a starting policy from what the record shows apps have asked for")
     policy_cmd.add_argument("--accept", action="store_true",
                             help="put a waiting change to the rules in force; asks for the vault's password")
+    policy_cmd.add_argument("--passkey", default="", metavar="CREDENTIAL_ID",
+                            help="with --accept: approve with a passkey; its PRF secret is read from stdin")
     policy_cmd.add_argument("--discard", action="store_true",
                             help="throw a waiting change away; the rules in force stay as they are")
     # How the window puts in force a change it made itself: proof on stdin, never in an argument.
     policy_cmd.add_argument("--password-stdin", dest="password_stdin", action="store_true", help=argparse.SUPPRESS)
     policy_cmd.add_argument("--ticket-stdin", dest="ticket_stdin", action="store_true", help=argparse.SUPPRESS)
+    policy_cmd.add_argument("--touch-id", dest="touch_id", action="store_true", help=argparse.SUPPRESS)
     policy_cmd.add_argument("--want-ticket", dest="want_ticket", action="store_true", help=argparse.SUPPRESS)
     policy_cmd.add_argument("--expect", default="", help=argparse.SUPPRESS)
     policy_cmd.add_argument("--json", action="store_true", help=argparse.SUPPRESS)

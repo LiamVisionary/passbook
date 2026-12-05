@@ -114,8 +114,9 @@ def test_a_change_waits_for_the_owner_and_is_put_in_force_only_with_proof(sealed
     assert "agent: never → the usual" in waiting["changes"]
 
     # Nothing the caller says about itself is proof: not a name, not "the owner", not an empty password.
+    # Nor is "Touch ID was done": this test is not the signed PassBook app's child, so the broker does not take it.
     for claim in ({}, {"by": "owner"}, {"app": "passbook-app"}, {"password": ""}, {"password": "a guess"},
-                  {"ticket": "made-up"}):
+                  {"ticket": "made-up"}, {"window": True}, {"window": True, "by": "PassBook window"}):
         refused = _ask(step="accept", **claim)
         assert refused.get("ok") is False and refused["code"] == "owner-required", claim
     assert _agent_reads()["denied"] == ["ALPHA"]
@@ -199,6 +200,30 @@ def test_what_a_fresh_sign_in_does_with_a_missing_sealed_copy_is_written_down(se
 # ── the commands a person, an agent and the window run ─────────────────────
 
 
+def test_touch_id_is_proof_only_from_the_passbook_apps_own_child(monkeypatch):
+    """The window asks for Touch ID and then runs `policy --accept --touch-id`. The broker cannot see the prompt,
+    so what it checks is where the command came from, as for a standing approval given in the window: the system
+    saying the caller is the signed app's child. Any other answer, or none, is a refusal."""
+    seen = []
+
+    def through(answerer, parties, said_agent):
+        seen.append(answerer)
+        return verdict
+
+    monkeypatch.setattr(passbook_broker, "_answered_through", through)
+    caller = {"pid": 4242}
+    verdict = "PassBook window"
+    assert passbook_broker._owner_proof({"window": True}, None, caller) == ("Touch ID in the PassBook window", "")
+    assert seen == [caller]
+    for verdict in ("", "HivemindOS", None):
+        how, why = passbook_broker._owner_proof({"window": True}, None, caller)
+        assert how == "" and "PassBook's own window" in why, verdict
+    verdict = "PassBook window"
+    # No caller to ask about is no proof, whatever the system would have said.
+    assert passbook_broker._owner_proof({"window": True}, None, None)[0] == ""
+    assert passbook_broker._owner_proof({"window": True}, None, {})[0] == ""
+
+
 def _cli(*argv: str, stdin: str = "", monkeypatch=None) -> int:
     import io
 
@@ -253,3 +278,38 @@ def test_discard_is_one_command_and_state_says_what_is_waiting(sealed, monkeypat
     assert "Discarded" in capsys.readouterr().out
     assert passbook_cli.machine_state()["access"]["rules"]["pending"] is False
     assert _agent_reads()["denied"] == ["ALPHA"]
+
+
+@broker_marker()
+def test_a_passkey_approves_from_the_command_line_and_a_claim_of_touch_id_does_not(sealed, monkeypatch, capsys):
+    """`policy --accept --passkey ID` takes the PRF secret on stdin, as `signin --passkey` does, and the broker
+    opens the vault with it. `--touch-id` is the app's to say: from anything else it is refused."""
+    import base64
+    import os
+
+    profile = vault.active_profile_id(root=sealed)
+    dek = vault.unlock_with_password(profile, PASSWORD, root=sealed)
+    prf = os.urandom(32)
+    vault.add_passkey_factor(profile, dek=dek, credential_id="cred-rules", prf_secret=prf, root=sealed)
+    encode = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")  # noqa: E731
+
+    assert _cli("policy", "--app", "agent", "--mode", "always", monkeypatch=monkeypatch) == 0
+    capsys.readouterr()
+
+    assert _cli("policy", "--accept", "--touch-id", "--json", monkeypatch=monkeypatch) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["code"] == "owner-required" and "PassBook's own window" in refused["error"]
+
+    assert _cli("policy", "--accept", "--passkey", "cred-rules", "--json", stdin="\n", monkeypatch=monkeypatch) == 1
+    assert "No PRF secret" in json.loads(capsys.readouterr().out)["error"]
+    for credential, secret in (("cred-rules", encode(os.urandom(32))), ("another-cred", encode(prf))):
+        assert _cli("policy", "--accept", "--passkey", credential, "--json", stdin=secret + "\n",
+                    monkeypatch=monkeypatch) == 1
+        assert json.loads(capsys.readouterr().out)["code"] == "owner-required", credential
+    assert _agent_reads()["denied"] == ["ALPHA"]
+
+    assert _cli("policy", "--accept", "--passkey", "cred-rules", "--want-ticket", "--json", stdin=encode(prf) + "\n",
+                monkeypatch=monkeypatch) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert done["changed"] is True and done["ticket"]
+    assert _agent_reads().get("granted", {}).get("ALPHA") == "a-value"

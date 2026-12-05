@@ -138,6 +138,8 @@
     "allow-team-activity",
     "allow-rules-ticket",
     "allow-rules-confirm",
+    "allow-rules-confirm-passkey",
+    "allow-rules-confirm-touch-id",
     "allow-rules-discard",
     "allow-vault-change-password"
   ],

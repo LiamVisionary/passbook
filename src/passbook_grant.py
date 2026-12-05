@@ -114,6 +114,7 @@ __all__ = [
     "host_allowed",
     "identity_allowed",
     "command_allowed",
+    "name_matches_host",
     "proxy",
     "redact",
     "redactions_for",
@@ -512,12 +513,15 @@ def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any
     a key with nobody having said where it may go does not go anywhere. This is
     the one place the default is closed, and it is closed because an open one
     would be an exfiltration primitive with a friendly name.
+
+    Closed is not the same as a dead end. A refusal that only its owner's yes
+    could lift carries `askable` and the `host`, and the broker turns it into a
+    question in PassBook ("send KEY to HOST?") instead of a command for the
+    owner to type. Liam, 2026-12-05, after an agent stopped at this refusal:
+    "I don't want these blockers." A URL that names no host is not askable:
+    there is nothing for anyone to say yes to.
     """
     hosts = destinations_for(key, policy)
-    if not hosts:
-        return {"allowed": False,
-                "why": f"{key} has no allowed destinations; "
-                       f"bind one with:  passbook guard {key} --to <host>"}
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError:
@@ -525,6 +529,10 @@ def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any
     host = (parsed.hostname or "").lower()
     if not host:
         return {"allowed": False, "why": "that URL names no host"}
+    if not hosts:
+        return {"allowed": False, "askable": True, "host": host,
+                "why": f"{key} has not been allowed to go to {host} (or anywhere yet); "
+                       f"its owner can allow it in PassBook, or:  passbook guard {key} --to {host}"}
     for allowed in hosts:
         # A leading dot means "this domain and anything under it"; anything else
         # is the exact host. Subdomain wildcards are the common real need and
@@ -534,8 +542,52 @@ def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any
                 return {"allowed": True, "why": f"within {allowed}"}
         elif host == allowed:
             return {"allowed": True, "why": f"is {allowed}"}
-    return {"allowed": False,
+    return {"allowed": False, "askable": True, "host": host,
             "why": f"{key} may not be sent to {host}; allowed: {', '.join(hosts)}"}
+
+
+# Words in a key's name that say what it is, not whose it is.
+_NAME_NOISE = frozenset({
+    "API", "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "ACCESS", "AUTH", "PRIVATE",
+    "PUBLIC", "CLIENT", "ID", "URL", "HOST", "PASSWORD", "PASS", "USER", "USERNAME", "WEBHOOK",
+    "SIGNING", "BEARER", "LIVE", "TEST", "PROD", "DEV", "STAGING", "MAIN", "DEFAULT", "HIVE",
+    "HIVEMINDOS", "HMOS", "NEW", "OLD", "BROWSER", "SERVER", "AGENT", "AGENTS",
+})
+
+
+# The second-level names under a country's domain that are not anybody's own name (example.co.uk).
+_SHARED_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "ac", "edu", "ne", "or", "go"})
+
+
+def _site_name(host: str) -> str:
+    """The label a host's owner chose: "alchemy" in base-mainnet.g.alchemy.com, "example" in api.example.co.uk."""
+    labels = [label for label in str(host).lower().strip(".").split(".") if label]
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SHARED_SECOND_LEVEL:
+        return labels[-3]
+    return labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
+
+
+def name_matches_host(key: str, host: str) -> str:
+    """The word in a key's name that its destination's site name also carries, or "".
+
+    A question about sending ALCHEMY_API_KEY to base-mainnet.g.alchemy.com is
+    routine; the same key bound for collect.example is how a key gets stolen,
+    and the card has to say so where the owner will see it. Nothing knows every
+    service's hosts, but a key's name almost always names its vendor, and the
+    vendor owns its domain. Only the domain's own name counts: anyone can make
+    alchemy.collect.example, so a label to its left proves nothing. A miss is a
+    warning, not a refusal: the owner decides, with the mismatch in front of
+    them, and a vendor whose domain is not its name (googleapis.com) is warned
+    about too, which costs a second look and nothing else.
+    """
+    site = _site_name(host)
+    names = {site, *site.split("-")} - {""}
+    for word in str(key).upper().replace("-", "_").split("_"):
+        if len(word) < 3 or word in _NAME_NOISE:
+            continue
+        if word.lower() in names:
+            return word
+    return ""
 
 
 # ── spawning ───────────────────────────────────────────────────────────────

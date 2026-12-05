@@ -256,6 +256,35 @@ def test_a_key_with_no_destination_cannot_be_proxied_anywhere():
     assert "passbook guard" in verdict["why"]
 
 
+def test_a_refusal_its_owner_could_lift_says_so_and_names_the_host():
+    """Closed, but not a dead end: the broker asks the owner about exactly this host
+    (test_passbook_send_approval.py). A URL with no host has nothing to ask about."""
+    unbound = grant.host_allowed("ANY", "https://api.example.com/x", {})
+    assert unbound["askable"] and unbound["host"] == "api.example.com"
+    elsewhere = grant.host_allowed("CF", "https://evil.example/v4",
+                                   {"guards": {"CF": {"destinations": ["api.cloudflare.com"]}}})
+    assert not elsewhere["allowed"] and elsewhere["askable"] and elsewhere["host"] == "evil.example"
+    assert not grant.host_allowed("ANY", "https:///nohost", {}).get("askable")
+
+
+def test_a_host_matches_a_key_by_the_vendor_its_name_carries():
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "base-mainnet.g.alchemy.com") == "ALCHEMY"
+    assert grant.name_matches_host("HIVEPUNKZ_AGENTS_ALCHEMY_KEY", "base-mainnet.g.alchemy.com") == "ALCHEMY"
+    assert grant.name_matches_host("CLOUDFLARE_API_TOKEN", "api.cloudflare.com") == "CLOUDFLARE"
+    assert grant.name_matches_host("OPENAI_API_KEY", "api.openai.com") == "OPENAI"
+    # The words that say what a key is, not whose, match nothing: "api" is in half the hosts on the internet.
+    assert grant.name_matches_host("API_KEY", "api.example.com") == ""
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "collect.example") == ""
+    # The site's own name, or a hyphenated part of it; never a substring, or "evilalchemy.example" would pass.
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "evilalchemy.example") == ""
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "alchemy-rpc.example") == "ALCHEMY"
+    # Anyone can put a vendor's name to the left of their own domain; only the domain's own name counts.
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "alchemy.collect.example") == ""
+    assert grant.name_matches_host("OPENAI_API_KEY", "api.openai.com.collect.example") == ""
+    assert grant.name_matches_host("STRIPE_SECRET_KEY", "api.stripe.co.uk") == "STRIPE"
+    assert grant.name_matches_host("ALCHEMY_API_KEY", "203.0.113.7") == ""
+
+
 def test_a_bound_key_reaches_its_host_and_no_other():
     policy = {"guards": {"CF": {"destinations": ["api.cloudflare.com"]}}}
     assert grant.host_allowed("CF", "https://api.cloudflare.com/v4", policy)["allowed"]

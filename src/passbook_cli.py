@@ -8753,6 +8753,11 @@ def cmd_approve(args: argparse.Namespace) -> int:
             return 0
         for item in waiting:
             print(f"{item['id']}  {item['app']:<28} {', '.join(item['keys'])}")
+            if item.get("kind") == "send":
+                # A yes here keeps the host for these keys, as `passbook guard KEY --to HOST` would.
+                unnamed = [key for key, word in (item.get("matches") or {}).items() if not word]
+                print(f"          to send to {item.get('host')}, from now on"
+                      + (f"; nothing in {', '.join(unnamed)} names this site" if unnamed else ""))
             if item.get("reason"):
                 print(f"          {item['reason']}")
         print("\nThese are answered by the store's owner, not by the program that asked.")

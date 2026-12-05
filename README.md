@@ -1428,6 +1428,20 @@ the Mac has it, or for the vault's password where it does not, for every
 span, once included. Seeing one is a reason to find out what asked, not only to
 decline it: `passbook approve --json` shows the folder and app it came from.
 
+**A key's first trip to a website.** A key sent through PassBook (MCP's
+`proxy_request`) goes only to the hosts it has been allowed to go to. The
+first time an agent sends one somewhere new, PassBook's window asks "send this
+key to this site?", with the site written out in full. Allow keeps that host
+for that key from now on, exactly as `passbook guard KEY --to HOST` would: it
+shows on the key's page and comes off there. Each later use still needs the
+key's own permission; only the host question is settled. When no word in the
+key's name is in the site's name (`OPENAI_API_KEY` going to
+`collect.example`), the card says so in red: a key sent somewhere it does not
+belong is how it gets stolen. Nothing is asked for a request that would fail
+anyway (plain http, or another key in it refused). The question is answered in
+PassBook's window and `passbook approve`, never in a chat or on a phone.
+Until 1.10.61 this was a refusal that named the command to type.
+
 A chat may give what PassBook's window gives without Touch ID: once, an hour or
 a day. A week or longer is answered in PassBook, with Touch ID, which comes up
 by itself the moment you pick it in the chat (the question card's "1 week", or

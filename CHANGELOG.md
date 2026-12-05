@@ -4,6 +4,28 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A key's first trip to a website is a question in PassBook, not a refusal
+
+Liam, 2026-12-05, after an agent's `proxy_request` for the Alchemy keys came back "has no allowed destinations;
+bind one with: passbook guard KEY --to <host>" and the agent stopped: "You can request the keys, and then I just
+open up Passbook and approve it ... I don't want these blockers."
+
+- A key sent through PassBook (`proxy_request`, the broker's `proxy`) to a host it has not been allowed to go to
+  now asks its owner in PassBook's window: "Claude Code wants to send this key to base-mainnet.g.alchemy.com". The
+  call waits for the answer, as a key that waits on its owner does.
+- Allow keeps that host for that key from now on, the same entry `passbook guard KEY --to HOST` makes, added to
+  the hosts already there. It shows on the key's page and comes off there. Each later use still needs the key's
+  own permission; only the host question is settled.
+- When no word of the key's name is in the site's name (an `OPENAI_API_KEY` going to `collect.example`), the card
+  says so in red. A key sent somewhere it does not belong is how it gets stolen.
+- An answer that comes after the agent stopped waiting still counts, for 30 minutes: Allow saves the host, and the
+  agent's next try goes through. The same question asked twice is one card.
+- Nothing is asked when the request would fail anyway (plain http, or another key in it refused), and the
+  question is never offered in a chat or on a phone: a yes to a new host is given where the host can be read in
+  full. A send cannot be remembered for a span; its yes is already kept, for that key and host only.
+- `passbook approve` lists it with its host, and the refusal an agent meets when it cannot be asked names the host
+  and says the owner can allow it in PassBook.
+
 ## [1.10.60] — 2026-12-05
 
 ### "Approve this change?" takes Touch ID, and a passkey

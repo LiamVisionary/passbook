@@ -177,8 +177,11 @@ TOOLS = [
             "Make one HTTPS request with credentials filled in, and get the response. "
             "Write {{KEY_NAME}} where a credential belongs — in a header, the URL or "
             "the body — and it is substituted at send time. The value never reaches "
-            "you, and the response is scrubbed of it. A key must be bound to the host "
-            "first; if it is not, this is refused and the refusal says so."
+            "you, and the response is scrubbed of it. The first time a key goes to a "
+            "host, its owner is asked in PassBook whether it may, and the call waits for "
+            "the answer; a yes holds for that key and host from then on. `declined` "
+            "means stop; `no answer in time` means ask again once the owner says they "
+            "allowed it."
         ),
         "inputSchema": {
             "type": "object",

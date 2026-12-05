@@ -1221,6 +1221,10 @@
   .rq-stopped { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
                 border-radius: 9px; background: var(--chip2); color: var(--ink2); }
   .rq-stopped b { font-weight: 650; color: var(--ink1); }
+  /* A `send` (requestSend): the website in full, on a tinted whole box. */
+  .rq-send { display: grid; gap: 5px; padding: 10px 12px; border-radius: 10px; background: var(--chip2);
+             font-size: 12.5px; line-height: 1.45; color: var(--ink2); }
+  .rq-site { font-size: 14px; font-weight: 650; color: var(--ink1); overflow-wrap: anywhere; }
   .rq-stopped svg { flex: 0 0 15px; width: 15px; height: 15px; margin-top: 1px; color: var(--ink3); }
   /* Many keys at once (requestWide): red, as a whole block. Never a stripe down one side. */
   .rq-danger { display: grid; gap: 9px; padding: 12px 14px; border-radius: 11px; font-size: 12.5px; line-height: 1.45;
@@ -2187,11 +2191,14 @@ Use the copy button to put it on the clipboard."
     const keys = shown.keys || [];
     const choices = shown.kind && shown.kind !== "read" ? [] : (shown.choices?.length ? shown.choices : state.access?.grant_choices || []);
     const span = choices.some((c) => c.for === focusReq.span) ? focusReq.span : "";
-    const doing = focusReq.gone
+    const sending = shown.kind === "send"
+      ? `${focusReq.gone ? "wanted" : "wants"} to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
+      : "";
+    const doing = sending || (focusReq.gone
       ? ({ add: "wanted to add", modify: "wanted to change", delete: "wanted to remove" }[shown.kind]
          || `was asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`)
       : ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
-         || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`);
+         || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`));
     const reason = plainReason(shown.reason);
     const others = waiting.filter((each) => each.id !== shown.id).length;
     let until = "";
@@ -2283,7 +2290,8 @@ Use the copy button to put it on the clipboard."
       const rest = (request.keys || []).length - 3;
       const named = `${names || "a key"}${rest > 0 ? ` and ${rest} more` : ""}`;
       const verb = { add: "wants to add", modify: "wants to change",
-                     delete: "wants to remove" }[request.kind] || "is asking to use";
+                     delete: "wants to remove", send: "wants to send" }[request.kind] || "is asking to use";
+      const to = request.kind === "send" && request.host ? ` to ${request.host}` : "";
       const reason = splitReason(request.reason).why;
       unseenAnnounced += 1;
       lastAnnounced = request.id;
@@ -2292,7 +2300,7 @@ Use the copy button to put it on the clipboard."
           title: "PassBook",
           body: request.scan_purpose
             ? `${askerOf(request)} needs ${request.keys.length} ${request.keys.length === 1 ? "key" : "keys"} to ${request.scan_purpose}.\n${named}`
-            : `${askerOf(request) || "A program"} ${verb} ${named}${reason ? `\n${reason}` : ""}`,
+            : `${askerOf(request) || "A program"} ${verb} ${named}${to}${reason ? `\n${reason}` : ""}`,
         });
       } catch { /* a refused notification must not stop the request */ }
     }
@@ -5632,11 +5640,30 @@ Use the copy button to put it on the clipboard."
   }
 
   /** The reason as the headline, and which keys, a few at a time. */
+  /** A `send` (passbook_broker._proxy): a key that has not been allowed to go to this website yet. The site
+   *  in full, what a yes does, and, when nothing in a key's name names the site, a plain warning: that is
+   *  what a key being stolen looks like. Liam, 2026-12-05: a refusal that only his yes could lift should
+   *  be a question here, not a command to type. */
+  function requestSend(p) {
+    if (p.kind !== "send") return "";
+    const keys = p.keys || [];
+    const strange = Object.entries(p.matches || {}).filter(([, word]) => !word).map(([key]) => key);
+    const them = keys.length === 1 ? "it" : "them";
+    return `<div class="rq-send"><div class="rq-site mono">${esc(p.host || "a website")}</div>
+      <div>Allow lets ${keys.length === 1 ? "this key" : "these keys"} go to this site from now on, through PassBook,
+        without the value ever reaching the agent. It shows on the key's page, where you can take it off.</div></div>
+      ${strange.length ? `<div class="rq-danger" role="alert"><div><b>Nothing in ${esc(strange.join(", "))} names this site.</b>
+        A key sent somewhere it does not belong is how it gets stolen. Allow ${them} only if you know why
+        ${them} would go to ${esc(p.host || "this site")}.</div></div>` : ""}`;
+  }
+
   function requestWhy(p) {
     const keys = p.keys || [];
     const reason = splitReason(p.reason).why;
-    const verb = { add: "wants to add", modify: "wants to change", delete: "wants to remove" }[p.kind] || "wants to use";
-    const what = keys.length === 1 ? "this key" : `${keys.length} keys`;
+    const verb = { add: "wants to add", modify: "wants to change", delete: "wants to remove",
+                   send: "wants to send" }[p.kind] || "wants to use";
+    const what = (keys.length === 1 ? "this key" : `${keys.length} keys`)
+      + (p.kind === "send" ? ` to ${p.host || "a website"}` : "");
     const open = Boolean(keysOpen[p.id]);
     const shown = keys.slice(0, KEYS_SHOWN);
     const rest = keys.length - shown.length;
@@ -5649,7 +5676,7 @@ Use the copy button to put it on the clipboard."
          <div class="rq-keys"><button class="rq-more" data-keysmore="${esc(p.id)}">Show fewer</button></div>`
       : `<div class="rq-keys">${shown.map((k) => `<span>${esc(k)}</span>`).join("") || "<span>a key</span>"}
            ${rest > 0 ? `<button class="rq-more" data-keysmore="${esc(p.id)}">+${rest} more</button>` : ""}</div>`;
-    return head + chips;
+    return head + chips + requestSend(p);
   }
 
   /** A request whose agent stopped waiting stays answerable for `state.access.late_seconds`
@@ -5659,11 +5686,13 @@ Use the copy button to put it on the clipboard."
   const clockAt = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   function stoppedLine(p) {
     const stopped = Date.parse(p.stopped || "");
-    if (!stopped || p.kind && p.kind !== "read") return "";
+    if (!stopped || p.kind && p.kind !== "read" && p.kind !== "send") return "";
     const who = askerOf(p) || "Its agent";
+    const after = p.kind === "send"
+      ? `If you allow it, these keys may go to ${esc(p.host || "this site")} from now on, and its next try goes through.`
+      : "If you allow it, its next try with these keys goes through without asking again.";
     return `<div class="rq-stopped">${icon("history")}<div><b>${esc(who)} stopped waiting at ${esc(clockAt(stopped))}.</b>
-      You can still answer until ${esc(clockAt(stopped + lateSeconds() * 1000))}. If you allow it, its next try with these
-      keys goes through without asking again.</div></div>`;
+      You can still answer until ${esc(clockAt(stopped + lateSeconds() * 1000))}. ${after}</div></div>`;
   }
 
   /** What the system reports about where the request comes from, and anything worth a second look. */
@@ -5723,7 +5752,8 @@ Use the copy button to put it on the clipboard."
     const change = { add: "add", modify: "change", delete: "remove" }[p.kind];
     const proof = wideProof(p);
     const head = all ? `It wants every key you have: all ${n}.` : `It wants ${n} keys at once.`;
-    const does = change ? `Allowing lets it ${change} every one of them.`
+    const does = p.kind === "send" ? `Allowing lets every one of them go to ${esc(p.host || "this site")} from now on.`
+      : change ? `Allowing lets it ${change} every one of them.`
       : `Allowing hands it every one of them, and anything it runs can read them.`;
     const proved = proof === "touch" ? `Allow asks for ${esc(biometry.label || "Touch ID")}.`
       : proof === "password" ? "Allow needs your PassBook password." : "";
@@ -5863,7 +5893,8 @@ Use the copy button to put it on the clipboard."
     const choices = p.kind && p.kind !== "read" ? [] : (p.choices?.length ? p.choices : state.access?.grant_choices || []);
     const picked = askSpan[p.id] ?? p.touch_id ?? "";
     const span = choices.some((c) => c.for === picked) ? picked : "";
-    const doing = { add: "wants to add", modify: "wants to change", delete: "wants to remove" }[p.kind]
+    const doing = { add: "wants to add", modify: "wants to change", delete: "wants to remove",
+                    send: `wants to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${p.host || "a website"}` }[p.kind]
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`;
     const reason = plainReason(p.reason);
     const standing = span && span !== "1h" && span !== "15m";

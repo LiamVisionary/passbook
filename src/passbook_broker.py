@@ -426,13 +426,16 @@ def _sweep_late(now: float) -> None:
     _LATE_PASSES[:] = [held for held in _LATE_PASSES if held["expires"] > now]
 
 
-def _open_request(app: str, agent: str, keys: list[str], workspace: str, project: str) -> dict[str, Any] | None:
-    """A request to use exactly these keys, from the same asker, not yet answered. Called with the lock held."""
+def _open_request(app: str, agent: str, keys: list[str], workspace: str, project: str,
+                  kind: str = "read", host: str = "") -> dict[str, Any] | None:
+    """A request to use exactly these keys (or, for `send`, to send them to this host), from the same asker,
+    not yet answered. Called with the lock held."""
     wanted = sorted(keys)
     for item in _PENDING.values():
-        if (item["kind"] == "read" and not item["decision"] and item["app"] == app
+        if (item["kind"] == kind and not item["decision"] and item["app"] == app
                 and (item.get("agent") or "") == (agent or "") and item["workspace"] == workspace
-                and (item.get("project") or "") == (project or "") and item["keys"] == wanted):
+                and (item.get("project") or "") == (project or "") and item["keys"] == wanted
+                and (item.get("host") or "") == (host or "")):
             return item
     return None
 
@@ -621,13 +624,15 @@ def _queue(app: str, keys: list[str], reason: str,
            kind: str = "read", *, workspace: str = "", project: str = "",
            root: Path | None = None,
            caller: Mapping[str, Any] | None = None, agent: str = "",
-           account: str = "", face: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
+           account: str = "", face: Mapping[str, str] | None = None,
+           host: str = "", matches: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
     with _PENDING_LOCK:
         _sweep_late(time.time())
-        same = _open_request(app, agent, keys, workspace, project) if kind == "read" else None
+        same = (_open_request(app, agent, keys, workspace, project, kind, host)
+                if kind in ("read", "send") else None)
         if same is not None:
             # The same agent asking again for the same keys: one request, not a second card.
             revived = bool(same.pop("_stopped_at", None))
@@ -656,7 +661,7 @@ def _queue(app: str, keys: list[str], reason: str,
             _ask_touch_id(joined[0], wish["span"])
         if revived:
             notify(kind, access.agent_label(agent) if agent else app, sorted(keys),
-                   scan=agent == access.SCAN_AGENT)
+                   scan=agent == access.SCAN_AGENT, host=host)
             _ask_phones(joined[0])
         return joined
     request_id = secrets.token_hex(4)
@@ -684,6 +689,10 @@ def _queue(app: str, keys: list[str], reason: str,
             "_party": party,
             # The span the owner picked in the agent's chat, for which Touch ID was asked at once; "" when none.
             "touch_id": wish.get("span", ""),
+            # A `send`: the host these keys would go to, and for each key the word in its name that the
+            # host's name carries too ("" where none does, which the card shows as a warning).
+            **({"host": host, "matches": {key: str((matches or {}).get(key) or "") for key in sorted(keys)}}
+               if kind == "send" else {}),
         }
         if party:
             _ASKERS[party] = time.time()
@@ -695,7 +704,8 @@ def _queue(app: str, keys: list[str], reason: str,
                 reason=f"{wish['said']} picked in {wish['where']}: PassBook asked for Touch ID at once",
                 workspace=workspace, root=root)
         _ask_touch_id(request_id, wish["span"])
-    notify(kind, access.agent_label(agent) if agent else app, sorted(keys), scan=agent == access.SCAN_AGENT)
+    notify(kind, access.agent_label(agent) if agent else app, sorted(keys), scan=agent == access.SCAN_AGENT,
+           host=host)
     _ask_phones(request_id)
     return request_id, event
 
@@ -922,7 +932,7 @@ def _wake_the_window() -> bool:
         return False
 
 
-def notify(kind: str, app: str, keys: list[str], *, scan: bool = False) -> None:
+def notify(kind: str, app: str, keys: list[str], *, scan: bool = False, host: str = "") -> None:
     """Put the request in front of the person, outside the app window.
 
     The PassBook window is usually not the one you are looking at, and a
@@ -944,8 +954,8 @@ def notify(kind: str, app: str, keys: list[str], *, scan: bool = False) -> None:
         return
     named = ", ".join(keys[:3]) + (f" and {len(keys) - 3} more" if len(keys) > 3 else "")
     verb = {"add": "wants to add", "modify": "wants to change",
-            "delete": "wants to remove"}.get(kind, "is asking to use")
-    body = f"{app} {verb} {named or 'a credential'}"
+            "delete": "wants to remove", "send": "wants to send"}.get(kind, "is asking to use")
+    body = f"{app} {verb} {named or 'a credential'}" + (f" to {host}" if kind == "send" and host else "")
     if scan:
         body = f"{app} needs {len(keys)} {'key' if len(keys) == 1 else 'keys'} to {access.SCAN_PURPOSE}.\n{named}"
     try:
@@ -1037,12 +1047,15 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
         late = bool(item.get("_stopped_at")) and not item.get("_waiters")
         if late:
             _PENDING.pop(str(request_id), None)
-            if approve and not remember:
+            if approve and not remember and item["kind"] == "read":
                 _LATE_PASSES.append({"app": item["app"], "agent": item.get("agent") or "",
                                      "keys": list(item["keys"]), "workspace": item["workspace"],
                                      "project": item.get("project") or "", "approved_by": approved_by,
                                      "expires": time.time() + LATE_SECONDS})
-    if late and approve and not remember:
+    if approve and item["kind"] == "send":
+        # Saved before the waiting request is woken, so the proxy it is holding finds the host allowed.
+        _send_allowed(item, approved_by)
+    if late and approve and not remember and item["kind"] == "read":
         _record("approve", item["keys"], app=item["app"], granted=True,
                 reason=f"allowed after {item.get('asker') or item['app']} stopped waiting: its next try, once, "
                        f"within {LATE_SECONDS // 60} minutes (answered by {approved_by})"[:200],
@@ -1066,6 +1079,36 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             "late": late}
 
 
+def _send_allowed(item: Mapping[str, Any], approved_by: str) -> bool:
+    """The owner said yes to sending these keys to this host: save it, in force, for each key.
+
+    A yes is saved rather than spent once. The question is "may KEY go to HOST", and the honest answer to it
+    does not change between one request and the next: a one-time pass would put the same card in front of
+    the owner on every call an agent makes to the same API, which is the friction this exists to remove.
+    The host is added to the key's guard exactly as `passbook guard KEY --to HOST` would add it, so it
+    shows on the key's page and comes off the same way.
+    """
+    host = str(item.get("host") or "")
+    root = Path(item["_root"])
+    keys = list(item.get("keys") or [])
+    if not host or not keys:
+        return False
+    try:
+        policy = read_policy(root)
+        for key in keys:
+            access.set_guard(key, policy, destinations=[host])
+        _write_rules(policy, root)
+    except Exception as error:  # noqa: BLE001 - an answer must still be recorded, and say what went wrong
+        _record("denied", keys, app=item["app"], granted=False,
+                reason=f"allowed to go to {host}, but that could not be saved: {error}"[:200],
+                workspace=item["workspace"], root=root)
+        return False
+    _record("approve", keys, app=item["app"], granted=True,
+            reason=f"may be sent to {host} from now on (answered by {approved_by})"[:200],
+            workspace=item["workspace"], root=root)
+    return True
+
+
 def _await_decision(request_id: str, event: threading.Event) -> str:
     event.wait(_approval_timeout())
     with _PENDING_LOCK:
@@ -1079,8 +1122,9 @@ def _await_decision(request_id: str, event: threading.Event) -> str:
                 _PENDING.pop(request_id, None)
             return decision
         if not item["_waiters"]:
-            if item["kind"] == "read":
-                # Kept, and still answerable, for LATE_SECONDS: see "an answer that comes after".
+            if item["kind"] in ("read", "send"):
+                # Kept, and still answerable, for LATE_SECONDS: see "an answer that comes after". A late Allow
+                # on a `send` saves the host for the key, so the agent's next try goes through.
                 item["_stopped_at"] = time.time()
                 item["stopped"] = access._stamp(access._now())
             else:
@@ -3272,12 +3316,44 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
-    keeping = []
+    keeping, unbound, host, said = [], [], "", {}
     for key in allowed:
         verdict = passbook_grant.host_allowed(key, url, policy)
-        (keeping if verdict["allowed"] else refused).append(
-            key if verdict["allowed"] else (key, verdict["why"]))
+        if verdict["allowed"]:
+            keeping.append(key)
+        elif verdict.get("askable"):
+            unbound.append(key)
+            host, said[key] = str(verdict.get("host") or ""), verdict["why"]
+        else:
+            refused.append((key, verdict["why"]))
     allowed = keeping
+
+    if unbound:
+        # A key that has not been allowed to go to this host: its owner is asked, in PassBook, whether it may.
+        # Only when the request could otherwise go out (nothing else refused, https), so a yes is never
+        # spent on a request that fails anyway. The host goes on the card beside each key, and a key whose
+        # name shares no word with the host is marked, because that is what a key being stolen looks like.
+        if refused or not url.lower().startswith("https://"):
+            refused.extend((key, said[key]) for key in unbound)
+        else:
+            matches = {key: passbook_grant.name_matches_host(key, host) for key in unbound}
+            request_id, event = _queue(app, unbound, reason, kind="send", workspace=workspace, project=project,
+                                       root=root, caller=caller, agent=_agent_of(payload),
+                                       account=_account_of(payload), face=_face_of(payload),
+                                       host=host, matches=matches)
+            _record("ask", unbound, app=app, granted=False, reason=f"to send to {host}: {reason}"[:200],
+                    workspace=workspace, root=root)
+            decision = _await_decision(request_id, event)
+            if decision == "approve":
+                policy = read_policy(root)
+                for key in unbound:
+                    verdict = passbook_grant.host_allowed(key, url, policy)
+                    (allowed if verdict["allowed"] else refused).append(
+                        key if verdict["allowed"] else (key, "allowed, but the host could not be saved for it"))
+            else:
+                waited = (f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
+                          f"and once allowed the next try goes through")
+                refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
 
     if refused:
         _record("denied", [key for key, _ in refused], app=app, granted=False,

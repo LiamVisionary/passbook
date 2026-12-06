@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.63] — 2026-12-06
+
 ### A request for many keys can be allowed from HivemindOS's notch
 
 Liam, 2026-12-06: allowing a request for many keys from the Scout notch took Touch ID, then opened PassBook for its

@@ -4,6 +4,19 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A request for many keys can be allowed from HivemindOS's notch
+
+Liam, 2026-12-06: allowing a request for many keys from the Scout notch took Touch ID, then opened PassBook for its
+tick, then asked again: "I don't want anything to pull me out of my flow when I have the Scout notch ... I should be
+able to checkbox, press the checkbox there, and then you do the Touch ID from there."
+
+- `passbook://answer` takes `wide=1`: the asking app drew the many-keys warning and the owner ticked it there. Such a
+  link asks for Touch ID at once instead of opening the window. Without the mark, a request past `wide_request` (10)
+  still opens in the window, so an app that never drew the warning cannot skip it.
+- The mark proves nothing on its own; Touch ID is still the proof. Its sentence now leads with how many keys: "let
+  Claude Code use 47 keys at once (A_KEY, B_KEY and 45 more) for 1 week".
+- A Mac with no Touch ID, or a span the request does not offer, still goes to the window, tick or not.
+
 ## [1.10.62] — 2026-12-06
 
 ### HivemindOS can use several workspaces, and a workspace can take another's password

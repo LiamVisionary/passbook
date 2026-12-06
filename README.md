@@ -1387,8 +1387,10 @@ passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decli
 and under Alerts. Allow there opens `passbook://answer?id=<id>&for=<span>`, and
 PassBook asks for Touch ID at once, naming the agent, the keys and how long, then
 answers it itself. Every allow through that link takes Touch ID, Just once
-included, because any program can open a link. A request for more than 10 keys,
-or a Mac with no Touch ID, opens in PassBook's window instead.
+included, because any program can open a link. A request for more than 10 keys
+is answered there too once you tick HivemindOS's red warning: the link says so
+(`wide=1`), and the Touch ID sentence says how many keys, "at once". Unticked, or
+on a Mac with no Touch ID, it opens in PassBook's window instead.
 
 **In the agent's own chat.** The chat that asked can show the question itself,
 so you answer where you are working:
@@ -1421,8 +1423,9 @@ so you answer where you are working:
 
 **More than 10 keys at once.** An agent that knows what it needs names one to
 three keys. A request for more than ten (`WIDE_REQUEST` in
-`src/passbook_access.py`) is answered only in PassBook's window, never in the
-chat, whatever the chat setting. The window draws it in red, Allow stays off
+`src/passbook_access.py`) is answered only in PassBook's window, or in
+HivemindOS's notch and Alerts, which draw the same red warning and tick, never
+in the chat, whatever the chat setting. The window draws it in red, Allow stays off
 until you tick that this is not ordinary, and the yes asks for Touch ID where
 the Mac has it, or for the vault's password where it does not, for every
 span, once included. Seeing one is a reason to find out what asked, not only to

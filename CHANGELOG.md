@@ -4,7 +4,7 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
-## [1.10.64] — 2026-12-10
+## [1.10.65] — 2026-12-10
 
 ### Codex opens PassBook for approval
 

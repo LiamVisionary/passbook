@@ -1,6 +1,6 @@
 {
   "name": "passbook-app",
-  "version": "1.10.64",
+  "version": "1.10.65",
   "private": true,
   "description": "PassBook — the credentials this machine shares",
   "scripts": {

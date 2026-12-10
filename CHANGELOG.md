@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.64] — 2026-12-10
+
+### Codex opens PassBook for approval
+
+Codex can open PassBook directly to review a key request. Choose the workspace,
+review what Codex wants to do, and approve once. The request continues after
+approval. PassBook also explains when a direct key request needs an approval
+instead of telling you to sign in again.
+
 ## [1.10.63] — 2026-12-06
 
 ### A request for many keys can be allowed from HivemindOS's notch

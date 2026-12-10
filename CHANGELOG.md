@@ -4,6 +4,13 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- `passbook use` names the agent that asked instead of calling every caller
+  Codex. PassBook proves Claude Code or Codex by the signature of the program
+  the request runs under; a name it cannot prove is shown as "(not verified)",
+  and a request that names nobody as "A program on this computer". The
+  approval window and the record both carry it. Who is allowed what is
+  unchanged: the operation is still judged as the `passbook use` path.
+
 ## [1.10.67] — 2026-12-10
 
 - Codex retries a temporary approval-database lock once, and browser sync no

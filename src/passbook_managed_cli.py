@@ -96,6 +96,13 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     key = Ed25519PrivateKey.generate()
     public = b64(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = installation_id(public)
+    # Who is asking, in its own word; the broker proves it by signature where it can and shows it unverified
+    # where not. The variable an agent's runtime sets for every command it runs is taken over an `agentName`
+    # that may have been copied from an example (2026-12-11: a Claude Code request was shown as Codex).
+    import passbook_access as access
+    runtime = access.agent_runtime()
+    if runtime:
+        operation = {**operation, "agentName": runtime}
     requested = {"app": "codex", "publicKey": public, "operation": operation}
     answer = exchange(envelope("authorize-begin", requested, key, ident))
     if answer.get("code") == "storage-busy":
@@ -112,7 +119,8 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     if not open_link(f"passbook://authorize?requestId={request_id}"):
         exchange(envelope("authorize-cancel", body, key, ident))
         return {"ok": False, "error": "PassBook could not open its approval window."}
-    print(f"Approve Codex in PassBook. Request code: {request['code']}", file=sys.stderr, flush=True)
+    print(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. Request code: {request['code']}",
+          file=sys.stderr, flush=True)
     deadline = time.monotonic() + min(540, max(1, wait_seconds))
     while time.monotonic() < deadline:
         answer = exchange(envelope("authorize-status", body, key, ident))

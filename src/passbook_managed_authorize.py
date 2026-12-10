@@ -5,6 +5,12 @@ The requesting installation proves possession before enrollment and on every
 poll. An owner password, submitted in the PassBook window, authorizes the exact
 saved installation and the workspace/background choice on that window. App
 names are protocol labels, not operating-system code-signing attestations.
+
+`app: "codex"` is the protocol label of `passbook use`, whichever agent runs it,
+and the policy still judges the operation as that path. Who asked is kept apart,
+as `asker`: the agent the broker proved by the signature of the program the
+caller runs under, else what the caller said, marked unverified (2026-12-11: a
+Claude Code request was shown to its owner, and recorded, as Codex).
 """
 from __future__ import annotations
 
@@ -21,11 +27,45 @@ MAX_REQUESTS = 32
 MAX_ATTEMPTS = 5
 
 
+UNNAMED = "A program on this computer"
+
+
+def _asker(claimed: Any, vouched: Any) -> str:
+    """Who asked, as stored: an agent the broker proved by signature, else the caller's word marked unverified.
+
+    `vouched` is set only by the broker's own socket handler, from the caller's process lineage; whatever a
+    request carries under that name is dropped there first (passbook_broker `_handle`).
+    """
+    import passbook_access as access
+    if isinstance(vouched, str) and access.agent_name(vouched):
+        return access.agent_name(vouched)
+    said = access.agent_name(claimed if isinstance(claimed, str) else "")
+    if not said:
+        return ""
+    # "Claude Code" and "claude-code" are one agent; store the id the rest of PassBook uses.
+    ids = {label.casefold(): ident for ident, label in access.AGENT_LABELS.items()}
+    return access.unvouched(ids.get(said.casefold(), said))
+
+
+def _asker_label(row) -> str:
+    import passbook_access as access
+    # A request saved before `asker` existed named nobody; it was only ever labelled with its path.
+    asker = row.get("asker") or ""
+    return access.agent_label(asker) if asker else UNNAMED
+
+
 def _summary(row):
     from passbook_integrations import stamp
+    import passbook_access as access
     status = "expired" if row["expiresMs"] <= now_ms() else row["status"]
-    return {"id": row["id"], "status": status, "name": "Codex" if row["app"] == "codex" else "HivemindOS",
-            "code": row["id"][:8].upper(), "expiresAt": stamp(row["expiresMs"])}
+    summary = {"id": row["id"], "status": status, "name": "Codex" if row["app"] == "codex" else "HivemindOS",
+               "code": row["id"][:8].upper(), "expiresAt": stamp(row["expiresMs"])}
+    if row["app"] == "codex":
+        # `name` stays the path's label: PassBook windows built before this read it to pick their wording.
+        asker = row.get("asker") or ""
+        summary.update(asker=_asker_label(row),
+                       askerVerified=bool(asker) and not access.agent_name(asker).endswith(access.UNVOUCHED))
+    return summary
 
 
 def _binding(row, workspace):
@@ -59,7 +99,7 @@ def _approve_operation(row, body, workspace, root, tx, broker):
             raise ManagedError("This workspace could not be opened.", "locked")
     row.update(workspace=workspace, status="approved")
     row["approval"] = managed_store.authority_seal("app-operation", row, dek)
-    record(root, binding, "approve", keys, request_id=row["id"], agent_id="codex", granted=True)
+    record(root, binding, "approve", keys, request_id=row["id"], agent_id=row.get("asker") or "", granted=True)
     tx.put("authorize", row["id"], row)
     return {"ok": True, "request": _summary(row)}
 
@@ -91,7 +131,7 @@ def _use_operation(row, root, tx, broker):
     tx.put("authorize", row["id"], row)
     return {"_execute": {"requestId": row["id"], "parameters": operation["parameters"],
                          "values": values, "installationId": row["installationId"],
-                         "binding": binding, "agentId": "codex", "table": "authorize"}}
+                         "binding": binding, "agentId": row.get("asker") or "", "table": "authorize"}}
 
 
 def _request(body, tx):
@@ -125,6 +165,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
                                    _binding({"installationId": ident}, ""))
             # The workspace is chosen in PassBook after the operation is shown.
             operation.pop("workspace")
+            asker = _asker(args.get("agentName") or args.get("agentId"), envelope.get("vouchedAgent"))
         rows = tx.all("authorize")
         for row in rows:
             if row["expiresMs"] <= now_ms():
@@ -143,6 +184,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
                "expiresMs": now_ms() + LIFETIME_MS, "attempts": 0}
         if operation is not None:
             row["operation"] = operation
+            row["asker"] = asker
         tx.put("authorize", row["id"], row)
         return {"ok": True, "request": _summary(row)}
 

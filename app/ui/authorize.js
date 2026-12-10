@@ -18,6 +18,9 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
   const keyed = () => (current?.workspaces || []).filter((row) => row.hasProfile && row.id !== choice);
   const matching = () => (creating() ? keyed().find((row) => row.id === sameAs) : undefined);
   const nameOf = (row) => (row.id === "main" && !row.hasProfile ? "HivemindOS (your existing keys)" : row.name);
+  // Who asked: proven by the signature of the program it runs under, or only its own word, which the name then
+  // says ("Claude Code (not verified)"). A PassBook service from before 2026-12-11 sends no asker.
+  const asker = (request) => request.asker || "A program on this computer";
   function paint(force = false) {
     if (!current && !done && !failure) return false;
     const paintedId = failure ? `failure-${failure.id}` : done ? `done-${done.request.id}` : current.request.id;
@@ -31,9 +34,11 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
     }
     if (done) {
       const allowed = done.request.status === "approved";
+      // `name` is the path's label ("Codex" for `passbook use`, whichever agent ran it); `asker` is who asked.
       const codex = done.request.name === "Codex";
-      container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead"><h1>${allowed ? (codex ? "Codex request approved" : "HivemindOS authorized") : "Authorization declined"}</h1>
-        <p class="aorigin">${allowed ? (codex ? "Codex can continue with this request." : "Return to HivemindOS to continue. Each agent still needs permission for its work.") : "This request did not grant access."}</p></div>
+      const who = esc(asker(done.request));
+      container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead"><h1>${allowed ? (codex ? "Request approved" : "HivemindOS authorized") : "Authorization declined"}</h1>
+        <p class="aorigin">${allowed ? (codex ? `${who} can continue with this request.` : "Return to HivemindOS to continue. Each agent still needs permission for its work.") : "This request did not grant access."}</p></div>
         ${done.backgroundService?.ok === false ? '<p class="aerr">Connected, but background startup needs attention. Reopen the connection in HivemindOS to retry.</p>' : ""}
         <div class="arow"><button class="aprimary" data-auth-done>Done</button></div></div></div>`;
       container.querySelector("[data-auth-done]").onclick = () => { done = null; delete container.dataset.authorizationId; container.hidden = true; repaint(); };
@@ -99,7 +104,8 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
   function paintOperation() {
     const { request, operation, workspaces } = current;
     container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead">
-      <h1>Connect Codex and approve?</h1>
+      <h1>Approve ${esc(asker(request))}'s request?</h1>
+      ${request.askerVerified ? "" : '<p class="aorigin">PassBook could not confirm which app this is. The name is what the request says.</p>'}
       <p class="aorigin">${esc(operation.reason || operation.operation)}</p>
       <p class="aorigin">Request code ${esc(request.code)}</p></div>
       <form class="akeys" id="authorize-request">

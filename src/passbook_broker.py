@@ -4021,6 +4021,14 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             return {"ok": False, "error": str(error)}
     if operation == "managed":
         import passbook_integrations
+        # Which agent is asking `passbook use` for a key, by the signature of the program its caller runs under,
+        # for the owner's window and the record (passbook_managed_authorize `_asker`). Only this service can say
+        # it, so whatever the request carried under the name goes first.
+        payload = {name: value for name, value in payload.items() if name != "vouchedAgent"}
+        if payload.get("action") == "authorize-begin" and _signed_agents_on():
+            signed = _signed_agent_of(int((caller or {}).get("pid") or 0))
+            if signed:
+                payload["vouchedAgent"] = signed
         return passbook_integrations.handle(payload, store_root(root), sys.modules[__name__])
     if operation in {"status", "unlock", "seal_values", "confirm", "signin", "vault",
                      "spawn", "proxy", "request", "chat_offer"}:

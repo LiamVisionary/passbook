@@ -31,13 +31,15 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
     }
     if (done) {
       const allowed = done.request.status === "approved";
-      container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead"><h1>${allowed ? "HivemindOS authorized" : "Authorization declined"}</h1>
-        <p class="aorigin">${allowed ? "Return to HivemindOS to continue. Each agent still needs permission for its work." : "This request did not grant access."}</p></div>
+      const codex = done.request.name === "Codex";
+      container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead"><h1>${allowed ? (codex ? "Codex request approved" : "HivemindOS authorized") : "Authorization declined"}</h1>
+        <p class="aorigin">${allowed ? (codex ? "Codex can continue with this request." : "Return to HivemindOS to continue. Each agent still needs permission for its work.") : "This request did not grant access."}</p></div>
         ${done.backgroundService?.ok === false ? '<p class="aerr">Connected, but background startup needs attention. Reopen the connection in HivemindOS to retry.</p>' : ""}
         <div class="arow"><button class="aprimary" data-auth-done>Done</button></div></div></div>`;
       container.querySelector("[data-auth-done]").onclick = () => { done = null; delete container.dataset.authorizationId; container.hidden = true; repaint(); };
       return true;
     }
+    if (current.operation) return paintOperation();
     const rows = current.workspaces;
     container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead"><h1>Authorize HivemindOS?</h1>
       <p class="aorigin">Allow this application to use a workspace for connected services and individually approved agent tasks.</p>
@@ -94,13 +96,48 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
     };
     return true;
   }
+  function paintOperation() {
+    const { request, operation, workspaces } = current;
+    container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead">
+      <h1>Connect Codex and approve?</h1>
+      <p class="aorigin">${esc(operation.reason || operation.operation)}</p>
+      <p class="aorigin">Request code ${esc(request.code)}</p></div>
+      <form class="akeys" id="authorize-request">
+        <div class="akey"><strong>${esc(operation.operation)}</strong>
+          <p class="aorigin">${esc(operation.destination)}</p>
+          <p class="aorigin">${operation.keys.map(esc).join(", ")}</p></div>
+        <div class="akey"><span class="aplain" id="authorize-workspace-label">Workspace</span>
+          <div class="asame" role="group" aria-labelledby="authorize-workspace-label">
+            ${workspaces.map((row) => `<button type="button" aria-pressed="${choice === row.id}" data-auth-workspace="${esc(row.id)}" ${busy ? "disabled" : ""}>${esc(row.name)}</button>`).join("")}
+          </div></div>
+        <div class="akey"><label class="aplain" for="authorize-password">PassBook password</label>
+          <input id="authorize-password" type="password" autocomplete="current-password" maxlength="4096" required ${busy ? "disabled" : ""}></div>
+        ${error ? `<p class="aerr" role="alert">${esc(error)}</p>` : ""}
+        <div class="arow"><button class="aghost" type="button" data-auth-deny ${busy ? "disabled" : ""}>Decline</button>
+          <button class="aprimary" type="submit" ${busy || !choice ? "disabled" : ""}>${busy ? "Approving…" : "Approve once"}</button></div>
+      </form></div></div>`;
+    container.querySelectorAll("[data-auth-workspace]").forEach((button) => button.onclick = () => {
+      choice = button.dataset.authWorkspace;
+      error = "";
+      paint(true);
+      container.querySelector("#authorize-password").focus();
+    });
+    container.querySelector("[data-auth-deny]").onclick = () => decide("deny", "");
+    container.querySelector("#authorize-request").onsubmit = (event) => {
+      event.preventDefault();
+      void decide("allow", container.querySelector("#authorize-password").value);
+    };
+    return true;
+  }
   async function decide(decision, password) {
     if (!current || busy) return;
     const id = current.request.id;
     busy = true; error = ""; paint(true);
     try {
       done = await invoke("decide_authorization", { id, decision, workspace: choice === "new" ? freshName(current.workspaces) : choice,
-        createWorkspace: creating(), background, consent, password, sameAs: matching()?.id || null });
+        createWorkspace: current.operation ? false : creating(), background: current.operation ? false : background,
+        consent: current.operation ? decision === "allow" : consent, password, sameAs: matching()?.id || null,
+        operationDigest: current.operationDigest ?? null });
       current = null;
     } catch (caught) { error = String(caught); }
     finally { password = ""; busy = false; paint(true); if (needsReload) { needsReload = false; void load(); } }
@@ -118,7 +155,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       // Nothing connected yet: the machine's existing keys, as before. Already connected: the first workspace
       // HivemindOS does not have yet, since a second request is how it asks for another.
       const others = (next.connected || []).length ? next.workspaces.filter((row) => !(next.connected || []).includes(row.id)) : [];
-      choice = next.workspace || ((next.connected || []).length ? (others[0]?.id || "new")
+      choice = next.operation ? (next.workspace || "") : next.workspace || ((next.connected || []).length ? (others[0]?.id || "new")
         : next.workspaces.some((row) => row.id === "main" && !row.hasProfile) ? "main" : "new");
       background = next.backgroundAvailable;
       repaint(); paint(true); container.querySelector("input")?.focus();

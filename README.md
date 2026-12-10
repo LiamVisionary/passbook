@@ -1395,6 +1395,7 @@ on a Mac with no Touch ID, it opens in PassBook's window instead.
 **In the agent's own chat.** The chat that asked can show the question itself,
 so you answer where you are working:
 
+- **Codex with a managed workspace** can open PassBook directly when it needs a key. PassBook shows the key, purpose, destination, and a matching request code. Choose a workspace and approve once to let that exact request continue. The key stays in PassBook while it makes the request.
 - **Claude Code** asks with its own question card: "🔑 Let Claude Code use
   KEY? For: …", with **Allow once**, **1 hour**, **1 week** and **Don't
   allow** (and Other, where you can type "a day"). PassBook's hook (added by

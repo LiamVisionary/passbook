@@ -2,15 +2,21 @@
 """Bound HTTPS operations. Never follow redirects carrying authentication."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Mapping
 
 import passbook_grant
+
+ADVENT_DESTINATION = "https://hivemindos-hiveverse.hivemindos.workers.dev/advent/ops"
+ADVENT_KEY = "HIVEMINDOS_TIP_BOT_TOKEN"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -27,6 +33,17 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
     for key, template in parameters.get("headers", {}).items():
         headers[key] = passbook_grant._fill(template, values)[0]
     payload = parameters.get("body")
+    response_secrets = dict(values)
+    if parameters.get("signing") == "hiveverse-advent":
+        if (url != ADVENT_DESTINATION or parameters.get("method") != "POST" or headers
+                or set(values) != {ADVENT_KEY} or not isinstance(payload, dict)):
+            return {"ok": False, "error": "This Advent request does not match the approved operation."}
+        at = int(time.time())
+        message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        signature = hmac.new(values[ADVENT_KEY].encode(), f"advent-ops:{at}:{message}".encode(),
+                             hashlib.sha256).hexdigest()
+        payload = {"at": at, "payload": message, "sig": signature}
+        response_secrets["ADVENT_SIGNATURE"] = signature
     data = None if payload is None else (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
     if data and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
@@ -53,7 +70,7 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
             return {"ok": False, "status": status,
                     "error": "This service requested a different destination. Review the connection before continuing."}
         def scrub(content: Any) -> str:
-            cleaned = passbook_grant.redact(str(content), values)
+            cleaned = passbook_grant.redact(str(content), response_secrets)
             # The process-output scrubber skips short values to keep ordinary
             # command output legible. Managed credential responses cannot make
             # that tradeoff: a valid short credential still must not be echoed.

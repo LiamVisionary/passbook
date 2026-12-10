@@ -110,11 +110,33 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
     params = {"url": destination, "method": method, "headers": headers}
     if "body" in parameters:
         params["body"] = parameters["body"]
+    signing = parameters.get("signing")
+    if signing is not None:
+        from passbook_managed_http import ADVENT_DESTINATION, ADVENT_KEY
+        payload = params.get("body")
+        if (signing != "hiveverse-advent" or destination != ADVENT_DESTINATION
+                or keys != [ADVENT_KEY] or method != "POST" or headers
+                or not isinstance(payload, dict) or payload.get("do") not in {"show", "set"}
+                or len(canonical(payload).encode()) > 1900
+                or grant_tools.placeholders(canonical(payload))):
+            raise ManagedError("This signing operation does not match the Advent connection.")
+        params["signing"] = signing
+        if payload["do"] == "set":
+            day, door = payload.get("day"), payload.get("door")
+            if type(day) is not int or not 1 <= day <= 24 or not isinstance(door, dict):
+                raise ManagedError("Choose the Advent door to open.")
+            title = text(door.get("title"), limit=60, required=True)
+            reason = text(door.get("line"), limit=240, required=True)
+            operation = f"Open Advent Door {day} · {title}"
+        else:
+            operation, reason = "Read Advent door status", "Check which Advent doors are open."
+    else:
+        reason = text(body.get("reason"), limit=500)
     encoded = canonical(params)
     placeholders = grant_tools.placeholders(encoded)
     if not set(placeholders).issubset(set(keys)):
         raise ManagedError("The operation asks for a key that was not listed.")
-    if not placeholders:
+    if not placeholders and signing is None:
         # A convenient safe default for the ordinary single bearer-key case.
         # Multi-key/auth schemes must supply their exact header templates.
         if len(keys) != 1 or any(key.lower() == "authorization" for key in headers):
@@ -124,7 +146,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
     # connectors substitute only explicitly named authentication headers.
     if grant_tools.placeholders(canonical(params.get("body"))):
         raise ManagedError("Keys can only be supplied through this connection's authentication headers.")
-    if set(grant_tools.placeholders(*params["headers"].values())) != set(keys):
+    if signing is None and set(grant_tools.placeholders(*params["headers"].values())) != set(keys):
         raise ManagedError("Every requested key must be used by this connection.")
     task = text(body.get("taskId"), limit=200)
     project = text(body.get("project"), limit=128)
@@ -141,7 +163,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
             "taskId": task, "idempotencyKey": idem, "fingerprint": fingerprint, "digest": digest,
             "agentName": text(body.get("agentName") or agent, limit=100),
             "workspaceName": binding["name"], "deviceName": text(body.get("deviceName"), limit=100),
-            "reason": text(body.get("reason"), limit=500)}
+            "reason": reason}
 
 
 def _covering_grant(tx: Transaction, request: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -371,8 +393,9 @@ def execute(plan: Mapping[str, Any], root: Path) -> dict[str, Any]:
            request_id=plan["requestId"], agent_id=plan["agentId"])
     result = proxy(plan["parameters"], plan["values"])
     with Store(root).transaction() as tx:
-        row = tx.get("request", plan["requestId"])
+        table = plan.get("table", "request")
+        row = tx.get(table, plan["requestId"])
         if row and row["installationId"] == plan["installationId"]:
             row["result"] = result
-            tx.put("request", row["id"], row)
+            tx.put(table, row["id"], row)
     return {"ok": True, "state": "ready", "requestId": plan["requestId"], "result": result}

@@ -1332,7 +1332,7 @@
   .asame button { min-height: 30px; padding: 0 12px; border-radius: 99px; cursor: pointer;
     font-family: inherit; font-size: 12px; font-weight: 500;
     background: var(--paper); color: var(--ink2); border: 1px solid var(--line2); }
-  .asame button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .asame button:is([aria-checked="true"], [aria-pressed="true"]) { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
   .asent {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     min-height: 40px; padding: 0 12px; border: 1px solid var(--line2);

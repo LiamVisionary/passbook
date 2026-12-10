@@ -45,6 +45,7 @@ def canonical(value: Any) -> str:
 # the service holds it. A row without a good one is nobody's approval. Bookkeeping fields (paused, last
 # synced, revoked) are outside it: changing them only narrows what the row allows.
 AUTHORITY = {
+    "app-operation": ("id", "installationId", "publicKey", "workspace", "operation", "expiresMs", "status"),
     "binding": ("installationId", "publicKey", "workspace", "profile", "app", "background", "deviceFactor"),
     "weblink": ("did", "seal", "fingerprint", "relay", "workspace"),
 }

@@ -4,9 +4,119 @@ import importlib.util
 from pathlib import Path
 import pytest
 
-from test_passbook_integrations import Installation, PASSWORD, root  # noqa: F401
+from test_passbook_integrations import Installation, PASSWORD, calls, root  # noqa: F401
 import passbook_managed_authorize as authorize
 import passbook_managed_store as storage
+
+
+def test_codex_opens_owner_review_and_resumes_door_10_once(root, monkeypatch, calls):
+    import passbook_managed_cli as cli
+    import passbook_signin_ask
+    from passbook_managed_http import ADVENT_DESTINATION, ADVENT_KEY
+    from test_passbook_integrations import operation
+
+    host = Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {ADVENT_KEY: "synthetic-advent-token"}})["ok"]
+    seen = []
+    request = operation(
+        keys=[ADVENT_KEY], operation="Set Door 10: Camera & Buzz", destination=ADVENT_DESTINATION,
+        parameters={"method": "POST", "signing": "hiveverse-advent",
+                    "body": {"do": "set", "day": 10, "door": {"title": "Camera & Buzz",
+                             "line": "Take a selfie, tag friends, and share on Buzz."}}},
+    )
+    monkeypatch.setattr(cli, "exchange", host.transport)
+
+    def review(link):
+        request_id = link.removeprefix("passbook://authorize?requestId=")
+        seen.append(request_id)
+        inspect = owner(host, "authorize-inspect", request_id)
+        assert inspect["ok"] and inspect["request"]["name"] == "Codex"
+        assert inspect["operation"]["keys"] == [ADVENT_KEY]
+        assert inspect["operation"]["operation"] == "POST Open Advent Door 10 · Camera & Buzz"
+        assert inspect["operation"]["reason"] == request["parameters"]["body"]["door"]["line"]
+        assert not calls, "opening PassBook must not use the key"
+        assert not host.call("authorize-use", {"requestId": request_id})["ok"]
+        assert not owner(host, "authorize-use", request_id)["ok"]
+        approval = approve(host, request_id, operationDigest=inspect["operationDigest"])
+        assert approval["request"]["status"] == "approved"
+        return True
+
+    monkeypatch.setattr(passbook_signin_ask, "open_link", review)
+    result = cli.authorize_use(request, 5)
+    assert result["ok"] and result["result"]["status"] == 200
+    assert len(calls) == 1 and calls[0][0]["body"]["day"] == 10
+    assert calls[0][0]["headers"] == {}
+    assert "synthetic-advent-token" not in json.dumps(result)
+
+
+def test_codex_approval_binds_the_exact_reviewed_operation(root, calls):
+    from test_passbook_integrations import operation
+
+    host, client = Installation(root), Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"API_KEY": "synthetic-api-key"}})["ok"]
+    begin = client.call("authorize-begin", {"publicKey": client.public, "app": "codex", "operation": operation()})
+    request_id = begin["request"]["id"]
+    inspect = owner(host, "authorize-inspect", request_id)
+    assert approve(host, request_id, operationDigest="other")["code"] == "invalid-challenge"
+    with storage.Store(root).transaction() as tx:
+        row = tx.get("authorize", request_id)
+        row.pop("retryAt")
+        tx.put("authorize", request_id, row)
+    assert approve(host, request_id, operationDigest=inspect["operationDigest"])["ok"]
+    assert client.call("state")["code"] == "not-connected"
+    assert client.call("service-values", {"keys": ["API_KEY"]})["code"] == "not-connected"
+    assert client.call("authorize-use", {"requestId": request_id})["ok"]
+    assert client.call("authorize-use", {"requestId": request_id})["ok"]
+    assert len(calls) == 1
+    with storage.Store(root).transaction() as tx:
+        row = tx.get("authorize", request_id)
+        row["status"] = "approved"
+        tx.put("authorize", request_id, row)
+    assert client.call("authorize-use", {"requestId": request_id})["code"] == "invalid-proof"
+    assert len(calls) == 1
+
+
+def test_advent_signing_cannot_be_redirected_to_another_destination(root):
+    from passbook_managed_http import ADVENT_KEY
+    from test_passbook_integrations import operation
+
+    app = Installation(root)
+    request = operation(keys=[ADVENT_KEY], parameters={"method": "POST", "signing": "hiveverse-advent",
+                                                      "body": {"do": "set", "day": 10}})
+    rejected = app.call("authorize-begin", {"publicKey": app.public, "app": "codex", "operation": request})
+    assert not rejected["ok"]
+
+
+def test_advent_transport_signs_door_10_without_sending_the_key(monkeypatch):
+    from hashlib import sha256
+    import hmac
+    import io
+    import passbook_managed_http as http
+
+    secret = "synthetic-advent-token"
+    payload = {"do": "set", "day": 10, "door": {"title": "Camera & Buzz"}}
+    observed = {}
+
+    def open_request(request, timeout):
+        observed.update(url=request.full_url, headers=dict(request.header_items()), data=request.data)
+        response = io.BytesIO(b'{"ok":true}')
+        response.code = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(http.time, "time", lambda: 1796894580)
+    monkeypatch.setattr(http.urllib.request, "build_opener", lambda *args: type("Opener", (), {"open": staticmethod(open_request)})())
+    result = http.proxy({"url": http.ADVENT_DESTINATION, "method": "POST", "signing": "hiveverse-advent",
+                         "body": payload}, {http.ADVENT_KEY: secret})
+    wire = json.loads(observed["data"])
+    assert json.loads(wire["payload"]) == payload
+    assert observed["url"] == http.ADVENT_DESTINATION and "Authorization" not in observed["headers"]
+    assert secret.encode() not in observed["data"]
+    assert wire["sig"] == hmac.new(secret.encode(),
+        f"advent-ops:{wire['at']}:{wire['payload']}".encode(), sha256).hexdigest()
+    assert result["status"] == 200
 
 
 def begin(app):

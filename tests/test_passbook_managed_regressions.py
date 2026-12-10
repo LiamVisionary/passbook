@@ -192,6 +192,24 @@ def test_legacy_spawn_never_receives_an_inherited_managed_value(root, inherited_
     assert result["denied"] == ["MANAGED_ONLY"] and result["missing"] == []
 
 
+def test_managed_refusal_does_not_tell_codex_to_sign_in(root, inherited_managed_main, monkeypatch, capsys):
+    import passbook_cli as cli
+
+    real_ask = broker._ask
+
+    def transport(payload, **kwargs):
+        if payload.get("op") in {"request", "vault", "ping"}:
+            return broker._handle(payload, root)
+        return real_ask(payload, **kwargs)
+
+    monkeypatch.setattr(broker, "_ask", transport)
+    monkeypatch.setenv("HIVE_WORKSPACE", "main")
+    assert cli.main(["check", "MANAGED_ONLY"]) != 0
+    output = capsys.readouterr()
+    assert "use passbook use to open an approval" in output.out.lower()
+    assert "passbook signin" not in output.err
+
+
 def test_legacy_proxy_refuses_inherited_managed_owner_before_network(root, inherited_managed_main, monkeypatch):
     import passbook_grant
     policy = access.read_policy(root)

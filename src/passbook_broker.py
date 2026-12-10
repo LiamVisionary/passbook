@@ -4809,8 +4809,9 @@ def request_through_broker(
         here = passbook.project()
     except Exception:  # noqa: BLE001 — no project is the common case
         here = ""
+    requested = list(keys)
     answer = _ask({
-        "op": "request", "app": app, "keys": list(keys),
+        "op": "request", "app": app, "keys": requested,
         "reason": reason, "workspace": workspace_id or _here(root), "project": here,
         # Proof of birth, not of identity: a process the broker spawned carries
         # the token it was spawned with, and gets answered from that grant's key
@@ -4829,6 +4830,8 @@ def request_through_broker(
     }, root=root, timeout=max(REQUEST_TIMEOUT, _approval_timeout() + 15.0))
     if not answer or not answer.get("ok"):
         return None
+    if answer.get("code") == "managed-connection-required":
+        _OWNER_SAID.update(dict.fromkeys(requested, "managed-connection-required"))
     why = answer.get("why")
     if isinstance(why, dict):
         _OWNER_SAID.update({str(key): str(said) for key, said in why.items()
@@ -4845,7 +4848,7 @@ _OWNER_SAID: dict[str, str] = {}
 
 
 def owner_said(keys: Iterable[str] = ()) -> dict[str, str]:
-    """For each of these keys the owner did not allow: `declined` or `no answer in time`."""
+    """Why a requested key was declined, is pending, or requires a verified connection."""
     wanted = set(keys)
     return {key: said for key, said in _OWNER_SAID.items() if not wanted or key in wanted}
 

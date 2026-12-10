@@ -4741,9 +4741,9 @@ fn dismiss_authorization(id: String) -> Result<(), String> { authorize::dismiss(
 #[tauri::command(async)]
 fn decide_authorization(id: String, decision: String, workspace: String, create_workspace: bool,
                         background: bool, consent: bool, password: String,
-                        same_as: Option<String>) -> Result<Value, String> {
+                        same_as: Option<String>, operation_digest: Option<String>) -> Result<Value, String> {
     authorize::decide(id, decision, workspace, create_workspace, background, consent, password,
-                      same_as.unwrap_or_default())
+                      same_as.unwrap_or_default(), operation_digest)
 }
 
 /// Store a set of keys in one go, and clear the request that asked for them.

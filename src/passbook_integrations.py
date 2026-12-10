@@ -417,6 +417,12 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
     try:
         action = text(envelope.get("action"), limit=32, required=True)
         store = Store(root)
+        if action == "authorize-use":
+            from passbook_managed_authorize import handle as authorize
+            from passbook_managed_use import execute
+            with store.transaction() as tx:
+                result = authorize(action, envelope, root, tx, broker)
+            return execute(result["_execute"], root) if "_execute" in result else result
         with store.transaction() as tx:
             if action in {"authorize-begin", "authorize-inspect", "authorize-decide", "authorize-status", "authorize-cancel"}:
                 import passbook_managed_authorize

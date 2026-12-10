@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from typing import Any
 
 import passbook
@@ -81,5 +82,58 @@ def integration(_args: Any) -> int:
             answer = exchange({"op": "managed", "action": "state"})
     except (OSError, ValueError, TypeError):
         answer = {"ok": False, "error": "The connection request is invalid.", "code": "invalid-request"}
+    print(json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
+    return 0 if answer.get("ok") else 1
+
+
+def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, Any]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from passbook_connect import envelope
+    from passbook_managed_store import b64, installation_id
+    from passbook_signin_ask import open_link
+
+    key = Ed25519PrivateKey.generate()
+    public = b64(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    ident = installation_id(public)
+    answer = exchange(envelope("authorize-begin", {"app": "codex", "publicKey": public, "operation": operation},
+                               key, ident))
+    if not answer.get("ok"):
+        return answer
+    request = answer["request"]
+    request_id = request["id"]
+    if len(request_id) != 32 or any(char not in "0123456789abcdef" for char in request_id):
+        return {"ok": False, "error": "PassBook returned an invalid approval request."}
+    body = {"requestId": request_id}
+    if not open_link(f"passbook://authorize?requestId={request_id}"):
+        exchange(envelope("authorize-cancel", body, key, ident))
+        return {"ok": False, "error": "PassBook could not open its approval window."}
+    print(f"Approve Codex in PassBook. Request code: {request['code']}", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + min(540, max(1, wait_seconds))
+    while time.monotonic() < deadline:
+        answer = exchange(envelope("authorize-status", body, key, ident))
+        if not answer.get("ok"):
+            return answer
+        state = answer["request"]["status"]
+        if state == "approved":
+            return exchange(envelope("authorize-use", body, key, ident))
+        if state != "pending":
+            return {"ok": False, "state": state, "error": "The operation was not approved."}
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    stopped = exchange(envelope("authorize-cancel", body, key, ident))
+    if stopped.get("request", {}).get("status") == "approved":
+        return exchange(envelope("authorize-use", body, key, ident))
+    return {"ok": False, "state": "expired", "error": "The approval window timed out. Ask again to start a new request."}
+
+
+def use(args: Any) -> int:
+    try:
+        raw = sys.stdin.buffer.read(48_001)
+        operation = json.loads(raw) if len(raw) <= 48_000 else None
+        if not isinstance(operation, dict):
+            raise ValueError()
+        answer = authorize_use(operation, args.wait_seconds)
+    except (OSError, ValueError, KeyError, TypeError):
+        answer = {"ok": False, "error": "PassBook could not complete this approval."}
     print(json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
     return 0 if answer.get("ok") else 1

@@ -8,11 +8,12 @@ names are protocol labels, not operating-system code-signing attestations.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 from typing import Any, Mapping
 
 import passbook_managed_store as managed_store
 
-from passbook_managed_store import (ManagedError, _verify_proof, identifier,
+from passbook_managed_store import (ManagedError, _verify_proof, canonical, identifier,
                                    installation_id, now_ms, verified_body)
 
 LIFETIME_MS = 10 * 60 * 1000
@@ -23,8 +24,74 @@ MAX_ATTEMPTS = 5
 def _summary(row):
     from passbook_integrations import stamp
     status = "expired" if row["expiresMs"] <= now_ms() else row["status"]
-    return {"id": row["id"], "status": status, "name": "HivemindOS",
+    return {"id": row["id"], "status": status, "name": "Codex" if row["app"] == "codex" else "HivemindOS",
             "code": row["id"][:8].upper(), "expiresAt": stamp(row["expiresMs"])}
+
+
+def _binding(row, workspace):
+    # This identity has no managed host binding. It can only resume the exact
+    # operation the owner reviewed, never ask for values or approve grants.
+    return {"installationId": row["installationId"], "app": "codex",
+            "name": "Codex", "workspace": workspace}
+
+
+def _operation_digest(operation):
+    return sha256(canonical(operation).encode()).hexdigest()
+
+
+def _approve_operation(row, body, workspace, root, tx, broker):
+    from passbook_integrations import _password_key, record
+    from passbook_managed_use import _policy_denials, _raw
+
+    operation = row["operation"]
+    if body.get("operationDigest") != _operation_digest(operation):
+        raise ManagedError("Review the updated Codex request before approving it.", "invalid-challenge")
+    binding = _binding(row, workspace)
+    keys = operation["keys"]
+    if _policy_denials(root, binding, operation, keys, broker):
+        raise ManagedError("This operation is restricted by your key permissions.", "policy-denied")
+    if any(not _raw(root, workspace).get(key) for key in keys):
+        raise ManagedError("Choose a workspace that contains the requested keys.", "missing-key")
+    dek, _ = _password_key(root, workspace, body.get("password"))
+    if broker._held_dek(workspace)[0] != dek:
+        opened = broker._signin({"workspace": workspace, "password": body["password"], "app": "codex"}, root, None)
+        if not opened.get("ok"):
+            raise ManagedError("This workspace could not be opened.", "locked")
+    row.update(workspace=workspace, status="approved")
+    row["approval"] = managed_store.authority_seal("app-operation", row, dek)
+    record(root, binding, "approve", keys, request_id=row["id"], agent_id="codex", granted=True)
+    tx.put("authorize", row["id"], row)
+    return {"ok": True, "request": _summary(row)}
+
+
+def _use_operation(row, root, tx, broker):
+    from passbook_managed_use import _policy_denials, _values
+
+    status = _summary(row)["status"]
+    if status not in {"approved", "consumed"}:
+        return {"ok": True, "request": _summary(row)}
+    workspace = row.get("workspace")
+    dek = broker._held_dek(workspace)[0]
+    if dek is None or not managed_store.approved("app-operation", row, dek):
+        raise ManagedError("PassBook could not verify the approval for this operation.", "invalid-proof")
+    if status == "consumed":
+        if "result" not in row:
+            raise ManagedError("This operation may have completed. Check before trying again.", "outcome-unknown")
+        return {"ok": True, "request": _summary(row), "result": row["result"]}
+    operation = row["operation"]
+    binding = _binding(row, workspace)
+    keys = operation["keys"]
+    if _policy_denials(root, binding, operation, keys, broker):
+        raise ManagedError("This operation is restricted by your key permissions.", "policy-denied")
+    values = _values(root, workspace, keys, broker)
+    if set(values) != set(keys):
+        raise ManagedError("The approved keys are unavailable in this workspace.", "locked")
+    row["status"] = "consumed"
+    row["approval"] = managed_store.authority_seal("app-operation", row, dek)
+    tx.put("authorize", row["id"], row)
+    return {"_execute": {"requestId": row["id"], "parameters": operation["parameters"],
+                         "values": values, "installationId": row["installationId"],
+                         "binding": binding, "agentId": "codex", "table": "authorize"}}
 
 
 def _request(body, tx):
@@ -41,11 +108,23 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     from passbook_integrations import (_connect, _workspace_rows, text, workspace_path)
     if action == "authorize-begin":
         body = verified_body(envelope)
-        if set(body) != {"publicKey", "app"} or body.get("app") != "hivemindos":
+        existing_app = body.get("app") == "hivemindos" and set(body) == {"publicKey", "app"}
+        codex = body.get("app") == "codex" and set(body) == {"publicKey", "app", "operation"}
+        if not (existing_app or codex):
             raise ManagedError("This app authorization is not supported.")
         public = text(body.get("publicKey"), limit=64, required=True)
         ident = installation_id(public)
         _verify_proof(envelope, tx, {"installationId": ident, "publicKey": public})
+        operation = None
+        if codex:
+            from passbook_managed_use import _normalize
+            args = body["operation"]
+            if not isinstance(args, dict):
+                raise ManagedError("Choose an operation for Codex to use.")
+            operation = _normalize({**args, "agentId": "codex", "agentName": "Codex", "project": ""},
+                                   _binding({"installationId": ident}, ""))
+            # The workspace is chosen in PassBook after the operation is shown.
+            operation.pop("workspace")
         rows = tx.all("authorize")
         for row in rows:
             if row["expiresMs"] <= now_ms():
@@ -54,21 +133,25 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         existing = [row for row in rows if row["installationId"] == ident]
         pending = next((row for row in existing if row["status"] == "pending"), None)
         if pending:
+            if pending.get("operation") != operation:
+                raise ManagedError("Finish or decline the open request before changing it.", "authorization-busy")
             return {"ok": True, "request": _summary(pending)}
         if len(rows) >= MAX_REQUESTS or any(now_ms() - row["createdMs"] < 10_000 for row in existing):
             raise ManagedError("Wait a moment before starting another app authorization.", "authorization-busy")
         row = {"id": identifier(), "status": "pending", "installationId": ident,
-               "publicKey": public, "app": "hivemindos", "createdMs": now_ms(),
+               "publicKey": public, "app": body["app"], "createdMs": now_ms(),
                "expiresMs": now_ms() + LIFETIME_MS, "attempts": 0}
+        if operation is not None:
+            row["operation"] = operation
         tx.put("authorize", row["id"], row)
         return {"ok": True, "request": _summary(row)}
 
-    signed = action in {"authorize-status", "authorize-cancel"}
+    signed = action in {"authorize-status", "authorize-cancel", "authorize-use"}
     body = verified_body(envelope) if signed else envelope.get("body")
     if not isinstance(body, dict):
         raise ManagedError("This app authorization is invalid.")
     allowed = {"requestId"} if action != "authorize-decide" else {
-        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs"}
+        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs", "operationDigest"}
     if set(body) - allowed:
         raise ManagedError("This app authorization contains unsupported information.")
     row = _request(body, tx)
@@ -77,6 +160,10 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     summary = _summary(row)
     if action == "authorize-status":
         return {"ok": True, "request": summary}
+    if action == "authorize-use":
+        if row["app"] != "codex" or not row.get("operation"):
+            raise ManagedError("This authorization is only for connecting an app.")
+        return _use_operation(row, root, tx, broker)
     if action == "authorize-cancel":
         if summary["status"] == "pending":
             row["status"] = "cancelled"
@@ -88,6 +175,13 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         raise ManagedError("This app authorization has already been answered.", "already-resolved")
     if action == "authorize-inspect":
         import passbook_keystore
+        if row["app"] == "codex":
+            operation = row["operation"]
+            workspaces = [item for item in _workspace_rows(root) if item["hasProfile"]]
+            return {"ok": True, "request": summary, "workspaces": workspaces,
+                    "workspace": next((item["id"] for item in workspaces if item["id"] == "main"), None),
+                    "operation": {key: operation[key] for key in ("keys", "operation", "destination", "reason")},
+                    "operationDigest": _operation_digest(operation)}
         # The app may connect several workspaces (managed_store.find_binding), so the window lists the ones it
         # already has and offers the rest; it no longer pins the choice to the one connected first.
         connected = [binding["workspace"] for binding in managed_store.bindings_of(tx, row["installationId"])]
@@ -114,6 +208,10 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     row["retryAt"] = now_ms() + 1000
     tx.put("authorize", row["id"], row)
     try:
+        if row["app"] == "codex":
+            if workspace not in {item["id"] for item in _workspace_rows(root) if item["hasProfile"]}:
+                raise ManagedError("Choose an existing workspace to approve this request.")
+            return _approve_operation(row, body, workspace, root, tx, broker)
         result = _connect({"publicKey": row["publicKey"], "app": row["app"], "name": "HivemindOS",
                            "workspace": workspace, "createWorkspace": body.get("createWorkspace") is True,
                            "background": body["background"], "consent": True, "password": body.get("password"),

@@ -188,6 +188,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     name alone: the question belongs to the command that uses it.
     """
     app = caller("passbook-check", args)
+    import passbook_broker
+    passbook_broker.forget_owner_said()
     held = set(passbook.key_names())
     asks = _would_ask([k for k in args.keys if k in held], app)
     opening = [k for k in args.keys if k in held and k not in asks]
@@ -196,6 +198,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     values = _store_values()
 
     refused = _refusals([k for k in args.keys if k in held and k not in asks], app)
+    refused.update({key: _OWNER_WORDS[reason] for key, reason in passbook_broker.owner_said(args.keys).items()
+                    if reason == "managed-connection-required"})
     missing, locked, sealed_off, unavailable = [], [], [], []
     transport = None
     for key in args.keys:
@@ -225,7 +229,6 @@ def cmd_check(args: argparse.Namespace) -> int:
                 _print_account(key)
         elif key in held:
             if transport is None:
-                import passbook_broker
                 transport = passbook_broker.vault_status()
             if transport.get("status") == "unavailable":
                 unavailable.append(key)
@@ -3380,6 +3383,7 @@ def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, st
 
 
 _OWNER_WORDS = {"declined": "its owner did not allow it",
+                "managed-connection-required": "this workspace requires a verified connection. Use passbook use to open an approval",
                 # Not a no: the request stays open in PassBook (passbook_broker.LATE_SECONDS), and an Allow
                 # given there lets the same command through when it is run again.
                 "no answer in time": "its owner has not answered yet. The request stays open in PassBook for "
@@ -11051,6 +11055,13 @@ def build_parser() -> argparse.ArgumentParser:
         from passbook_managed_cli import integration as serve_integration
         return serve_integration(args)
     integration.set_defaults(func=integration_command)
+
+    use = subs.add_parser("use", help="ask PassBook to approve and perform an HTTPS operation from Codex")
+    use.add_argument("--wait-seconds", type=int, default=180, help="time to wait for approval")
+    def use_command(args):
+        from passbook_managed_cli import use as authorize_key_use
+        return authorize_key_use(args)
+    use.set_defaults(func=use_command)
 
     return parser
 

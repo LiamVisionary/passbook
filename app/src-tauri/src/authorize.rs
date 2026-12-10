@@ -104,7 +104,8 @@ pub fn dismiss(id: &str) -> Result<(), String> {
 }
 
 pub fn decide(id: String, decision: String, workspace: String, create_workspace: bool,
-              background: bool, consent: bool, password: String, same_as: String) -> Result<Value, String> {
+              background: bool, consent: bool, password: String, same_as: String,
+              operation_digest: Option<String>) -> Result<Value, String> {
     let password = Zeroizing::new(password);
     if password.len() > 4096 { return Err("The password is too long.".into()); }
     {
@@ -116,9 +117,10 @@ pub fn decide(id: String, decision: String, workspace: String, create_workspace:
     struct Decision<'a> { request_id: &'a str, decision: &'a str, workspace: &'a str,
         create_workspace: bool, background: bool, consent: bool, password: &'a str,
         // "Use the same password as" this workspace: the password above is that workspace's, checked by opening it.
-        same_as: &'a str }
+        same_as: &'a str, #[serde(skip_serializing_if = "Option::is_none")] operation_digest: Option<&'a str> }
     let result = exchange("authorize-decide", Decision { request_id: &id, decision: &decision,
-        workspace: &workspace, create_workspace, background, consent, password: &password, same_as: same_as.trim() })?;
+        workspace: &workspace, create_workspace, background, consent, password: &password,
+        same_as: same_as.trim(), operation_digest: operation_digest.as_deref() })?;
     // The owner approved this exact ID. A link arriving while the CLI runs is
     // a separate pending request; keep it and never block the UI event thread.
     if let Ok(mut pending) = PENDING.lock() {

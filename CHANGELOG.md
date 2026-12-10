@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.67] — 2026-12-10
+
 - Codex retries a temporary approval-database lock once, and browser sync no
   longer holds that database open while waiting for the network.
 

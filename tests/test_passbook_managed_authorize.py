@@ -113,6 +113,7 @@ def test_advent_transport_signs_door_10_without_sending_the_key(monkeypatch):
     wire = json.loads(observed["data"])
     assert json.loads(wire["payload"]) == payload
     assert observed["url"] == http.ADVENT_DESTINATION and "Authorization" not in observed["headers"]
+    assert observed["headers"]["User-agent"] == "PassBook"
     assert secret.encode() not in observed["data"]
     assert wire["sig"] == hmac.new(secret.encode(),
         f"advent-ops:{wire['at']}:{wire['payload']}".encode(), sha256).hexdigest()

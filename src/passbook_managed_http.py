@@ -44,6 +44,8 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
                              hashlib.sha256).hexdigest()
         payload = {"at": at, "payload": message, "sig": signature}
         response_secrets["ADVENT_SIGNATURE"] = signature
+        # Cloudflare's workers.dev rejects urllib's default client identity.
+        headers["User-Agent"] = "PassBook"
     data = None if payload is None else (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
     if data and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"

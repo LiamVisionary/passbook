@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.66] — 2026-12-10
+
 - PassBook identifies itself when sending approved HiveVerse Advent requests so
   Cloudflare accepts the connection.
 

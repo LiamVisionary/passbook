@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
 import passbook
@@ -26,6 +28,7 @@ SCOPES = {"once", "task", "remember", "all-keys"}
 PENDING_MS = 24 * 60 * 60 * 1000
 TASK_MS = 24 * 60 * 60 * 1000
 CHALLENGE_MS = 2 * 60 * 1000
+_WEB_LINK_CHANGES = Lock()
 
 
 def stamp(value: int | None = None) -> str:
@@ -423,25 +426,27 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
             with store.transaction() as tx:
                 result = authorize(action, envelope, root, tx, broker)
             return execute(result["_execute"], root) if "_execute" in result else result
+        if action in {"web-link-inspect", "web-link-decide", "web-link-list", "web-link-revoke", "web-link-sync"}:
+            import passbook_web_link as web_link
+            body = envelope.get("body") if isinstance(envelope.get("body"), dict) else {}
+            if action == "web-link-inspect":
+                return web_link.inspect(str(body.get("requestId") or ""), str(body.get("relay") or ""), root)
+            if action == "web-link-list":
+                with store.transaction() as tx:
+                    return {"ok": True, "linked": web_link.linked(tx)}
+            # Keep links, revocations and refreshes ordered in the broker while
+            # relay calls run outside the database used by credential approvals.
+            with _WEB_LINK_CHANGES:
+                if action == "web-link-decide":
+                    return web_link.decide(body, root, store)
+                if action == "web-link-sync":
+                    return web_link.sync(root, store, broker._held_dek)
+                with store.transaction() as tx:
+                    return web_link.revoke(str(body.get("did") or ""), tx)
         with store.transaction() as tx:
             if action in {"authorize-begin", "authorize-inspect", "authorize-decide", "authorize-status", "authorize-cancel"}:
                 import passbook_managed_authorize
                 return passbook_managed_authorize.handle(action, envelope, root, tx, broker)
-            if action in {"web-link-inspect", "web-link-decide", "web-link-list", "web-link-revoke", "web-link-sync"}:
-                # A browser on hivemindos.app linking to a workspace (passbook_web_link). Like app
-                # authorization these are the owner's own actions in this window: approving needs the
-                # workspace's password, and syncing only ever re-seals a workspace that is already open.
-                import passbook_web_link as web_link
-                body = envelope.get("body") if isinstance(envelope.get("body"), dict) else {}
-                if action == "web-link-inspect":
-                    return web_link.inspect(str(body.get("requestId") or ""), str(body.get("relay") or ""), root)
-                if action == "web-link-decide":
-                    return web_link.decide(body, root, tx)
-                if action == "web-link-list":
-                    return {"ok": True, "linked": web_link.linked(tx)}
-                if action == "web-link-revoke":
-                    return web_link.revoke(str(body.get("did") or ""), tx)
-                return web_link.sync(root, tx, broker._held_dek)
             if action in {"state", "begin"} and not envelope.get("signature"):
                 return _state(root, tx, None, broker)
             if action == "recovery-pair":
@@ -501,6 +506,13 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
         return passbook_managed_use.execute(result["_execute"], root)
     except ManagedError as exc:
         return {"ok": False, "error": str(exc), "code": exc.code}
+    except sqlite3.OperationalError as exc:
+        # Python 3.9 and 3.10 do not expose SQLite's error name on exceptions.
+        busy = (getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+                or str(exc) in {"database is locked", "database table is locked"})
+        if action == "authorize-begin" and busy:
+            return {"ok": False, "error": "PassBook is busy. Try the approval again.", "code": "storage-busy"}
+        raise
     except (OSError, ValueError, TypeError, KeyError):
         # Payloads may include a submitted password or credential. Exception
         # reprs are not an acceptable error surface.

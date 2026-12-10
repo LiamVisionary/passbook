@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import subprocess
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -242,6 +244,34 @@ def test_concurrent_retry_requests_and_use_share_one_record_and_execution(connec
         results = list(pool.map(lambda _: connected.call("use", body), range(16)))
     assert len(calls) == 1
     assert all(row["requestId"] == requests[0]["request"]["id"] for row in results)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file locks are process-scoped")
+def test_opening_existing_metadata_does_not_drop_another_transactions_lock(root, monkeypatch):
+    store = storage.Store(root)
+    probe = """import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=0.05)
+try:
+    db.execute('BEGIN IMMEDIATE')
+except sqlite3.OperationalError as error:
+    sys.exit(0 if str(error) == 'database is locked' else 2)
+else:
+    db.rollback()
+    sys.exit(1)
+"""
+
+    class InspectedConnection(Exception):
+        pass
+
+    def before_connect(*args, **kwargs):
+        result = subprocess.run([sys.executable, "-c", probe, str(store.path)], timeout=10)
+        assert result.returncode == 0, "a separate process could start writing while the first transaction held its lock"
+        raise InspectedConnection
+
+    with store.transaction():
+        monkeypatch.setattr(sqlite3, "connect", before_connect)
+        with pytest.raises(InspectedConnection), store.transaction():
+            pytest.fail("a second transaction should not be needed to inspect the existing lock")
 
 
 def test_idempotency_key_cannot_change_operation_or_cross_agent_identity(connected):

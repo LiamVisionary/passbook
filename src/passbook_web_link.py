@@ -41,7 +41,7 @@ import passbook
 import passbook_link as link
 import passbook_managed_store as managed_store
 import passbook_vault as vault
-from passbook_managed_store import ManagedError
+from passbook_managed_store import ManagedError, Store
 
 DEFAULT_RELAYS = ("https://hivemindos-passbook-relay.hivemindos.workers.dev",)
 REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
@@ -163,7 +163,7 @@ def _seal(peer: Mapping[str, Any], values: Mapping[str, str], workspace: str, ro
                       days=GRANT_DAYS, root=root, resolve_values=lambda names: {name: values[name] for name in names})
 
 
-def decide(body: Mapping[str, Any], root: Path, tx: Any, *, opener=None) -> dict[str, Any]:
+def decide(body: Mapping[str, Any], root: Path, store: Store, *, opener=None) -> dict[str, Any]:
     """The owner's answer, from the PassBook window (or `passbook link web`)."""
     from passbook_integrations import _password_key, _workspace_rows
     request_id = str(body.get("requestId") or "")
@@ -208,7 +208,8 @@ def decide(body: Mapping[str, Any], root: Path, tx: Any, *, opener=None) -> dict
               "keys": len(values)}
     # Approved here, where the password has just produced the workspace's key (passbook_managed_store).
     record["approval"] = managed_store.authority_seal(KIND, record, dek)
-    tx.put(KIND, peer["did"], record)
+    with store.transaction() as tx:
+        tx.put(KIND, peer["did"], record)
     return {"ok": True, "decision": "allow", "linked": _public(record), "issuerFingerprint": sealed["issuer_fingerprint"]}
 
 
@@ -230,14 +231,17 @@ def revoke(did: str, tx: Any) -> dict[str, Any]:
                                   "rotate at the provider anything that must not."}
 
 
-def sync(root: Path, tx: Any, held_dek: Callable[[str], tuple[bytes | None, str]], *, opener=None) -> dict[str, Any]:
+def sync(root: Path, store: Store, held_dek: Callable[[str], tuple[bytes | None, str]], *, opener=None) -> dict[str, Any]:
     """Re-seal each linked browser's workspace while it is open here, so the browser stays current.
 
     A workspace that is locked on this machine is skipped, not forced open: sync never asks for a
     factor. The browser simply keeps what it last received until the owner opens PassBook again.
     """
     done, skipped, unlinked, unapproved = [], [], [], []
-    for row in tx.all(KIND):
+    updates = []
+    with store.transaction() as tx:
+        rows = tx.all(KIND)
+    for row in rows:
         if row.get("revokedAt"):
             continue
         dek, profile = held_dek(row["workspace"])
@@ -271,15 +275,19 @@ def sync(root: Path, tx: Any, held_dek: Callable[[str], tuple[bytes | None, str]
         if status == 410 or answer.get("unlinked"):
             # The browser was unlinked from HivemindOS: stop sealing to it here too.
             row["revokedAt"] = link._stamp(link._now())
-            tx.put(KIND, row["did"], row)
+            updates.append(row)
             unlinked.append(row["label"])
         elif status == 200:
             row["syncedAt"] = link._stamp(link._now())
             row["keys"] = len(values)
-            tx.put(KIND, row["did"], row)
+            updates.append(row)
             done.append(row["label"])
         else:
             skipped.append(row["label"])
+    if updates:
+        with store.transaction() as tx:
+            for row in updates:
+                tx.put(KIND, row["did"], row)
     return {"ok": True, "synced": done, "skipped": skipped, "unlinked": unlinked, "unapproved": unapproved}
 
 

@@ -14,12 +14,15 @@ import json
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterator, Mapping
 
 FILENAME = "passbook-integrations.sqlite3"
 MAX_CLOCK_SKEW_MS = 120_000
+_CREATE_LOCK = Lock()
 
 
 class ManagedError(ValueError):
@@ -118,10 +121,8 @@ class Store:
     def transaction(self) -> Iterator["Transaction"]:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Refuse symlinks before SQLite gets an opportunity to follow one.
-        if self.path.is_symlink():
+        if not stat.S_ISREG(self._ensure_file().st_mode):
             raise ManagedError("The connection records cannot be opened safely.", "storage-unavailable")
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
         os.chmod(self.path, 0o600)
         conn = sqlite3.connect(str(self.path), timeout=20, isolation_level=None)
         try:
@@ -138,6 +139,18 @@ class Store:
             raise
         finally:
             conn.close()
+
+    def _ensure_file(self) -> os.stat_result:
+        # Closing a separate descriptor on an existing SQLite file can drop
+        # locks held by another thread on POSIX. Only SQLite opens it after creation.
+        with _CREATE_LOCK:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
+            return self.path.lstat()
 
 
 class Transaction:

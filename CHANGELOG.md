@@ -4,6 +4,9 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- Codex retries a temporary approval-database lock once, and browser sync no
+  longer holds that database open while waiting for the network.
+
 ## [1.10.66] — 2026-12-10
 
 - PassBook identifies itself when sending approved HiveVerse Advent requests so

@@ -6,14 +6,18 @@ opened by the real `accept`, and the relay is an in-memory stand-in for the Hive
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 
 import pytest
 
-from test_passbook_integrations import PASSWORD, SECRET, connected, root  # noqa: F401
+from test_passbook_integrations import Installation, PASSWORD, SECRET, connected, operation, root  # noqa: F401
 import passbook_broker as broker
 import passbook_integrations as managed
 import passbook_link as link
+import passbook_managed_cli as cli
+import passbook_signin_ask
 import passbook_web_link as web_link
 
 RELAY = web_link.DEFAULT_RELAYS[0]
@@ -118,6 +122,46 @@ def test_sync_keeps_a_linked_browser_current_skips_a_locked_workspace_and_stops_
     assert row["revokedAt"], "unlinking from HivemindOS stops sealing here too"
     relay.devices.clear()
     assert owner(root, "web-link-sync")["synced"] == [] and relay.devices == {}
+
+
+def test_first_codex_approval_opens_while_the_browser_relay_is_busy(root, connected, browser, relay, monkeypatch):
+    linked = owner(root, "web-link-decide", requestId=REQUEST_ID, relay=RELAY, decision="allow",
+                   workspace="hivemindos", code=browser["pairing"]["fingerprint"], password=PASSWORD)
+    assert linked["ok"], linked
+    # Keep the on-disk records across a restart, with no pending approval in memory.
+    broker._forget_dek()
+    assert broker._signin({"workspace": "hivemindos", "password": PASSWORD}, root, None)["ok"]
+    waiting, finish = Event(), Event()
+
+    def slow_relay(method, url, body=None, **kwargs):
+        assert "/api/passbook/devices/" in url
+        waiting.set()
+        assert finish.wait(10), "the test never released the relay"
+        return relay(method, url, body, **kwargs)
+
+    monkeypatch.setattr(web_link, "_http", slow_relay)
+    monkeypatch.setattr(cli, "exchange", Installation(root).transport)
+    opened_requests = []
+
+    def open_window(url):
+        request_id = url.removeprefix("passbook://authorize?requestId=")
+        ready = owner(root, "authorize-inspect", requestId=request_id)
+        assert ready["ok"] and ready["request"]["status"] == "pending"
+        opened_requests.append(request_id)
+        assert owner(root, "authorize-decide", requestId=request_id, decision="deny")["ok"]
+        return True
+
+    monkeypatch.setattr(passbook_signin_ask, "open_link", open_window)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refreshing = pool.submit(owner, root, "web-link-sync")
+        try:
+            assert waiting.wait(5)
+            approval = pool.submit(cli.authorize_use, operation(), 5)
+            assert approval.result(timeout=2)["state"] == "denied"
+            assert len(opened_requests) == 1 and not refreshing.done()
+        finally:
+            finish.set()
+    assert refreshing.result()["synced"] == ["Chrome on Mac"]
 
 
 def test_decline_sends_a_refusal_and_foreign_relays_are_never_contacted(root, connected, browser, relay):

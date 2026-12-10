@@ -2,11 +2,54 @@
 import json
 import importlib.util
 from pathlib import Path
+import sqlite3
 import pytest
 
 from test_passbook_integrations import Installation, PASSWORD, calls, root  # noqa: F401
 import passbook_managed_authorize as authorize
 import passbook_managed_store as storage
+
+
+def test_first_codex_request_retries_a_busy_database_without_a_second_prompt(root, monkeypatch, calls):
+    import passbook_managed_cli as cli
+    import passbook_signin_ask
+    from test_passbook_integrations import operation
+
+    host = Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"API_KEY": "synthetic-test-key"}})["ok"]
+    transaction = storage.Store.transaction
+    attempts, windows = [], []
+
+    def exchange(envelope):
+        if envelope["action"] == "authorize-begin":
+            attempts.append(envelope)
+        return host.transport(envelope)
+
+    def busy_once(store):
+        if len(attempts) == 1 and not windows:
+            raise sqlite3.OperationalError("database is locked")
+        return transaction(store)
+
+    def open_window(url):
+        windows.append(url)
+        request_id = url.removeprefix("passbook://authorize?requestId=")
+        review = owner(host, "authorize-inspect", request_id)
+        assert approve(host, request_id, operationDigest=review["operationDigest"])["ok"]
+        return True
+
+    monkeypatch.setattr(storage.Store, "transaction", busy_once)
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(passbook_signin_ask, "open_link", open_window)
+
+    assert cli.authorize_use(operation(), 5)["result"]["status"] == 200
+    first, second = attempts
+    assert first["installationId"] == second["installationId"]
+    assert first["bodyJson"] == second["bodyJson"] and first["nonce"] != second["nonce"]
+    assert len(windows) == len(calls) == 1
+    with storage.Store(root).transaction() as tx:
+        [request] = tx.all("authorize")
+        assert request["status"] == "consumed"
 
 
 def test_codex_opens_owner_review_and_resumes_door_10_once(root, monkeypatch, calls):

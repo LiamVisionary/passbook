@@ -96,8 +96,12 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     key = Ed25519PrivateKey.generate()
     public = b64(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = installation_id(public)
-    answer = exchange(envelope("authorize-begin", {"app": "codex", "publicKey": public, "operation": operation},
-                               key, ident))
+    requested = {"app": "codex", "publicKey": public, "operation": operation}
+    answer = exchange(envelope("authorize-begin", requested, key, ident))
+    if answer.get("code") == "storage-busy":
+        # Keep the installation and operation so a retry can recover the same
+        # pending approval. Only the proof of this attempt needs a fresh nonce.
+        answer = exchange(envelope("authorize-begin", requested, key, ident))
     if not answer.get("ok"):
         return answer
     request = answer["request"]

@@ -4,6 +4,9 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- Approved Codex requests continue through temporary database contention while
+  waiting for approval, starting the operation, or saving its result.
+
 ## [1.10.68] — 2026-12-11
 
 - `passbook use` names the agent that asked instead of calling every caller

@@ -420,11 +420,18 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
     try:
         action = text(envelope.get("action"), limit=32, required=True)
         store = Store(root)
-        if action == "authorize-use":
+        if action in {"authorize-begin", "authorize-status", "authorize-cancel", "authorize-use"}:
             from passbook_managed_authorize import handle as authorize
             from passbook_managed_use import execute
-            with store.transaction() as tx:
-                result = authorize(action, envelope, root, tx, broker)
+            try:
+                with store.transaction() as tx:
+                    result = authorize(action, envelope, root, tx, broker)
+            except sqlite3.OperationalError as exc:
+                if not managed_store.is_busy(exc):
+                    raise
+                return {"ok": False, "error": "PassBook is busy. Try again in a moment.", "code": "storage-busy"}
+            # A storage error after dispatch must never ask the client to send
+            # the operation again. Only the transaction above is retryable here.
             return execute(result["_execute"], root) if "_execute" in result else result
         if action in {"web-link-inspect", "web-link-decide", "web-link-list", "web-link-revoke", "web-link-sync"}:
             import passbook_web_link as web_link
@@ -444,7 +451,7 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
                 with store.transaction() as tx:
                     return web_link.revoke(str(body.get("did") or ""), tx)
         with store.transaction() as tx:
-            if action in {"authorize-begin", "authorize-inspect", "authorize-decide", "authorize-status", "authorize-cancel"}:
+            if action in {"authorize-inspect", "authorize-decide"}:
                 import passbook_managed_authorize
                 return passbook_managed_authorize.handle(action, envelope, root, tx, broker)
             if action in {"state", "begin"} and not envelope.get("signature"):
@@ -506,13 +513,6 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
         return passbook_managed_use.execute(result["_execute"], root)
     except ManagedError as exc:
         return {"ok": False, "error": str(exc), "code": exc.code}
-    except sqlite3.OperationalError as exc:
-        # Python 3.9 and 3.10 do not expose SQLite's error name on exceptions.
-        busy = (getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
-                or str(exc) in {"database is locked", "database table is locked"})
-        if action == "authorize-begin" and busy:
-            return {"ok": False, "error": "PassBook is busy. Try the approval again.", "code": "storage-busy"}
-        raise
     except (OSError, ValueError, TypeError, KeyError):
         # Payloads may include a submitted password or credential. Exception
         # reprs are not an acceptable error surface.

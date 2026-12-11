@@ -26,10 +26,10 @@ def test_first_codex_request_retries_a_busy_database_without_a_second_prompt(roo
             attempts.append(envelope)
         return host.transport(envelope)
 
-    def busy_once(store):
+    def busy_once(store, **options):
         if len(attempts) == 1 and not windows:
             raise sqlite3.OperationalError("database is locked")
-        return transaction(store)
+        return transaction(store, **options)
 
     def open_window(url):
         windows.append(url)
@@ -50,6 +50,55 @@ def test_first_codex_request_retries_a_busy_database_without_a_second_prompt(roo
     with storage.Store(root).transaction() as tx:
         [request] = tx.all("authorize")
         assert request["status"] == "consumed"
+
+
+@pytest.mark.parametrize("blocked_action", ["authorize-status", "authorize-use", "save-result"])
+def test_approved_codex_request_completes_once_after_database_contention(root, monkeypatch, calls, blocked_action):
+    import passbook_managed_cli as cli
+    import passbook_signin_ask
+    from test_passbook_integrations import operation
+
+    host = Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"API_KEY": "synthetic-test-key"}})["ok"]
+    transaction = storage.Store.transaction
+    attempts, windows = [], []
+    blocked = False
+
+    def exchange(envelope):
+        attempts.append(envelope)
+        return host.transport(envelope)
+
+    def busy_once(store, **options):
+        nonlocal blocked
+        if windows and not blocked:
+            action = "save-result" if calls else attempts[-1]["action"]
+            if action == blocked_action:
+                blocked = True
+                raise sqlite3.OperationalError("database is locked")
+        return transaction(store, **options)
+
+    def open_window(url):
+        request_id = url.removeprefix("passbook://authorize?requestId=")
+        review = owner(host, "authorize-inspect", request_id)
+        assert approve(host, request_id, operationDigest=review["operationDigest"])["ok"]
+        assert calls == []
+        windows.append(request_id)
+        return True
+
+    monkeypatch.setattr(storage.Store, "transaction", busy_once)
+    monkeypatch.setattr(cli, "exchange", exchange)
+    monkeypatch.setattr(passbook_signin_ask, "open_link", open_window)
+
+    result = cli.authorize_use(operation(), 5)
+    assert blocked and result["result"]["status"] == 200
+    assert len(windows) == len(calls) == 1
+    assert len({attempt["installationId"] for attempt in attempts}) == 1
+    assert len({attempt["nonce"] for attempt in attempts}) == len(attempts)
+    assert {json.loads(attempt["bodyJson"])["requestId"] for attempt in attempts[1:]} == {windows[0]}
+    with storage.Store(root).transaction() as tx:
+        [request] = tx.all("authorize")
+        assert request["status"] == "consumed" and request["result"] == result["result"]
 
 
 def test_codex_opens_owner_review_and_resumes_door_10_once(root, monkeypatch, calls):

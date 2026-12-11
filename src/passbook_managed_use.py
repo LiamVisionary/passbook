@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
@@ -13,7 +14,7 @@ import passbook
 import passbook_access as access
 import passbook_grant as grant_tools
 import passbook_vault as vault
-from passbook_managed_store import ManagedError, Store, Transaction, canonical, identifier, now_ms
+from passbook_managed_store import ManagedError, Store, Transaction, canonical, identifier, is_busy, now_ms
 from passbook_integrations import (_password_key, _public_request, _ready, env_for, require_request,
                                    stamp, text, workspace_path, record, PENDING_MS)
 
@@ -392,10 +393,19 @@ def execute(plan: Mapping[str, Any], root: Path) -> dict[str, Any]:
     record(root, plan["binding"], "use", sorted(plan["values"]),
            request_id=plan["requestId"], agent_id=plan["agentId"])
     result = proxy(plan["parameters"], plan["values"])
-    with Store(root).transaction() as tx:
-        table = plan.get("table", "request")
-        row = tx.get(table, plan["requestId"])
-        if row and row["installationId"] == plan["installationId"]:
-            row["result"] = result
-            tx.put(table, row["id"], row)
+    table = plan.get("table", "request")
+    authorization = table == "authorize"
+    for retried in (False, True):
+        try:
+            with Store(root).transaction(timeout=5 if authorization else 20) as tx:
+                row = tx.get(table, plan["requestId"])
+                if row and row["installationId"] == plan["installationId"]:
+                    row["result"] = result
+                    tx.put(table, row["id"], row)
+            break
+        except sqlite3.OperationalError as exc:
+            if not authorization or not is_busy(exc):
+                raise
+            if retried:
+                raise ManagedError("The request ran, but PassBook could not save the result.", "result-unavailable") from None
     return {"ok": True, "state": "ready", "requestId": plan["requestId"], "result": result}

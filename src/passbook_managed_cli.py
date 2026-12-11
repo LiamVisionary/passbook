@@ -30,7 +30,10 @@ def exchange(envelope: dict[str, Any], *, install_service: bool = True) -> dict[
                 "code": "broker-update-required"}
     # Recovery performs password derivation and HTTPS may take up to 30 seconds.
     # The two-second availability probe is not a deadline for completed work.
-    answer = broker._ask(envelope, root=root, timeout=35) or {
+    # Resuming an approval can spend up to 20 seconds reserving the operation,
+    # 30 seconds on HTTPS and 10 seconds saving the result.
+    timeout = 65 if envelope.get("action") == "authorize-use" else 35
+    answer = broker._ask(envelope, root=root, timeout=timeout) or {
         "ok": False, "error": "Your key connection stopped responding. Please try again.", "code": "broker-unavailable"}
     if envelope.get("action") in {"connect", "authorize-decide"} and answer.get("ok") and (answer.get("binding") or {}).get("background"):
         from passbook_managed_service import install_managed_service
@@ -103,12 +106,14 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     runtime = access.agent_runtime()
     if runtime:
         operation = {**operation, "agentName": runtime}
-    requested = {"app": "codex", "publicKey": public, "operation": operation}
-    answer = exchange(envelope("authorize-begin", requested, key, ident))
-    if answer.get("code") == "storage-busy":
-        # Keep the installation and operation so a retry can recover the same
-        # pending approval. Only the proof of this attempt needs a fresh nonce.
-        answer = exchange(envelope("authorize-begin", requested, key, ident))
+    def send(action: str, body: dict[str, Any]) -> dict[str, Any]:
+        answer = exchange(envelope(action, body, key, ident))
+        if answer.get("code") == "storage-busy":
+            # Keep the original identity and request. Only the nonce changes.
+            answer = exchange(envelope(action, body, key, ident))
+        return answer
+
+    answer = send("authorize-begin", {"app": "codex", "publicKey": public, "operation": operation})
     if not answer.get("ok"):
         return answer
     request = answer["request"]
@@ -117,24 +122,28 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
         return {"ok": False, "error": "PassBook returned an invalid approval request."}
     body = {"requestId": request_id}
     if not open_link(f"passbook://authorize?requestId={request_id}"):
-        exchange(envelope("authorize-cancel", body, key, ident))
+        send("authorize-cancel", body)
         return {"ok": False, "error": "PassBook could not open its approval window."}
     print(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. Request code: {request['code']}",
           file=sys.stderr, flush=True)
     deadline = time.monotonic() + min(540, max(1, wait_seconds))
     while time.monotonic() < deadline:
-        answer = exchange(envelope("authorize-status", body, key, ident))
+        answer = send("authorize-status", body)
+        if answer.get("code") == "storage-busy":
+            continue
         if not answer.get("ok"):
             return answer
         state = answer["request"]["status"]
         if state == "approved":
-            return exchange(envelope("authorize-use", body, key, ident))
+            return send("authorize-use", body)
         if state != "pending":
             return {"ok": False, "state": state, "error": "The operation was not approved."}
         time.sleep(min(1, max(0, deadline - time.monotonic())))
-    stopped = exchange(envelope("authorize-cancel", body, key, ident))
+    stopped = send("authorize-cancel", body)
     if stopped.get("request", {}).get("status") == "approved":
-        return exchange(envelope("authorize-use", body, key, ident))
+        return send("authorize-use", body)
+    if not stopped.get("ok"):
+        return stopped
     return {"ok": False, "state": "expired", "error": "The approval window timed out. Ask again to start a new request."}
 
 

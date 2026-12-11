@@ -31,6 +31,12 @@ class ManagedError(ValueError):
         self.code = code
 
 
+def is_busy(error: sqlite3.OperationalError) -> bool:
+    # Python 3.9 and 3.10 do not expose SQLite's error name on exceptions.
+    return (getattr(error, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+            or str(error) in {"database is locked", "database table is locked"})
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -118,15 +124,14 @@ class Store:
         self.path = self.root / FILENAME
 
     @contextlib.contextmanager
-    def transaction(self) -> Iterator["Transaction"]:
+    def transaction(self, *, timeout: float = 20) -> Iterator["Transaction"]:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Refuse symlinks before SQLite gets an opportunity to follow one.
         if not stat.S_ISREG(self._ensure_file().st_mode):
             raise ManagedError("The connection records cannot be opened safely.", "storage-unavailable")
         os.chmod(self.path, 0o600)
-        conn = sqlite3.connect(str(self.path), timeout=20, isolation_level=None)
+        conn = sqlite3.connect(str(self.path), timeout=timeout, isolation_level=None)
         try:
-            conn.execute("PRAGMA busy_timeout=20000")
             conn.execute("PRAGMA journal_mode=DELETE")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("BEGIN IMMEDIATE")

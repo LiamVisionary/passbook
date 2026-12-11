@@ -4,6 +4,41 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### `passbook use` is asked about on the request card, not in a password window
+
+Liam, 2026-12-11, of the window `passbook use` opened since 1.10.64: "it seems to be all duplicate of our other
+approval request. But made worse. It doesn't have passkey. It doesn't have the fingerprints ... I need to be able to
+approve the agent using whatever it's trying to use for the 1 week, 1 day, whatever ... I don't want to get 5 of these
+requests for 5 things he needs to do in Cloudflare", and: "I'm not even getting notifications for this."
+
+A workspace connected to an app refuses `passbook run` and the MCP tools, so an agent working outside that app could
+only use `passbook use`, and that had an approval of its own: the vault password, one request at a time, no span, no
+notification, nothing in HivemindOS's notch or on a phone.
+
+- A `passbook use` request goes on the same queue as every other use of a key. It is the same card, with **Just
+  once**, **1 hour**, **1 week**, **1 month** and **Until I end it**, Touch ID where the window asks for it, a
+  notification, and it reaches HivemindOS and a linked phone.
+- A yes for a span covers that agent's next requests for the same keys: they run without asking (about half a second
+  each, measured). A second request for the same keys while one is open joins it instead of making another card.
+- A key's first trip to a site is its own question, once, as it already is for a proxied request, and the yes is kept
+  for that key and site.
+- A request nobody answered in time stays answerable for 30 minutes, marked as stopped, and a yes given then lets the
+  agent's next try through. The command says so instead of "expired".
+- A locked vault asks for a sign-in first, in PassBook, and then asks the question.
+- What a yes means changed with this, on purpose: it is "this agent may use these keys", once or for the span, where
+  the password window approved one exact request. Where a key may be sent is still limited to the sites its owner
+  allowed.
+- Not loosened: a rule that says "always" does not answer for `passbook use`, only its owner's own answer does; an
+  approval is still sealed with the key the service holds, so a record edited on disk is not one; a name PassBook
+  cannot prove is kept apart from the real agent's permission; a program that gives no name is allowed once at a time.
+- "Answer everything without asking, for a while" on the Permissions page covers these requests too, for as long as
+  it is on.
+- Many requests under one yes no longer run into "Wait a moment before starting another app authorization": a request
+  that has been answered stops counting two minutes later instead of ten.
+- The password window is still what a command line or a background service from before this update opens.
+- When several requests are waiting, the focused card sits on a stack, says "Request 2 of 5", has previous and next,
+  and after an answer shows the next one instead of closing. One that is no longer open offers **Next request**.
+
 - Approved Codex requests continue through temporary database contention while
   waiting for approval, starting the operation, or saving its result.
 

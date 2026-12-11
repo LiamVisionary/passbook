@@ -1395,7 +1395,11 @@ on a Mac with no Touch ID, it opens in PassBook's window instead.
 **In the agent's own chat.** The chat that asked can show the question itself,
 so you answer where you are working:
 
-- **Codex with a managed workspace** can open PassBook directly when it needs a key. PassBook shows the key, purpose, destination, and a matching request code. Choose a workspace and approve once to let that exact request continue. The key stays in PassBook while it makes the request.
+- **An agent in a workspace connected to an app** asks with `passbook use`, and PassBook makes the request
+  itself, so the key never reaches the agent. You are asked on the same request card as for any other use
+  of a key: who is asking, the key, what it is for and the site it goes to, and how long your yes stands.
+  A yes for a week covers that agent's next requests for the key, so five things done with one key are one
+  question. A locked vault asks you to sign in first, in PassBook.
 - **Claude Code** asks with its own question card: "🔑 Let Claude Code use
   KEY? For: …", with **Allow once**, **1 hour**, **1 week** and **Don't
   allow** (and Other, where you can type "a day"). PassBook's hook (added by

@@ -1155,6 +1155,25 @@
     box-shadow: 0 22px 60px rgba(0,0,0,.16);
     transition: transform .42s cubic-bezier(.4,0,.2,1), opacity .36s ease;
   }
+  /* Several requests waiting: the card sits on the ones behind it, up to two of them showing, and says which
+     of them it is (Liam, 2026-12-11: "visually showed a stack ... request 2 of 5"). */
+  #req .rstack { position: relative; width: min(500px, 100%); }
+  #req .rstack .rcard { position: relative; z-index: 2; width: 100%; }
+  #req .rstack::before, #req .rstack::after {
+    content: ""; position: absolute; inset: 0; border-radius: 16px; pointer-events: none; opacity: 0;
+    background: var(--card); border: 1px solid var(--line2); box-shadow: 0 8px 22px rgba(0,0,0,.10);
+    transform-origin: 50% 100%; transition: opacity .3s ease, transform .3s cubic-bezier(.4,0,.2,1);
+  }
+  #req .rstack[data-behind="1"]::before, #req .rstack[data-behind="2"]::before { opacity: 1; z-index: 1; transform: translateY(11px) scale(.955); }
+  #req .rstack[data-behind="2"]::after { opacity: 1; z-index: 0; transform: translateY(22px) scale(.91); }
+  #req.leaving .rstack::before, #req.leaving .rstack::after { opacity: 0; }
+  #req .rcount { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: -6px 0 -4px;
+                 font-size: 12px; font-weight: 600; color: var(--ink3); font-variant-numeric: tabular-nums; }
+  #req .rnav { display: flex; gap: 4px; }
+  #req .rnav button { width: 26px; height: 24px; display: grid; place-items: center; padding: 0; border-radius: 7px;
+                      border: 1px solid var(--line2); background: var(--card); color: var(--ink2); cursor: default; }
+  #req .rnav button:disabled { opacity: .4; }
+  #req .rnav button[data-rstep="-1"] svg { transform: rotate(180deg); }
   /* Only when it first appears: the card is rebuilt on every choice and every poll. */
   #req .rcard.entering { animation: reqIn .32s cubic-bezier(.2,.8,.2,1); }
   @keyframes reqIn { from { transform: translateY(14px) scale(.97); opacity: 0; } to { transform: none; opacity: 1; } }
@@ -1286,7 +1305,7 @@
     .donemark path { stroke-dashoffset: 0; }
   }
   @media (prefers-reduced-motion: reduce) {
-    #req, #req .rcard, #req .rcard.entering { transition: none; animation: none; }
+    #req, #req .rcard, #req .rcard.entering, #req .rstack::before, #req .rstack::after { transition: none; animation: none; }
     #req.leaving .rcard { transform: none; }
   }
   .awrap { width: min(520px, 100%); display: grid; gap: 18px; }
@@ -2196,7 +2215,7 @@ Use the copy button to put it on the clipboard."
     if (!focusReq.id) return;
     if (focusReq.done) {
       reqLayer.hidden = false;
-      reqLayer.innerHTML = `<section class="rcard" role="status">${doneHtml(focusReq.done.words, focusReq.done.approve)}</section>`;
+      reqLayer.innerHTML = `<div class="rstack" data-behind="${Math.min(2, focusReq.done.behind || 0)}"><section class="rcard" role="status">${doneHtml(focusReq.done.words, focusReq.done.approve)}</section></div>`;
       return;
     }
     const waiting = state?.broker?.pending || [];
@@ -2218,6 +2237,11 @@ Use the copy button to put it on the clipboard."
          || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`));
     const reason = plainReason(shown.reason);
     const others = waiting.filter((each) => each.id !== shown.id).length;
+    // Which of the waiting requests this is. One that is no longer open keeps the place it had.
+    const at = p ? waiting.indexOf(p) : Math.min(focusReq.at ?? 0, waiting.length);
+    focusReq.at = at;
+    const total = waiting.length + (p ? 0 : 1);
+    const step = (by) => waiting[(p ? at : at - (by > 0 ? 1 : 0)) + by];
     let until = "";
     const asked = Date.parse(shown.asked || "");
     if (asked && shown.wait) until = new Date(asked + shown.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
@@ -2229,14 +2253,19 @@ Use the copy button to put it on the clipboard."
     const typed = heldTyping(reqLayer);
     reqLayer.hidden = false;
     reqLayer.innerHTML = `
+      <div class="rstack" data-behind="${Math.min(2, others)}">
       <section class="rcard${focusReq.fresh ? " entering" : ""}" role="dialog" aria-modal="true" aria-label="${esc(askerOf(shown) || "A program")} ${esc(doing)}">
+        ${total > 1 ? `<div class="rcount"><span>Request ${at + 1} of ${total}</span>
+          <span class="rnav"><button data-rstep="-1" aria-label="Previous request" ${focusReq.busy || !step(-1) ? "disabled" : ""}>${icon("chevron", "tinyicon")}</button>
+            <button data-rstep="1" aria-label="Next request" ${focusReq.busy || !step(1) ? "disabled" : ""}>${icon("chevron", "tinyicon")}</button></span></div>` : ""}
         ${requestWho(shown)}
         ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer open: it was answered somewhere else, or half an hour passed after its agent stopped waiting. It asks again if it still needs the key.</p>` : ""}
         ${!focusReq.gone ? stoppedLine(shown) : ""}
         ${requestWhy(shown)}
         ${requestFacts(shown, { until: !focusReq.gone })}
         ${requestWide(shown, "f", { gone: focusReq.gone })}
-        ${focusReq.gone ? `<div class="go"><button class="yes" data-rclose="1">Close</button></div>` : `
+        ${focusReq.gone ? `<div class="go">${others ? `<button data-rclose="1">Close</button><button class="yes" data-rnextopen="1">Next request</button>`
+                                                   : `<button class="yes" data-rclose="1">Close</button>`}</div>` : `
           ${choices.length ? `<div class="span"><span>Allow</span>
             <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
               `<button data-rspan="${esc(c.for)}" aria-pressed="${c.for === span}" ${focusReq.busy ? "disabled" : ""}>${esc(c.label)}</button>`).join("")}</div></div>` : ""}
@@ -2245,15 +2274,18 @@ Use the copy button to put it on the clipboard."
             <button class="yes" data-rok="1" ${focusReq.busy || (wide && !wideAck[shown.id]) ? "disabled" : ""}>${focusReq.busy ? "\u2026" : esc(allowWords)}</button>
           </div>`}
         ${focusReq.error ? `<p class="rerr">${esc(focusReq.error)}</p>` : ""}
-        <div class="rfoot"><span>${others ? `${others} other request${others === 1 ? " is" : "s are"} waiting` : ""}</span>
+        <div class="rfoot"><span></span>
           <button data-rall="1">${others ? "See all requests" : "See all permissions"}</button></div>
-      </section>`;
+      </section></div>`;
     focusReq.fresh = false;
     restoreTyping(typed);
     wireKeyLists(reqLayer, paintFocusedRequest);
     wireWide(reqLayer);
     reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
     reqLayer.querySelectorAll("[data-rall],[data-rclose]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
+    const focusOn = (next) => { if (next) openFocusedRequest(next.id, next.touch_id || ""); };
+    reqLayer.querySelectorAll("[data-rstep]").forEach((b) => b.onclick = () => focusOn(step(Number(b.dataset.rstep))));
+    reqLayer.querySelectorAll("[data-rnextopen]").forEach((b) => b.onclick = () => focusOn(waiting[Math.min(at, waiting.length - 1)]));
     const answer = async (approve) => {
       const asking = askingWords(shown, span, label);
       const proving = approve && wide;
@@ -2273,13 +2305,20 @@ Use the copy button to put it on the clipboard."
         focusReq.busy = false;
         const words = answerWords(shown, approve, approve ? span : "");
         words.line += settledAlong(shown, approve ? span : "", before, next);
-        focusReq.done = { approve, words };
+        const rest = next?.broker?.pending || [];
+        focusReq.done = { approve, words, behind: rest.length };
         paintFocusedRequest();
         await pause(1150);
         state = next; notice = "";
         paint();
-        closeFocusedRequest(true);
-        await pause(460);
+        // More are waiting: the next one takes this one's place, so a stack is answered in one go.
+        const following = rest[Math.min(at, rest.length - 1)];
+        if (following) {
+          openFocusedRequest(following.id, following.touch_id || "");
+        } else {
+          closeFocusedRequest(true);
+          await pause(460);
+        }
       } catch (e) {
         focusReq.busy = false; focusReq.error = said(e);
         if (String(focusReq.error).startsWith(WIDE_NEEDS_PASSWORD)) widePassword[shown.id] = true;

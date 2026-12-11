@@ -432,6 +432,11 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
                 return {"ok": False, "error": "PassBook is busy. Try again in a moment.", "code": "storage-busy"}
             # A storage error after dispatch must never ask the client to send
             # the operation again. Only the transaction above is retryable here.
+            if "_review" in result:
+                # Asked on the request card, once the record above is saved: asking wakes the
+                # window and may take seconds, which the database must not be held for.
+                review = result.pop("_review")
+                return broker.review_operation(review, result, root, envelope.get("_caller"))
             return execute(result["_execute"], root) if "_execute" in result else result
         if action in {"web-link-inspect", "web-link-decide", "web-link-list", "web-link-revoke", "web-link-sync"}:
             import passbook_web_link as web_link

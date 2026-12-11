@@ -89,6 +89,17 @@ def integration(_args: Any) -> int:
     return 0 if answer.get("ok") else 1
 
 
+LATE_WORDS = ("Its owner has not answered yet. The request stays open in PassBook for 30 minutes: tell them, "
+              "and run the same command again once they allow it.")
+
+
+def _request_cards() -> bool:
+    """Whether the running service asks about `passbook use` on the request card (passbook_broker
+    `review_operation`). One started before that update answers in the password window instead."""
+    features = broker._ask({"op": "ping"}, root=passbook.root()) or {}
+    return features.get("operation_requests") == 1
+
+
 def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, Any]:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -113,7 +124,20 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
             answer = exchange(envelope(action, body, key, ident))
         return answer
 
-    answer = send("authorize-begin", {"app": "codex", "publicKey": public, "operation": operation})
+    # Asked on the request card, like every other use of a key: how long the yes stands, Touch ID, a
+    # notification, and a standing yes that covers the next request (Liam, 2026-12-11). The window that took the
+    # vault password is opened only for a service from before that.
+    cards = _request_cards()
+    begin: dict[str, Any] = {"app": "codex", "publicKey": public, "operation": operation}
+    if cards:
+        try:
+            here = passbook.workspace() or ""
+        except Exception:  # noqa: BLE001 - no workspace chosen is the common case
+            here = ""
+        # Where to look for the keys first. The service picks a workspace that holds them; this decides nothing.
+        begin = {**begin, "operation": {**operation, "workspace": here} if here else operation, "surface": "requests"}
+    deadline = time.monotonic() + min(540, max(1, wait_seconds))
+    answer = send("authorize-begin", begin)
     if not answer.get("ok"):
         return answer
     request = answer["request"]
@@ -121,12 +145,31 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     if len(request_id) != 32 or any(char not in "0123456789abcdef" for char in request_id):
         return {"ok": False, "error": "PassBook returned an invalid approval request."}
     body = {"requestId": request_id}
-    if not open_link(f"passbook://authorize?requestId={request_id}"):
-        send("authorize-cancel", body)
-        return {"ok": False, "error": "PassBook could not open its approval window."}
-    print(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. Request code: {request['code']}",
-          file=sys.stderr, flush=True)
-    deadline = time.monotonic() + min(540, max(1, wait_seconds))
+    if answer.get("review") == "signin":
+        # The vault is locked: its owner signs in, in PassBook (Touch ID or the password), and then is asked.
+        from passbook_signin_ask import ask as ask_signin
+        print("PassBook is locked. Asking its owner to sign in, in PassBook.", file=sys.stderr, flush=True)
+        opened = ask_signin(workspace=str(answer.get("workspace") or ""),
+                            reason=str(operation.get("reason") or operation.get("operation") or "use a key")[:200],
+                            wait=max(1.0, deadline - time.monotonic()))
+        if opened.get("ok"):
+            answer = send("authorize-begin", begin)
+            if not answer.get("ok"):
+                return answer
+        if answer.get("review") == "signin":
+            send("authorize-cancel", body)
+            return {"ok": False, "state": "locked",
+                    "error": str(opened.get("error") or "PassBook is locked. Its owner signs in, then ask again.")}
+    if answer.get("review") == "requests":
+        print(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
+              "They answer in PassBook, in HivemindOS or on their phone.", file=sys.stderr, flush=True)
+    else:
+        if not open_link(f"passbook://authorize?requestId={request_id}"):
+            send("authorize-cancel", body)
+            return {"ok": False, "error": "PassBook could not open its approval window."}
+        print(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. "
+              f"Request code: {request['code']}", file=sys.stderr, flush=True)
+    started = time.monotonic()
     while time.monotonic() < deadline:
         answer = send("authorize-status", body)
         if answer.get("code") == "storage-busy":
@@ -136,14 +179,23 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
         state = answer["request"]["status"]
         if state == "approved":
             return send("authorize-use", body)
+        detail = str(answer["request"].get("detail") or "").rstrip(".")
+        if state == "unanswered":
+            # Nobody answered in time, or (said in `detail`) the answer could not be used.
+            waited = not detail or detail.startswith("no answer in time")
+            return {"ok": False, "state": state, "error": LATE_WORDS if waited else f"The operation did not run: {detail}."}
         if state != "pending":
-            return {"ok": False, "state": state, "error": "The operation was not approved."}
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
+            return {"ok": False, "state": state,
+                    "error": f"The operation was not approved: {detail}." if detail else "The operation was not approved."}
+        # A request a standing yes already covers is answered within moments: look often at first.
+        time.sleep(min(0.1 if time.monotonic() - started < 2 else 1, max(0, deadline - time.monotonic())))
     stopped = send("authorize-cancel", body)
     if stopped.get("request", {}).get("status") == "approved":
         return send("authorize-use", body)
     if not stopped.get("ok"):
         return stopped
+    if cards:
+        return {"ok": False, "state": "unanswered", "error": LATE_WORDS}
     return {"ok": False, "state": "expired", "error": "The approval window timed out. Ask again to start a new request."}
 
 

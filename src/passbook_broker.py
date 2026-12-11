@@ -54,6 +54,7 @@ import re
 import secrets
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -625,7 +626,8 @@ def _queue(app: str, keys: list[str], reason: str,
            root: Path | None = None,
            caller: Mapping[str, Any] | None = None, agent: str = "",
            account: str = "", face: Mapping[str, str] | None = None,
-           host: str = "", matches: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
+           host: str = "", matches: Mapping[str, str] | None = None,
+           once_only: bool = False) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
@@ -685,7 +687,10 @@ def _queue(app: str, keys: list[str], reason: str,
             # How long it will wait, and what its owner may answer. A surface that
             # draws this request (the window, a host app) offers these and no others.
             "wait": int(_approval_timeout()),
-            "choices": [dict(choice) for choice in access.GRANT_CHOICES] if kind == "read" else [],
+            "choices": ([dict(choice) for choice in access.GRANT_CHOICES if not once_only or not choice["for"]]
+                        if kind == "read" else []),
+            # Asked by a program PassBook cannot name: a yes is for this use, and no span is offered or taken.
+            "_once": bool(once_only),
             "_party": party,
             # The span the owner picked in the agent's chat, for which Touch ID was asked at once; "" when none.
             "touch_id": wish.get("span", ""),
@@ -999,6 +1004,9 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
         if waiting["kind"] != "read":
             return {"ok": False, "detail": "Only a request to use a key can be remembered. "
                                            "A change is approved one at a time."}
+        if waiting.get("_once"):
+            return {"ok": False, "detail": "PassBook cannot tell which program asked, so this request can only "
+                                           "be allowed once."}
         try:
             access.parse_grant_duration(remember)
         except ValueError as error:
@@ -2629,14 +2637,20 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  chat: Mapping[str, Any] | None = None,
                  agent: str = "", waiting=None, account: str = "",
                  face: Mapping[str, str] | None = None,
-                 command_sha: str = "") -> tuple[list[str], list[tuple[str, str]]]:
+                 command_sha: str = "", operation: bool = False,
+                 once_only: bool = False) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
     would have honoured. An `ask` here is answered exactly as it is there —
     a person, once, for the whole batch.
+
+    `operation` is a `passbook use` request (`review_operation`): PassBook makes the call itself and the
+    value never reaches the caller, so a key in a connected workspace may be asked about here. Only its
+    owner's own answer lets it through: a rule that says "always" does not, because until 2026-12-11 every
+    such use was asked about and a rule written for commands was never a yes to this.
     """
-    protected = _managed_owned_names(workspace, root)
+    protected = set() if operation else _managed_owned_names(workspace, root)
     allowed, refused, asked = [], [], []
     for key in keys:
         if key in protected:
@@ -2644,6 +2658,9 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
+        if operation and verdict["outcome"] == "grant" and not verdict.get("session"):
+            covered = access.session_covers(app, key, root=root, workspace=workspace, agent=agent)
+            verdict = verdict if covered else {"outcome": "ask"}
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
@@ -2658,7 +2675,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                     workspace=workspace, root=root)
             allowed.extend(asked)
             asked = []
-    if asked and caller:
+    if asked and caller and not operation:
         # The owner answered this chat's PassBook question for this very MCP call (passbook_hook.py).
         said = _spend_mcp_answer(caller, app=app, asked=asked, workspace=workspace, project=project,
                                  command_sha=command_sha, root=root)
@@ -2687,7 +2704,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                 raise _NeedsAnswer(card)
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
-                                   root=root, caller=caller, agent=agent, account=account, face=face)
+                                   root=root, caller=caller, agent=agent, account=account, face=face,
+                                   once_only=once_only)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -3272,6 +3290,216 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
     return answer
 
 
+# ── `passbook use`, asked like every other use of a key ────────────────────
+#
+# Liam, 2026-12-11, of the password window `passbook use` opened (1.10.64): "it seems to be all duplicate of our
+# other approval request. But made worse. It doesn't have passkey. It doesn't have the fingerprints ... I need to be
+# able to approve the agent using whatever it's trying to use for the 1 week, 1 day, whatever ... I don't want to get
+# 5 of these requests for 5 things he needs to do in Cloudflare". And: "I'm not even getting notifications for this."
+#
+# A workspace connected to an app refuses `passbook run` and the MCP tools (`_managed_refusal`), so an agent working
+# outside that app had one door left, `passbook use`, and that door had an approval of its own: a window that took
+# the vault password, allowed one request, offered no span, raised no notification and never reached the notch or a
+# phone. Every request after the first asked again.
+#
+# The operation is unchanged: PassBook makes the HTTPS call itself and the value never reaches the caller. What
+# changes is who is asked and how. The request goes on the same queue as every other use of a key (`_queue`), so it
+# is the same card with the same spans, Touch ID, notification, phone and host app; a standing yes covers the next
+# request (`access.session_covers`); a late yes is kept for the next try (`_LATE_PASSES`); and a key's first trip to
+# a host is the same question it is for a proxied request (`_decide_hosts`). The answer is then written into the
+# request's own record, sealed with the key this service holds, which is what the password window did with the key
+# the password opened. A locked vault is not asked about here: the command line asks for a sign-in first
+# (passbook_signin_ask), and comes back.
+
+OPERATION_APP = "passbook use"
+_OPERATION_REVIEWS: set[str] = set()
+_OPERATION_LOCK = threading.Lock()
+
+
+def _operation_workspace(keys: Iterable[str], hint: str, root: Path | None) -> str:
+    """The workspace a `passbook use` request is for: the first that holds every key it names, or "".
+
+    The caller's own workspace is looked in first, then `main`, then the rest by name. Only a workspace with a
+    password of its own counts, because the approval is sealed with the key that password opens.
+    """
+    import passbook_integrations
+    import passbook_managed_use
+
+    home = store_root(root)
+    names = [row["id"] for row in passbook_integrations._workspace_rows(home) if row["hasProfile"]]
+    ordered = [name for name in (hint, passbook.ROOT_WORKSPACE_ID) if name in names]
+    ordered += [name for name in names if name not in ordered]
+    wanted = list(keys)
+    for name in dict.fromkeys(ordered):
+        held = passbook_managed_use._raw(home, name)
+        if all(held.get(key) for key in wanted):
+            return name
+    return ""
+
+
+def review_operation(review: Mapping[str, Any], answer: Mapping[str, Any], root: Path | None,
+                     caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Put a `passbook use` request to its owner on the request card. Returns at once; the answer is written
+    into the request's record when it comes, and the command line reads it there (`authorize-status`).
+
+    The reply says where the request went: `review: "requests"` (it is on the card, or already covered), or
+    `review: "signin"` with the workspace whose vault has to be opened first.
+    """
+    from passbook_managed_store import Store
+    import passbook_managed_authorize
+
+    request_id = str(review["requestId"])
+    operation = review["operation"]
+    keys = list(operation["keys"])
+    workspace = _operation_workspace(keys, str(review.get("workspace") or ""), root)
+    if not workspace:
+        why = "No workspace on this computer holds " + ", ".join(keys) + ". Add it in PassBook, then ask again."
+        try:
+            with Store(store_root(root)).transaction() as tx:
+                passbook_managed_authorize.settle_operation(tx, request_id, outcome="deny", workspace="", dek=None,
+                                                            detail=why, root=store_root(root))
+        except sqlite3.OperationalError:
+            pass  # the record then runs out by itself; the caller is told why either way
+        return {"ok": False, "code": "missing-key", "error": why}
+    if _held_dek(workspace)[0] is None:
+        return {**answer, "review": "signin", "workspace": workspace}
+    with _OPERATION_LOCK:
+        fresh = request_id not in _OPERATION_REVIEWS
+        _OPERATION_REVIEWS.add(request_id)
+    if fresh:
+        threading.Thread(target=_review_operation, daemon=True, name="passbook-operation",
+                         args=(request_id, dict(operation), str(review.get("asker") or ""), workspace,
+                               root, dict(caller or {}) or None)).start()
+    return {**answer, "review": "requests", "workspace": workspace}
+
+
+def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str, workspace: str,
+                      root: Path | None, caller: Mapping[str, Any] | None) -> None:
+    """Ask, wait for the answer as any use of a key waits, and write it into the request. Never raises."""
+    from passbook_managed_store import Store
+    import passbook_managed_authorize
+
+    keys = sorted(operation["keys"])
+    # Who asked, as the request's record has it: an agent this service proved, a name it could not prove (kept
+    # under a name of its own, `access.unvouched`), or nobody. A program with no name is allowed one use at a time.
+    agent = access.agent_name(asker)
+    app = agent or OPERATION_APP
+    outcome, detail = "deny", "PassBook could not ask about this request."
+    try:
+        url = str(operation["destination"])
+        host = urllib.parse.urlparse(url).hostname or "a website"
+        said = str(operation.get("reason") or "").strip()
+        reason = (f"{operation['operation']} at {host}" + (f": {said}" if said else ""))[:400]
+        policy = read_policy(root)
+        refused = [(key, "restricted by your key permissions") for key in keys
+                   if access.decide_key("codex", key, policy, root=root, workspace=workspace,
+                                        project="")["outcome"] == "refuse"]
+        allowed: list[str] = []
+        if not refused:
+            allowed, refused = _decide_many(keys, app=app, policy=policy, root=root, workspace=workspace,
+                                            project="", reason=reason, caller=caller, agent=agent,
+                                            operation=True, once_only=not agent)
+        if not refused:
+            allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
+                                             project="", root=root, caller=caller, agent=agent,
+                                             policy=read_policy(root))
+        if not refused and set(allowed) == set(keys):
+            outcome, detail = "approve", ""
+        else:
+            whys = sorted({why for _, why in refused}) or ["not every key was allowed"]
+            waited = all(why.startswith("no answer in time") for why in whys)
+            outcome, detail = ("unanswered" if waited else "deny"), "; ".join(whys)
+            _record("denied", [key for key, _ in refused] or keys, app=app, granted=False,
+                    reason=detail[:200], workspace=workspace, root=root)
+    except Exception:  # noqa: BLE001 - an answer that could not be asked for is a no, said as one
+        outcome, detail = "deny", "PassBook could not ask about this request."
+    written = False
+    try:
+        dek = _held_dek(workspace)[0] if outcome == "approve" else None
+        if outcome == "approve" and dek is None:
+            outcome, detail = "unanswered", "the vault was locked before the answer came. Sign in and ask again"
+        for attempt in range(3):
+            try:
+                with Store(store_root(root)).transaction() as tx:
+                    written = passbook_managed_authorize.settle_operation(
+                        tx, request_id, outcome=outcome, workspace=workspace, dek=dek, detail=detail,
+                        root=store_root(root))
+                break
+            except sqlite3.OperationalError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5)
+    except Exception:  # noqa: BLE001 - the command line then reads "no answer", and its next try asks again
+        written = False
+    finally:
+        with _OPERATION_LOCK:
+            _OPERATION_REVIEWS.discard(request_id)
+    if outcome == "approve" and not written:
+        # Allowed, but the command that asked had stopped waiting (it gave up, or was stopped): the yes is kept
+        # for its next try, as a late one is, unless a standing yes already covers that.
+        if not all(access.session_covers(app, key, root=root, workspace=workspace, agent=agent) for key in keys):
+            with _PENDING_LOCK:
+                _LATE_PASSES.append({"app": app, "agent": agent or "", "keys": list(keys), "workspace": workspace,
+                                     "project": "", "approved_by": "owner", "expires": time.time() + LATE_SECONDS})
+            _record("approve", keys, app=app, granted=True,
+                    reason=f"allowed after {access.agent_label(agent) if agent else app} stopped waiting: its next "
+                           f"try, once, within {LATE_SECONDS // 60} minutes"[:200],
+                    workspace=workspace, root=root)
+
+
+def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, *, app: str, reason: str,
+                  workspace: str, project: str, root: Path | None, caller: Mapping[str, Any] | None,
+                  agent: str, account: str = "", face: Mapping[str, str] | None = None,
+                  policy: Mapping[str, Any]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Which of the keys already allowed may go to this URL's host. Returns (allowed, refused).
+
+    One decision for a proxied request and a `passbook use` operation (`_proxy`, `_review_operation`): a key
+    that has not been allowed to go to this host is a question to its owner in PassBook, and a yes is kept.
+    """
+    import passbook_grant
+
+    refused = list(refused)
+    keeping, unbound, host, said = [], [], "", {}
+    for key in allowed:
+        verdict = passbook_grant.host_allowed(key, url, policy)
+        if verdict["allowed"]:
+            keeping.append(key)
+        elif verdict.get("askable"):
+            unbound.append(key)
+            host, said[key] = str(verdict.get("host") or ""), verdict["why"]
+        else:
+            refused.append((key, verdict["why"]))
+    allowed = keeping
+
+    if unbound:
+        # A key that has not been allowed to go to this host: its owner is asked, in PassBook, whether it may.
+        # Only when the request could otherwise go out (nothing else refused, https), so a yes is never
+        # spent on a request that fails anyway. The host goes on the card beside each key, and a key whose
+        # name shares no word with the host is marked, because that is what a key being stolen looks like.
+        if refused or not url.lower().startswith("https://"):
+            refused.extend((key, said[key]) for key in unbound)
+        else:
+            matches = {key: passbook_grant.name_matches_host(key, host) for key in unbound}
+            request_id, event = _queue(app, unbound, reason, kind="send", workspace=workspace, project=project,
+                                       root=root, caller=caller, agent=agent,
+                                       account=account, face=face,
+                                       host=host, matches=matches)
+            _record("ask", unbound, app=app, granted=False, reason=f"to send to {host}: {reason}"[:200],
+                    workspace=workspace, root=root)
+            decision = _await_decision(request_id, event)
+            if decision == "approve":
+                policy = read_policy(root)
+                for key in unbound:
+                    verdict = passbook_grant.host_allowed(key, url, policy)
+                    (allowed if verdict["allowed"] else refused).append(
+                        key if verdict["allowed"] else (key, "allowed, but the host could not be saved for it"))
+            else:
+                waited = (f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
+                          f"and once allowed the next try goes through")
+                refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
+    return allowed, refused
+
+
 def _proxy(payload: Mapping[str, Any], root: Path | None,
            caller: Mapping[str, Any] | None) -> dict[str, Any]:
     """Make one HTTPS request with credentials filled in. The strongest form.
@@ -3316,44 +3544,9 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
-    keeping, unbound, host, said = [], [], "", {}
-    for key in allowed:
-        verdict = passbook_grant.host_allowed(key, url, policy)
-        if verdict["allowed"]:
-            keeping.append(key)
-        elif verdict.get("askable"):
-            unbound.append(key)
-            host, said[key] = str(verdict.get("host") or ""), verdict["why"]
-        else:
-            refused.append((key, verdict["why"]))
-    allowed = keeping
-
-    if unbound:
-        # A key that has not been allowed to go to this host: its owner is asked, in PassBook, whether it may.
-        # Only when the request could otherwise go out (nothing else refused, https), so a yes is never
-        # spent on a request that fails anyway. The host goes on the card beside each key, and a key whose
-        # name shares no word with the host is marked, because that is what a key being stolen looks like.
-        if refused or not url.lower().startswith("https://"):
-            refused.extend((key, said[key]) for key in unbound)
-        else:
-            matches = {key: passbook_grant.name_matches_host(key, host) for key in unbound}
-            request_id, event = _queue(app, unbound, reason, kind="send", workspace=workspace, project=project,
-                                       root=root, caller=caller, agent=_agent_of(payload),
-                                       account=_account_of(payload), face=_face_of(payload),
-                                       host=host, matches=matches)
-            _record("ask", unbound, app=app, granted=False, reason=f"to send to {host}: {reason}"[:200],
-                    workspace=workspace, root=root)
-            decision = _await_decision(request_id, event)
-            if decision == "approve":
-                policy = read_policy(root)
-                for key in unbound:
-                    verdict = passbook_grant.host_allowed(key, url, policy)
-                    (allowed if verdict["allowed"] else refused).append(
-                        key if verdict["allowed"] else (key, "allowed, but the host could not be saved for it"))
-            else:
-                waited = (f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
-                          f"and once allowed the next try goes through")
-                refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
+    allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
+                                     project=project, root=root, caller=caller, agent=_agent_of(payload),
+                                     account=_account_of(payload), face=_face_of(payload), policy=policy)
 
     if refused:
         _record("denied", [key for key, _ in refused], app=app, granted=False,
@@ -4013,6 +4206,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     if operation == "ping":
         return {"ok": True, "pid": os.getpid(), "spec_version": SPEC_VERSION,
                 "managed_integrations": 1, "web_links": 1, "capture": 1, "prompt_tickets": 1,
+                # `passbook use` is asked about on the request card (`review_operation`).
+                "operation_requests": 1,
                 "version": _RUNNING_VERSION}
     if operation == "background_scan":
         try:
@@ -4024,7 +4219,10 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         # Which agent is asking `passbook use` for a key, by the signature of the program its caller runs under,
         # for the owner's window and the record (passbook_managed_authorize `_asker`). Only this service can say
         # it, so whatever the request carried under the name goes first.
-        payload = {name: value for name, value in payload.items() if name != "vouchedAgent"}
+        payload = {name: value for name, value in payload.items() if name not in ("vouchedAgent", "_caller")}
+        if payload.get("action") == "authorize-begin":
+            # The asking process, as this socket saw it: the request card says where it runs (`review_operation`).
+            payload["_caller"] = dict(caller or {})
         if payload.get("action") == "authorize-begin" and _signed_agents_on():
             signed = _signed_agent_of(int((caller or {}).get("pid") or 0))
             if signed:

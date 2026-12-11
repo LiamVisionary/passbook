@@ -11,6 +11,12 @@ and the policy still judges the operation as that path. Who asked is kept apart,
 as `asker`: the agent the broker proved by the signature of the program the
 caller runs under, else what the caller said, marked unverified (2026-12-11: a
 Claude Code request was shown to its owner, and recorded, as Codex).
+
+A `passbook use` request that says `surface: "requests"` is not answered in the
+password window at all. It is put to its owner as every other use of a key is
+(passbook_broker `review_operation`): the request card, with how long the yes
+stands, Touch ID, a notification, and a standing yes that covers the next one.
+The password window remains for a command line from before 2026-12-11.
 """
 from __future__ import annotations
 
@@ -25,6 +31,13 @@ from passbook_managed_store import (ManagedError, _verify_proof, canonical, iden
 LIFETIME_MS = 10 * 60 * 1000
 MAX_REQUESTS = 32
 MAX_ATTEMPTS = 5
+# A `passbook use` request that has been answered or used is kept this long, for the command that asked to
+# collect its result, and then no longer counts toward MAX_REQUESTS: an agent allowed a key for a week makes
+# many requests in ten minutes, and each one stayed on the count until it expired.
+SETTLED_MS = 2 * 60 * 1000
+SETTLED = frozenset({"consumed", "denied", "cancelled", "unanswered"})
+# Every record there is, answered ones included: what a program that asks in a loop can make this store hold.
+MAX_KEPT = 256
 
 
 UNNAMED = "A program on this computer"
@@ -65,6 +78,8 @@ def _summary(row):
         asker = row.get("asker") or ""
         summary.update(asker=_asker_label(row),
                        askerVerified=bool(asker) and not access.agent_name(asker).endswith(access.UNVOUCHED))
+        if row.get("detail"):
+            summary["detail"] = row["detail"]
     return summary
 
 
@@ -104,6 +119,33 @@ def _approve_operation(row, body, workspace, root, tx, broker):
     return {"ok": True, "request": _summary(row)}
 
 
+def settle_operation(tx, request_id, *, outcome, workspace, dek, detail="", root=None):
+    """Write the owner's answer, given on the request card, into a waiting `passbook use` request.
+
+    `outcome` is "approve", "deny" or "unanswered". An approval is sealed with the key the service holds for
+    the workspace, exactly as one typed into the password window is, so a row edited on disk is still not an
+    approval. False when the request is no longer waiting (cancelled, expired, answered elsewhere).
+    """
+    from passbook_integrations import record
+
+    row = tx.get("authorize", request_id)
+    if not row or row.get("app") != "codex" or not row.get("operation") or _summary(row)["status"] != "pending":
+        return False
+    if outcome == "approve":
+        if dek is None:
+            return False
+        row.update(workspace=workspace, status="approved")
+        row["approval"] = managed_store.authority_seal("app-operation", row, dek)
+        record(root, _binding(row, workspace), "approve", row["operation"]["keys"], request_id=row["id"],
+               agent_id=row.get("asker") or "", granted=True)
+    else:
+        row.update(status="denied" if outcome == "deny" else "unanswered", settledMs=now_ms())
+        if detail:
+            row["detail"] = str(detail)[:300]
+    tx.put("authorize", row["id"], row)
+    return True
+
+
 def _use_operation(row, root, tx, broker):
     from passbook_managed_use import _policy_denials, _values
 
@@ -127,6 +169,7 @@ def _use_operation(row, root, tx, broker):
     if set(values) != set(keys):
         raise ManagedError("The approved keys are unavailable in this workspace.", "locked")
     row["status"] = "consumed"
+    row["settledMs"] = now_ms()
     row["approval"] = managed_store.authority_seal("app-operation", row, dek)
     tx.put("authorize", row["id"], row)
     return {"_execute": {"requestId": row["id"], "parameters": operation["parameters"],
@@ -149,7 +192,10 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     if action == "authorize-begin":
         body = verified_body(envelope)
         existing_app = body.get("app") == "hivemindos" and set(body) == {"publicKey", "app"}
-        codex = body.get("app") == "codex" and set(body) == {"publicKey", "app", "operation"}
+        # `surface: "requests"`: the caller will not open the password window, so the owner is asked on the
+        # request card instead. One that does not say it (a command line from before 2026-12-11) opens the window.
+        codex = (body.get("app") == "codex" and set(body) - {"surface"} == {"publicKey", "app", "operation"}
+                 and body.get("surface") in (None, "requests"))
         if not (existing_app or codex):
             raise ManagedError("This app authorization is not supported.")
         public = text(body.get("publicKey"), limit=64, required=True)
@@ -166,18 +212,39 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
             # The workspace is chosen in PassBook after the operation is shown.
             operation.pop("workspace")
             asker = _asker(args.get("agentName") or args.get("agentId"), envelope.get("vouchedAgent"))
+
+        def reviewed(answer, row):
+            if not codex or body.get("surface") != "requests":
+                return answer
+            # Which workspace the caller is in is a hint for which store to look in first, never an authority:
+            # the service picks one that holds the keys (passbook_broker `_operation_workspace`).
+            hint = args.get("workspace") if isinstance(args.get("workspace"), str) else ""
+            return {**answer, "_review": {"requestId": row["id"], "installationId": row["installationId"],
+                                          "operation": row["operation"], "asker": row.get("asker") or "",
+                                          "workspace": hint[:64]}}
+
+        def gone(row):
+            if row["expiresMs"] <= now_ms():
+                return True
+            return (row.get("operation") is not None and row["status"] in SETTLED
+                    and now_ms() - int(row.get("settledMs") or row["createdMs"]) > SETTLED_MS)
+
         rows = tx.all("authorize")
         for row in rows:
-            if row["expiresMs"] <= now_ms():
+            if gone(row):
                 tx.delete("authorize", row["id"])
-        rows = [row for row in rows if row["expiresMs"] > now_ms()]
+        rows = [row for row in rows if not gone(row)]
         existing = [row for row in rows if row["installationId"] == ident]
         pending = next((row for row in existing if row["status"] == "pending"), None)
         if pending:
             if pending.get("operation") != operation:
                 raise ManagedError("Finish or decline the open request before changing it.", "authorization-busy")
-            return {"ok": True, "request": _summary(pending)}
-        if len(rows) >= MAX_REQUESTS or any(now_ms() - row["createdMs"] < 10_000 for row in existing):
+            return reviewed({"ok": True, "request": _summary(pending)}, pending)
+        # Only what is still waiting or about to run counts: an answered request is kept for its result alone.
+        kept = len(rows)
+        rows = [row for row in rows if row.get("operation") is None or row["status"] not in SETTLED]
+        if (len(rows) >= MAX_REQUESTS or kept >= MAX_KEPT
+                or any(now_ms() - row["createdMs"] < 10_000 for row in existing)):
             raise ManagedError("Wait a moment before starting another app authorization.", "authorization-busy")
         row = {"id": identifier(), "status": "pending", "installationId": ident,
                "publicKey": public, "app": body["app"], "createdMs": now_ms(),
@@ -186,7 +253,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
             row["operation"] = operation
             row["asker"] = asker
         tx.put("authorize", row["id"], row)
-        return {"ok": True, "request": _summary(row)}
+        return reviewed({"ok": True, "request": _summary(row)}, row)
 
     signed = action in {"authorize-status", "authorize-cancel", "authorize-use"}
     body = verified_body(envelope) if signed else envelope.get("body")
@@ -208,7 +275,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         return _use_operation(row, root, tx, broker)
     if action == "authorize-cancel":
         if summary["status"] == "pending":
-            row["status"] = "cancelled"
+            row.update(status="cancelled", settledMs=now_ms())
             tx.put("authorize", row["id"], row)
         return {"ok": True, "request": _summary(row)}
     if summary["status"] == "expired":
@@ -235,7 +302,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     if body.get("decision") == "deny":
         # Refusal reduces authority and does not require a password. There is
         # still no enrollment, credential access, or result pickup via the link.
-        row["status"] = "denied"
+        row.update(status="denied", settledMs=now_ms())
         tx.put("authorize", row["id"], row)
         return {"ok": True, "request": _summary(row)}
     if body.get("decision") != "allow" or body.get("consent") is not True or not isinstance(body.get("background"), bool):

@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.70] — 2026-12-11
+
 - A guarded key asked for by a command its guard does not name is asked about
   on PassBook's own key card, not silently withheld. Until now `passbook run`
   started the command without the key and a note ("is guarded and this command

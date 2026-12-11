@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "passbook-app"
-version = "1.10.69"
+version = "1.10.70"
 dependencies = [
  "fontdue",
  "getrandom 0.3.4",

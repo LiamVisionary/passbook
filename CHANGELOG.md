@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.69] — 2026-12-11
+
 ### `passbook use` is asked about on the request card, not in a password window
 
 Liam, 2026-12-11, of the window `passbook use` opened since 1.10.64: "it seems to be all duplicate of our other

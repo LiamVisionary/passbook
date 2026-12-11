@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.71] — 2026-12-11
+
 - One updater. Updating the app now moves the background service onto the new
   version in the same press, and the app checks again at every start, so a copy
   installed by hand moves it too. The restart drops the vault's key, which

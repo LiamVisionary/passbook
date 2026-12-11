@@ -888,6 +888,11 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
     url_filled, hit = _fill(url, values)
     used.extend(hit)
 
+    # A request says who it is: Cloudflare turns urllib's default client name away at its edge (403, "error code:
+    # 1010") before the service is reached. One that names its own client keeps it. (passbook_managed_http.py too.)
+    if not any(name.lower() == "user-agent" for name in headers):
+        headers["User-Agent"] = "PassBook"
+
     request = urllib.request.Request(  # noqa: S310 — scheme is checked above
         url_filled, method=method, headers=headers,
         data=body_filled.encode("utf-8") if body_filled else None)

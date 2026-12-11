@@ -212,6 +212,52 @@ def test_advent_transport_signs_door_10_without_sending_the_key(monkeypatch):
     assert result["status"] == 200
 
 
+def test_every_request_names_its_client_so_an_edge_does_not_refuse_it(monkeypatch):
+    import io
+    import passbook_managed_http as http
+
+    sent = []
+
+    def open_request(request, timeout):
+        sent.append(dict(request.header_items()))
+        response = io.BytesIO(b'{"ok":true}')
+        response.code = 200
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(http.urllib.request, "build_opener", lambda *args: type("Opener", (), {"open": staticmethod(open_request)})())
+    destination = "https://service.example.workers.dev/v1/quote"
+    # urllib's own name ("Python-urllib/3.x") is what Cloudflare turns away with 1010: it is never what goes out.
+    plain = http.proxy({"url": destination, "method": "POST", "headers": {"x-token": "{{TOKEN}}"}, "body": "{}"}, {"TOKEN": "synthetic-token-value"})
+    assert plain["ok"] and sent[0]["User-agent"] == "PassBook"
+    assert http.proxy({"url": destination}, {})["ok"] and sent[1]["User-agent"] == "PassBook"
+    # A request that names its own client keeps it, however the header is spelled.
+    named = http.proxy({"url": destination, "headers": {"user-agent": "MyApp/2.0"}}, {})
+    assert named["ok"] and sent[2]["User-agent"] == "MyApp/2.0"
+
+
+def test_an_edge_refusal_is_said_as_one_and_not_as_the_services_answer(monkeypatch):
+    import io
+    import passbook_managed_http as http
+
+    def answer(status, body):
+        def open_request(request, timeout):
+            response = io.BytesIO(body)
+            response.code = status
+            response.headers = {"Server": "cloudflare"}
+            return response
+        monkeypatch.setattr(http.urllib.request, "build_opener", lambda *args: type("Opener", (), {"open": staticmethod(open_request)})())
+        return http.proxy({"url": "https://service.example.workers.dev/v1/quote", "headers": {"x-token": "{{TOKEN}}"}}, {"TOKEN": "synthetic-token-value"})
+
+    refused = answer(403, b"error code: 1010")
+    assert not refused["ok"] and refused["status"] == 403 and "before it reached the service (error 1010)" in refused["error"]
+    assert "The key was not rejected" in refused["error"] and refused["used"] == ["TOKEN"]
+    # The service's own 403, and any other answer, comes back as it was given.
+    own = answer(403, b'{"error":"not_released"}')
+    assert own["ok"] and own["status"] == 403 and own["body"] == '{"error":"not_released"}'
+    assert answer(200, b"error code: 1010")["ok"]
+
+
 def begin(app):
     return app.call("authorize-begin", {"publicKey": app.public, "app": "hivemindos"})
 

@@ -354,6 +354,8 @@ def test_proxy_fills_the_placeholder_and_scrubs_the_reply(monkeypatch):
 
     # The far end really did receive it — otherwise this is useless.
     assert sent["headers"]["Authorization"] == f"Bearer {SECRET}"
+    # It goes out under PassBook's own name, never urllib's, which Cloudflare refuses at its edge (1010).
+    assert sent["headers"]["User-agent"] == "PassBook"
     assert SECRET in sent["body"]
     # And the caller really did not.
     assert answer["ok"] and SECRET not in answer["body"]

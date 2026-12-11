@@ -4,6 +4,29 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### An approved request is no longer turned away before it reaches the service
+
+Liam, 2026-12-11, after approving a studio quote that came straight back refused: "We should never have an issue
+where it so quickly times out like that. If I fill it in and the request needs to go through, it can't be blocked
+before it reaches the studio or wherever it needs to go."
+
+The request went out under urllib's default client name ("Python-urllib/3.x"). Cloudflare refuses that name at its
+edge with 403 "error code: 1010", so a request to any workers.dev service was answered by Cloudflare and never reached
+the service. The approval was spent on it, and the answer read like the service's own no. Only the Advent door
+request named a client, added for the same refusal on 2026-12-10.
+
+- Every request `passbook use`, the app's managed connection and `proxy_request` send now names its client as
+  `PassBook` when it names none (`passbook_managed_http.py`, `passbook_grant.py`). One that sets its own
+  `User-Agent` keeps it.
+- A Cloudflare edge refusal (403 with a body of only `error code: 1006` to `1020`) is answered as
+  `ok: false` with "Cloudflare refused this request before it reached the service (error N). The key was not
+  rejected.", so nobody reads it as a bad key or the service's decision. A service's own 403 is returned unchanged.
+- Tests: `test_every_request_names_its_client_so_an_edge_does_not_refuse_it`,
+  `test_an_edge_refusal_is_said_as_one_and_not_as_the_services_answer`, and one line in the grant proxy's test.
+  `tests/test_passbook_grant.py`, `test_passbook_managed_authorize.py`, `test_passbook_use_requests.py` and
+  `test_passbook_integrations.py` and `test_passbook_run_approval.py`: 157 passed. The whole suite was not finished (the Mac's disk filled while it ran).
+- Not changed: an approval given once is still spent when its request is sent, whatever comes back.
+
 ## [1.10.70] — 2026-12-11
 
 - A guarded key asked for by a command its guard does not name is asked about

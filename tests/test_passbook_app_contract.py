@@ -89,6 +89,23 @@ def test_starting_and_stopping_the_broker_both_exit_zero(machine):
     assert stopped.returncode == 0, stopped.stderr[-400:]
 
 
+@needs_a_broker
+def test_the_broker_status_says_which_version_the_running_service_is(machine):
+    """The app compares this with its own version, after an update and at every start, and moves a service
+    left on the old code onto the new one (main.rs bring_service_to). Liam, 2026-12-11: "It should just be one
+    single updater." Without it the app cannot tell, and the service stays behind until restarted by hand."""
+    assert _cli("broker", "start", home=machine).returncode == 0
+    try:
+        status = json.loads(_cli("broker", "--json", home=machine).stdout)
+        assert status["running"]
+        # A checkout has no release written beside it, so its service says "": the field is the contract.
+        assert isinstance(status.get("version"), str), status
+    finally:
+        _cli("broker", "stop", home=machine)
+    stopped = _cli("broker", "--json", home=machine)
+    assert json.loads(stopped.stdout)["version"] == "", "a service that is not running has no version"
+
+
 def test_adding_a_key_over_stdin_exits_zero(machine):
     """The app passes secrets on stdin, never as an argument — `ps` can read those."""
     done = _cli("add", "--stdin", home=machine, stdin="FROM_APP=value\n")

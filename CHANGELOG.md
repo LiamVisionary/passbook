@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- One updater. Updating the app now moves the background service onto the new
+  version in the same press, and the app checks again at every start, so a copy
+  installed by hand moves it too. The restart drops the vault's key, which
+  lives only in the service's memory, so the app opens the vault again at once
+  with this computer's device key: silently where you chose to open it at
+  login, otherwise with one Touch ID. Before, the service kept the old code
+  until you found the Restart button and signed in again. `passbook broker
+  --json` now says which version the running service is.
+
 ### An approved request is no longer turned away before it reaches the service
 
 Liam, 2026-12-11, after approving a studio quote that came straight back refused: "We should never have an issue

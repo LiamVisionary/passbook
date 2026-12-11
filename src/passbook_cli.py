@@ -9064,7 +9064,10 @@ def cmd_broker(args: argparse.Namespace) -> int:
     if args.json:
         # Not part of `status()` itself: that is polled by the app, and this
         # walks the process table.
-        print(json.dumps({**state, "strays": module.strays()}, indent=2))
+        # `version` is what the running service says it is, so the app can tell when it is behind its own
+        # bundle and move it (app/src-tauri/src/main.rs bring_service_to).
+        print(json.dumps({**state, "strays": module.strays(),
+                          "version": _running_broker_version() if state["running"] else ""}, indent=2))
         return 0 if state["running"] else 1
     print(f"broker:  {'running' if state['running'] else 'not running'}")
     print(f"socket:  {state['path']}")

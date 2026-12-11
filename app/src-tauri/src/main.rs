@@ -588,6 +588,54 @@ fn opened_vault_at_login() -> bool {
     std::process::exit(i32::from(outcome.is_err()));
 }
 
+/// Bring the background service onto `version`, the app's own, and open again what it had open.
+///
+/// The service is a separate long-running process started from the app's bundled code, so a new app on disk
+/// left it answering with the old code until somebody restarted it by hand, and the restart closed the vault.
+/// Liam, 2026-12-11: "We shouldn't have to update the app and then update the service. It should just be one
+/// single updater." So the app does it: after its own update, and at every start (an update can arrive as a
+/// fresh download too). Nothing happens when the service already runs this version, is not running (it starts
+/// from the new code when next needed), or will not say its version.
+///
+/// Restarting drops the vault's key, which lives in the service's memory and nowhere else. Each workspace that
+/// was open is opened again with this Mac's device key: silently where the owner chose "open at login", which
+/// is the same consent for the same act, and otherwise with Touch ID, once. If that cannot be done, the window
+/// shows the vault locked, as it would after any restart. Returns what happened, for the update's answer.
+fn bring_service_to(version: &str) -> String {
+    let Ok(status) = run_json(&["broker", "--json"]) else { return "not running".into() };
+    let running = status["version"].as_str().unwrap_or("").trim().to_string();
+    if running.is_empty() || running == version.trim() {
+        return "current".into();
+    }
+    let open: Vec<String> = run_json(&["vault", "--json"])
+        .ok()
+        .filter(|vault| vault["unlocked"].as_bool().unwrap_or(false))
+        .map(|vault| {
+            let listed: Vec<String> = vault["unlocked_workspaces"].as_array().map(|rows| rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_string).or_else(|| row["id"].as_str().map(str::to_string)))
+                .collect()).unwrap_or_default();
+            if listed.is_empty() { vec![ROOT_WORKSPACE.to_string()] } else { listed }
+        })
+        .unwrap_or_default();
+    if let Err(why) = run(&["broker", "restart"]) {
+        return format!("the service could not be restarted: {why}");
+    }
+    let mut shut = Vec::new();
+    for workspace in &open {
+        let silently = keychain::available()
+            && device_factors(workspace).ok()
+                .and_then(|factors| factors.into_iter().find(|factor| factor.in_app))
+                .and_then(|own| keychain::read(&own.id, false).ok().flatten().filter(|held| held.unattended)
+                    .map(|held| (own.id, held)))
+                .map(|(id, held)| sign_in_with_key(&id, &held.key, workspace).is_ok())
+                .unwrap_or(false);
+        if !silently && sign_in_with_device(workspace).is_err() {
+            shut.push(workspace.clone());
+        }
+    }
+    if shut.is_empty() { format!("moved from {running}") } else { format!("moved from {running}; still locked: {}", shut.join(", ")) }
+}
+
 /// Run a PassBook subcommand and return its stdout.
 ///
 /// A failure is returned as an error string rather than swallowed: a management
@@ -2751,13 +2799,18 @@ async fn update_install(app: tauri::AppHandle, app_only: Option<bool>) -> Result
     let flag = |name: &str| found.get(name).and_then(Value::as_bool).unwrap_or(false);
     if flag("available") && flag("can_install") {
         let version = update::install(&app).await?;
+        // The bundle on disk is the new one now: the service moves with it, in the same press.
+        let moved = version.clone();
+        let service = tauri::async_runtime::spawn_blocking(move || bring_service_to(&moved))
+            .await
+            .unwrap_or_else(|error| error.to_string());
         // Answer first, so the page can say it is restarting, then restart into the new copy.
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(900));
             handle.restart();
         });
-        return Ok(serde_json::json!({ "restarting": true, "version": version }));
+        return Ok(serde_json::json!({ "restarting": true, "version": version, "service": service }));
     }
     update_state(app).await
 }
@@ -4932,6 +4985,11 @@ fn main() {
             // A device key the command line left in the keystore, where any program can fetch it, is moved into
             // a keychain item only this app may read. Quiet, and off the main thread for the same reason.
             std::thread::spawn(move_keystore_keys);
+            // An app updated some other way (a downloaded copy) still finds a service on the old code: move it.
+            {
+                let version = app.package_info().version.to_string();
+                std::thread::spawn(move || { let _ = bring_service_to(&version); });
+            }
             let port = ui::serve()?;
             // `localhost`, not `127.0.0.1`: the name is what a passkey binds to,
             // and an address is refused as "an invalid domain".

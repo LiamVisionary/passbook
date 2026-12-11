@@ -1887,12 +1887,16 @@ its own is the whole store's posture.
 **Settings → Updates** shows three versions, because they are three installs:
 the app, the command line it drives, and the background service.
 
-- **Update and restart** brings the command line and then the app to the
-  newest release and reopens the app. The command line goes first, since the
-  window drives it.
-- The **background service** keeps running the version it was started from. The
-  page says so and offers **Restart**, which closes the vault: sign in again
-  afterwards. It is never restarted for you.
+- **Update and restart** brings all three to the newest release in one press:
+  the command line, then the app, then the background service, and reopens the
+  app. The command line goes first, since the window drives it.
+- The **background service** moves with the app. Restarting it drops the
+  vault's key, which lives only in its memory, so the app opens the vault again
+  straight away with this computer's device key: without asking if you chose to
+  open it at login, otherwise with one Touch ID. The app also checks at every
+  start, so a copy installed by hand moves the service too. Until 1.10.71 the
+  service stayed on the old version until you pressed **Restart** and signed in
+  again; that button is still there for a service the app could not move.
 - An update is downloaded from this repository's releases and installed only if
   its signature matches the key built into the app. Nothing is installed until
   you press the button.

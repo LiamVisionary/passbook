@@ -121,9 +121,7 @@ def _fingerprint(paths_and_kinds: list[tuple[Path, str]]) -> dict[str, str]:
             start, end = text.find(BEGIN), text.find(END)
             found[str(path)] = text[start:end] if start != -1 and end > start else "absent"
         elif kind == "toml":
-            marker = "[mcp_servers.passbook]"
-            at = text.find(marker)
-            found[str(path)] = text[at:at + 200] if at != -1 else "absent"
+            found[str(path)] = _toml_block(text)
         else:
             try:
                 data = _json.loads(text) if text.strip() else {}
@@ -132,6 +130,28 @@ def _fingerprint(paths_and_kinds: list[tuple[Path, str]]) -> dict[str, str]:
                 entry = None
             found[str(path)] = _json.dumps(entry, sort_keys=True) if entry else "absent"
     return found
+
+
+def _toml_block(text: str) -> str:
+    """PassBook's server in a TOML config (Codex's), and nothing after it.
+
+    This read the 200 characters from `[mcp_servers.passbook]` on, which ran past
+    the four-line block into whatever came next in the file. Codex rewrites its
+    own config while it runs, so an edit Codex made below the block failed
+    whichever test was running (test_attach_list_and_detach_round_trip, 2026-12-11,
+    in a full run). Now it is what `passbook install` writes, between its markers
+    (passbook_brief._TOML_BEGIN/_TOML_END), or a bare table up to the next one.
+    """
+    import passbook_brief  # importable: _watched put src/ on the path, or there is nothing to watch
+
+    start, end = text.find(passbook_brief._TOML_BEGIN), text.find(passbook_brief._TOML_END)
+    if start != -1 and end > start:
+        return text[start:end + len(passbook_brief._TOML_END)]
+    at = text.find("[mcp_servers.passbook]")
+    if at == -1:
+        return "absent"
+    following = text.find("\n[", at + 1)
+    return text[at:following if following != -1 else len(text)]
 
 
 @pytest.fixture(autouse=True)

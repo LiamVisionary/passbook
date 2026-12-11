@@ -192,7 +192,10 @@ class StubGitHub:
                 if self.path == "/login/device/code":
                     return self._answer(200, {"device_code": "dev-fake", "user_code": "ABCD-1234",
                                               "verification_uri": "https://github.com/login/device",
-                                              "interval": 0, "expires_in": 60})
+                                              # 0 reads as "not given" and waits GitHub's default five
+                                              # seconds a poll (passbook_github.device_wait), which made
+                                              # this ten seconds of sleep. One is the least that is honoured.
+                                              "interval": 1, "expires_in": 60})
                 if self.path == "/login/oauth/access_token":
                     stub.device_polls += 1
                     if stub.device_polls < 2:

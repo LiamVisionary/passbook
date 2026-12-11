@@ -51,6 +51,29 @@ for _sign in ("PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NE
               "CURSOR_TRACE_ID", "GEMINI_CLI"):
     os.environ.pop(_sign, None)
 
+
+
+def pytest_configure(config):
+    """Compile `src/` once, before any test starts a process that imports it.
+
+    Several hundred tests run the CLI or start a broker in a fresh interpreter, and
+    each of those imports passbook_cli.py (eleven thousand lines) and its modules.
+    Where PYTHONDONTWRITEBYTECODE is set — on some developers' machines, and always
+    in the environment the broker gives itself (passbook_service._SET) — nothing
+    caches that compile, so every one of them spent about 0.2 s of CPU compiling the
+    same source again: minutes of a full run. The variable only stops Python
+    writing bytecode, not reading it, so writing it once here is enough. Python
+    still checks each file against its source, so an edit is never run stale.
+
+    Once per run, by the process that starts the run, not again in every worker.
+    """
+    if hasattr(config, "workerinput"):
+        return
+    import compileall
+
+    compileall.compile_dir(str(Path(__file__).resolve().parents[1] / "src"), quiet=2, workers=1)
+
+
 BEGIN = "<!-- BEGIN PASSBOOK -->"
 END = "<!-- END PASSBOOK -->"
 

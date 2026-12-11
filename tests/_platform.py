@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat as stat_module
 from pathlib import Path
@@ -90,3 +91,43 @@ needs_a_posix_shell = pytest.mark.skipif(
 needs_a_process_table = pytest.mark.skipif(
     os.name == "nt",
     reason="a socket file, `ps` and SIGSTOP; the pipe transport has none of them")
+
+
+# The app's staging folders, held by one test at a time.
+#
+# `scripts/stage-runtime.py` writes into the repository itself (app/src-tauri/cli
+# and bin), because that is what the bundler packs. Three tests run it and then
+# read what it wrote. One at a time that is fine; with the suite spread over
+# workers (pytest -n), one test's `rmtree(bin)` ran while another was writing
+# into it, and failed "Directory not empty" or found its shim gone. A file lock
+# rather than an xdist group, so it holds however the suite is split up.
+@contextlib.contextmanager
+def staging_lock():
+    import hashlib
+    import tempfile
+
+    # Beside the system's temporary files, not in the repository: one lock per checkout.
+    checkout = str(Path(__file__).resolve().parents[1]).encode("utf-8")
+    lock = Path(tempfile.gettempdir()) / f"passbook-staging-{hashlib.sha256(checkout).hexdigest()[:16]}.lock"
+    with open(lock, "a+b") as held:
+        if WINDOWS:
+            import msvcrt
+            held.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(held.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:  # LK_LOCK gives up after ten tries a second apart
+                    continue
+            try:
+                yield
+            finally:
+                held.seek(0)
+                msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)

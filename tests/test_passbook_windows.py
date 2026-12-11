@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import passbook_broker
 import passbook_cli
+from _platform import staging_lock
 
 REPO = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
@@ -205,10 +206,11 @@ def test_the_windows_shim_never_builds_an_empty_pythonpath_entry():
 
 def test_every_command_gets_a_shim_windows_can_run():
     """A bare `passbook` resolves through PATHEXT, and no extension is on it."""
-    subprocess.run([sys.executable, str(REPO / "scripts/stage-runtime.py")],
-                   capture_output=True, text=True, check=True)
-    staged = REPO / "app/src-tauri/bin"
-    names = {path.stem for path in staged.glob("*.cmd")}
+    with staging_lock():
+        subprocess.run([sys.executable, str(REPO / "scripts/stage-runtime.py")],
+                       capture_output=True, text=True, check=True)
+        staged = REPO / "app/src-tauri/bin"
+        names = {path.stem for path in staged.glob("*.cmd")}
     expected = {"passbook", *passbook_cli.aliases()}
     assert expected <= names, f"missing shims: {sorted(expected - names)}"
 
@@ -219,12 +221,13 @@ def test_every_command_gets_a_shim_windows_can_run():
 def test_the_staging_script_collects_every_module_the_cli_imports():
     """The app runs the CLI out of `cli/`, so a module left behind is an
     ImportError on somebody's desktop rather than a missing file here."""
-    done = subprocess.run(
-        [sys.executable, str(REPO / "scripts/stage-runtime.py")],
-        capture_output=True, text=True,
-    )
-    assert done.returncode == 0, done.stderr
-    staged = {path.name for path in (REPO / "app/src-tauri/cli").glob("*.py")}
+    with staging_lock():
+        done = subprocess.run(
+            [sys.executable, str(REPO / "scripts/stage-runtime.py")],
+            capture_output=True, text=True,
+        )
+        assert done.returncode == 0, done.stderr
+        staged = {path.name for path in (REPO / "app/src-tauri/cli").glob("*.py")}
     expected = {path.name for path in (REPO / "src").glob("passbook*.py")}
     assert staged == expected, f"staged {sorted(staged)}, repo has {sorted(expected)}"
 
@@ -322,10 +325,11 @@ def test_the_shims_do_not_write_bytecode_into_the_install():
     be writable there at all.
     """
     staged = REPO / "app/src-tauri/bin/passbook.cmd"
-    if not staged.is_file():
-        subprocess.run([sys.executable, str(REPO / "scripts/stage-runtime.py")],
-                       capture_output=True, check=True)
-    body = staged.read_text(encoding="ascii")
+    with staging_lock():
+        if not staged.is_file():
+            subprocess.run([sys.executable, str(REPO / "scripts/stage-runtime.py")],
+                           capture_output=True, check=True)
+        body = staged.read_text(encoding="ascii")
     assert "PYTHONPYCACHEPREFIX" in body
     assert "%~dp0..\\cli" not in body.split("PYTHONPYCACHEPREFIX")[1].split("\n")[0], \
         "the cache must not point back inside the install"

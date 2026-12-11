@@ -22,11 +22,22 @@ Two rules follow from that, and they are the ones most likely to trip you up:
 ## Setup
 
 ```bash
-python -m pip install pytest cryptography
-python -m pytest tests -q
+python -m pip install pytest pytest-xdist cryptography
+python -m pytest tests -q -n auto
 ```
 
 That is the whole thing. There is no build step.
+
+`-n auto` spreads the suite over every core: about a minute on a Mac, where one
+process takes several. Most tests start a broker or run the CLI in a process of
+their own, so the run is many small processes rather than one busy one.
+`pytest-xdist` is only for running the tests; without it, drop `-n auto` and the
+same suite runs in one process. While you work, run the files your change can
+reach; the whole suite is for before a push, and CI runs it on every one.
+
+A test that waits for something (an answer nobody gives, a poll, a timeout) sets
+that wait as short as its claim allows, in its own fixture: the suite's long runs
+were tests sitting out six-second approval windows and five-second polls.
 
 ## Tests
 

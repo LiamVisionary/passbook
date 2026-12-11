@@ -214,6 +214,15 @@ def test_what_a_chat_answer_may_grant_is_the_owners_setting():
 pytestmark_broker = broker_marker()
 
 
+# How long the broker under `checked` waits for an answer, in seconds. It was six,
+# and most tests here sit at least one wait out on purpose (a request nobody
+# answers), which made this file about four minutes of the suite's idle time.
+# Three still leaves the tests that answer after `time.sleep(1.5)` room to do it,
+# and every check that something "did not wait" compares against this, so it
+# still fails if the wait was sat out.
+WAIT = 3
+
+
 @pytest.fixture
 def checked(tmp_path, monkeypatch):
     """A sealed store, a broker over it, and the answer check ON (the suite turns it off)."""
@@ -221,7 +230,7 @@ def checked(tmp_path, monkeypatch):
     monkeypatch.setenv("HIVE_HOME", str(home))
     for leaked in ("HIVE_ENV_FILES", "APP_SANDBOX_CONTAINER_ID", "HIVE_WORKSPACE", "PASSBOOK_OWNER_CHECK"):
         monkeypatch.delenv(leaked, raising=False)
-    monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", "6")
+    monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", str(WAIT))
     monkeypatch.setenv("PASSBOOK_NO_NOTIFY", "1")
     monkeypatch.setattr(vault, "SCRYPT_N", 1 << 12)
     passbook.ensure(app="test")
@@ -415,7 +424,7 @@ def test_a_waiting_request_says_what_its_owner_may_answer(checked):
     waiting = _waiting()
 
     assert [choice["for"] for choice in waiting["choices"]] == ["", "1h", "7d", "30d", "forever"]
-    assert waiting["wait"] == 6
+    assert waiting["wait"] == WAIT
     assert not any(name.startswith("_") for name in waiting), "nothing internal is shown"
     passbook_broker._ask({"op": "resolve", "id": waiting["id"], "approve": False})
     thread.join(timeout=20)
@@ -429,7 +438,7 @@ def test_a_chat_that_can_ask_gets_a_card_instead_of_a_wait(checked):
     started = time.monotonic()
     answer = _use(chat={"offer": True})
 
-    assert time.monotonic() - started < 4, "it did not sit out the approval wait"
+    assert time.monotonic() - started < WAIT, "it did not sit out the approval wait"
     assert answer["ok"] is False and answer["code"] == "needs-approval"
     card = answer["approval"]
     assert card["app"] == "agent" and card["keys"] == ["ALPHA"] and card["ticket"]
@@ -532,7 +541,7 @@ def test_a_late_allow_lets_the_next_try_through_once(checked):
     started = time.monotonic()
     second = _use()
     assert second.get("ok") is True and not second.get("denied"), "the next try goes through"
-    assert time.monotonic() - started < 4, "without waiting for anybody"
+    assert time.monotonic() - started < WAIT, "without waiting for anybody"
     reasons = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=80)]
     assert any("stopped waiting: its next try, once" in reason for reason in reasons), "the late Allow is recorded"
     assert any("after it had stopped waiting: this try, once" in reason for reason in reasons), "and so is its use"
@@ -668,7 +677,7 @@ def test_a_month_clears_a_stopped_request_and_its_agent_gets_in_next_time(agents
     started = time.monotonic()
     for _ in range(2):
         assert _use(app="hive-brain", agent="claude-code", project="one").get("ok") is True
-    assert time.monotonic() - started < 5, "for the month, not one try"
+    assert time.monotonic() - started < WAIT, "for the month, not one try"
 
 
 @pytestmark_broker
@@ -997,7 +1006,7 @@ def test_closing_the_card_is_not_an_answer_and_nothing_waits(checked):
     finally:
         chat.close()
 
-    assert answer["code"] == "not-answered" and time.monotonic() - started < 5
+    assert answer["code"] == "not-answered" and time.monotonic() - started < WAIT
     assert (passbook_broker._ask({"op": "pending"}) or {}).get("pending") == []
 
 
@@ -1112,7 +1121,7 @@ def test_a_command_that_was_allowed_is_not_asked_again_for_each_key_it_reads(che
         "chat": {"ticket": card["ticket"], "answer": "approve"}}, timeout=30.0) or {}
 
     assert ran.get("ok") is True and "ALPHA" in ran["stdout"], ran
-    assert time.monotonic() - started < 5, "it did not wait for a second approval"
+    assert time.monotonic() - started < WAIT, "it did not wait for a second approval"
 
 
 # ── the commands a person types ────────────────────────────────────────────
@@ -2082,7 +2091,7 @@ def test_a_week_raises_touch_id_as_it_is_answered_before_the_agent_runs_again(cl
     started = time.monotonic()
     ran = _run_in_chat()
     assert ran.stdout.strip() == f"held {len('a-value')}", ran.stderr
-    assert time.monotonic() - started < 6, "without waiting on anybody"
+    assert time.monotonic() - started < WAIT, "without waiting on anybody"
 
 
 @pytestmark_broker

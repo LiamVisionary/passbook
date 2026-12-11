@@ -249,8 +249,11 @@ def test_two_real_brokers_transfer_only_encrypted_snapshot_and_reject_replay(dev
     try:
         for root in roots:
             assert real_broker.start(root=root)["ok"]
+        # A connect with a password derives the vault key at full strength inside the broker, which took
+        # longer than _ask's two-second default for a quick op once the suite ran on every core at once:
+        # the reply came back None and the test failed on a slow machine, not on a wrong answer.
         owner, receiver = [Device(root, lambda envelope, root=root: real_broker._ask(
-            {"op": "managed", **envelope}, root=root)) for root in roots]
+            {"op": "managed", **envelope}, root=root, timeout=30.0)) for root in roots]
         assert owner.call("service-write", {"values": {"API_KEY": VALUE, "UNREQUESTED": "synthetic-withheld"}})["ok"]
         grant = lend(owner, receiver)
         assert grant["ok"], grant

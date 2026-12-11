@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- A guarded key asked for by a command its guard does not name is asked about
+  on PassBook's own key card, not silently withheld. Until now `passbook run`
+  started the command without the key and a note ("is guarded and this command
+  is not one of its N allowed pattern(s)"), and nobody could say yes, not even
+  the owner running it himself. The card is the one every key uses (Allow
+  once, an hour, a day, and a week, a month or until ended with Touch ID or a
+  passkey) with the command written on it. The span covers that key in that
+  exact command; a different command asks again, and the guard is unchanged.
+
 ## [1.10.69] — 2026-12-11
 
 ### `passbook use` is asked about on the request card, not in a password window

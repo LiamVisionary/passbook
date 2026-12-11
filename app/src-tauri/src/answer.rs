@@ -144,6 +144,12 @@ pub fn prompt(item: &Value, span: &str, wide_limit: usize) -> String {
     if !purpose.is_empty() {
         return format!("let the {who} {purpose} {how_long} using {what}");
     }
+    // A guarded key asked for in a command its guard does not name: the span covers that command only
+    // (passbook_broker._guard_commands), so the prompt names it.
+    let command = clean(text(item, "command"), 80);
+    if !command.is_empty() {
+        return format!("let {who} use {what} in `{command}` {how_long}");
+    }
     format!("let {who} {verb} {what} {how_long}")
 }
 
@@ -318,6 +324,14 @@ mod tests {
         odd["broker"]["pending"][0]["asker"] = json!("Claude\u{202E}edoC\nCode");
         let Plan::TouchId { prompt, .. } = plan(&odd, &link("47196afb", ""), true) else { panic!() };
         assert_eq!(prompt, "let Claude edoC Code use OPENAI_API_KEY this once");
+    }
+
+    #[test]
+    fn a_guarded_key_in_a_command_names_the_command_and_the_span() {
+        let mut asked = snapshot(json!(["CLOUDFLARE_API_TOKEN"]), "read");
+        asked["broker"]["pending"][0]["command"] = json!("node scripts/build-index.mjs");
+        let Plan::TouchId { prompt, .. } = plan(&asked, &link("47196afb", "7d"), true) else { panic!() };
+        assert_eq!(prompt, "let Claude Code use CLOUDFLARE_API_TOKEN in `node scripts/build-index.mjs` for 1 week");
     }
 
     #[test]

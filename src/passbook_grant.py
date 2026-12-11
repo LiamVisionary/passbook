@@ -492,6 +492,13 @@ def command_allowed(key: str, command: Sequence[str], policy: Mapping[str, Any])
 
     An unguarded key may go anywhere: that is what unguarded means, and saying
     so here keeps the decision in one place rather than spread across callers.
+
+    A command its guard does not name is a question for the key's owner, as a
+    host is in `host_allowed`: the refusal carries `askable` and the command's
+    `line`, and the broker asks in PassBook whether the key may go into it.
+    Liam, 2026-12-11, after a guarded Cloudflare key was refused to a script
+    with no way to say yes: "u cant just prompt my passbook asking me to
+    approve like all the other keys". An empty command is not askable.
     """
     patterns = commands_for(key, policy)
     if not patterns:
@@ -500,7 +507,7 @@ def command_allowed(key: str, command: Sequence[str], policy: Mapping[str, Any])
     for pattern in patterns:
         if _matches(pattern, line):
             return {"allowed": True, "why": f"matches {pattern!r}"}
-    return {"allowed": False,
+    return {"allowed": False, "askable": bool(line.strip()), "line": line,
             "why": f"{key} is guarded and this command is not one of its "
                    f"{len(patterns)} allowed pattern(s)"}
 

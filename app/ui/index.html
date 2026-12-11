@@ -2229,6 +2229,8 @@ Use the copy button to put it on the clipboard."
     const span = choices.some((c) => c.for === focusReq.span) ? focusReq.span : "";
     const sending = shown.kind === "send"
       ? `${focusReq.gone ? "wanted" : "wants"} to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
+      : shown.command
+      ? `${focusReq.gone ? "wanted" : "wants"} to use ${keys.length === 1 ? "this guarded key" : `these ${keys.length} guarded keys`} in a command they are not set for: ${shown.command}`
       : "";
     const doing = sending || (focusReq.gone
       ? ({ add: "wanted to add", modify: "wanted to change", delete: "wanted to remove" }[shown.kind]
@@ -2347,7 +2349,8 @@ Use the copy button to put it on the clipboard."
       const named = `${names || "a key"}${rest > 0 ? ` and ${rest} more` : ""}`;
       const verb = { add: "wants to add", modify: "wants to change",
                      delete: "wants to remove", send: "wants to send" }[request.kind] || "is asking to use";
-      const to = request.kind === "send" && request.host ? ` to ${request.host}` : "";
+      const to = request.kind === "send" && request.host ? ` to ${request.host}`
+        : request.command ? ` in: ${String(request.command).slice(0, 120)}` : "";
       const reason = splitReason(request.reason).why;
       unseenAnnounced += 1;
       lastAnnounced = request.id;

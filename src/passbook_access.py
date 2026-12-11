@@ -1679,8 +1679,14 @@ def open_session(
     workspace: str = "",
     root: Path | None = None,
     agent: str = "",
+    commands: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Hold the door open for a stated period. Returns the unlock, no values.
+
+    `commands` are command lines a guarded key in it may go into for the same
+    period, beside the commands its guard names (`command_session_covers`).
+    The owner said yes to the key in that command, for that span, on the
+    card that showed the command.
 
     `agent` binds it to one agent whatever name its commands go by: an agent's
     shell command and its MCP server call themselves different things, and a
@@ -1726,6 +1732,9 @@ def open_session(
         record["forever"] = True
     if agent:
         record["agent"] = agent
+    lines = sorted({str(line) for line in commands if str(line).strip()})
+    if lines:
+        record["commands"] = lines
     if _SESSION_KEY is not None:
         import passbook_rules
 
@@ -1772,6 +1781,30 @@ def session_covers(app: str, key: str, *, root: Path | None = None,
             continue
         named = item.get("keys") or []
         if named and str(key) not in named:
+            continue
+        return item
+    return None
+
+
+def command_session_covers(app: str, key: str, line: str, *, root: Path | None = None,
+                           workspace: str = "", agent: str = "") -> dict[str, Any] | None:
+    """The open grant that lets this guarded key go into exactly this command line, if any.
+
+    Compared as whole lines, never as patterns: the owner was shown this command and no other,
+    and a `*` in it is just a character here.
+    """
+    workspace = workspace or passbook.workspace() or passbook.ROOT_WORKSPACE_ID
+    for item in sessions(root=root):
+        if line not in (item.get("commands") or []):
+            continue
+        if (item.get("workspace") or passbook.ROOT_WORKSPACE_ID) != workspace:
+            continue
+        if item.get("agent"):
+            if agent_name(item["agent"]) != agent_name(agent):
+                continue
+        elif item.get("app") and item["app"] != str(app):
+            continue
+        if str(key) not in (item.get("keys") or []):
             continue
         return item
     return None

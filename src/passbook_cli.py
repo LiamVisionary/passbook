@@ -8774,6 +8774,9 @@ def cmd_approve(args: argparse.Namespace) -> int:
                 unnamed = [key for key, word in (item.get("matches") or {}).items() if not word]
                 print(f"          to send to {item.get('host')}, from now on"
                       + (f"; nothing in {', '.join(unnamed)} names this site" if unnamed else ""))
+            if item.get("command"):
+                # Guarded keys asked for in a command their guard does not name: the span chosen covers this command.
+                print(f"          in a command they are not set for: {str(item.get('command') or '')[:160]}")
             if item.get("reason"):
                 print(f"          {item['reason']}")
         print("\nThese are answered by the store's owner, not by the program that asked.")

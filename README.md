@@ -1450,6 +1450,19 @@ anyway (plain http, or another key in it refused). The question is answered in
 PassBook's window and `passbook approve`, never in a chat or on a phone.
 Until 1.10.61 this was a refusal that named the command to type.
 
+**A guarded key in a command its guard does not name.** A guarded key goes
+only into the commands its guard names. When `passbook run` asks for one in
+any other command, PassBook asks on the same card as any key, with the command
+written out in full: Allow once, for an hour or a day, or for a week, a month
+or until you end it with Touch ID or a passkey. The span you pick covers that
+key in that exact command for that agent, and nothing else: a different
+command asks again, and a grant to use the key elsewhere is not a yes to it.
+The guard itself is not changed (`passbook guard KEY --into CMD` still adds a
+command for good). Decline runs the command without the key. Nothing is asked
+when another key in the same run was refused, and, as with every guarded key,
+never in a chat. Until this change the key was withheld with a note and nobody
+was asked.
+
 A chat may give what PassBook's window gives without Touch ID: once, an hour or
 a day. A week or longer is answered in PassBook, with Touch ID, which comes up
 by itself the moment you pick it in the chat (the question card's "1 week", or

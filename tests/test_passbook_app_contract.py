@@ -2175,3 +2175,34 @@ def test_profile_create_same_as_takes_only_the_other_workspaces_password(machine
     import passbook_vault as vault
     env = {"HIVE_HOME": str(machine)}
     assert vault.password_opens(VAULT_PASSWORD, root=vault.workspace_root("second", environ=env))
+
+
+def test_one_time_approval_offers_touch_id_only_for_open_workspaces_and_keeps_password_fallback():
+    sheet = (UI.parent / "authorize.js").read_text(encoding="utf-8")
+    result = _run_in_node("const window = {};\n" + sheet + r"""
+    async function submit(available, unlocked, switchToPassword) {
+      const controls = {};
+      const container = {
+        dataset: {}, querySelectorAll: () => [],
+        querySelector: (name) => controls[name] ??= { focus() {}, value: "test-only" },
+      };
+      const review = {ok:true, request:{id:"first",code:"ABCD"}, workspace:"main",
+        workspaces:[{id:"main",hasProfile:true,unlocked}], operation:{keys:["EXAMPLE"]}, operationDigest:"reviewed"};
+      let decision;
+      const sheet = window.createPassbookAuthorization({container, esc:String, repaint() {}, touchId:() => available,
+        invoke:async (name, args) => {
+          if (name === "pending_authorization") return review;
+          decision = args;
+          return {request:{status:"approved", name:"Codex", id:args.id}};
+        }});
+      await sheet.load();
+      if (switchToPassword) controls["[data-auth-switch]"].onclick();
+      const shown = container.innerHTML.includes("Approve once with Touch ID");
+      const password = container.innerHTML.includes('id="authorize-password"');
+      controls["#authorize-request"].onsubmit({preventDefault() {}});
+      return [shown, password, decision.touchId, decision.password === "", decision.operationDigest];
+    }
+    Promise.all([submit(true,true,false), submit(true,true,true), submit(true,false,false),
+      submit(false,true,false), submit(true,undefined,false)]).then(rows => console.log(JSON.stringify(rows)));
+    """)
+    assert result == [[True, False, True, True, "reviewed"]] + [[False, True, False, False, "reviewed"]] * 4

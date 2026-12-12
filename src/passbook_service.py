@@ -111,6 +111,10 @@ def sealed_environment(environ: Mapping[str, str], cli: Path) -> dict[str, str]:
 
 
 def carries_secret(payload: Mapping[str, Any]) -> bool:
+    # Verify the service both when reviewing an operation and when sending
+    # the password or the window's confirmation of that exact operation.
+    if payload.get("op") == "managed" and payload.get("action") in ("authorize-inspect", "authorize-decide"):
+        return True
     return any(payload.get(field) for field in SECRET_FIELDS)
 
 

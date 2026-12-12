@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Opaque authorization links share the existing CLI and owner-password path.
+//! Opaque links identify the request. Owner verification stays in PassBook.
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -50,16 +50,27 @@ pub(crate) fn bounded_output(mut command: Command, input: Zeroizing<Vec<u8>>, ti
 fn refusal(code: Option<&str>) -> &'static str {
     match code {
         Some("authentication-failed") => "The password was not accepted.",
-        Some("authentication-required") => "Enter your PassBook password (at least 8 characters for a new workspace).",
-        Some("request-expired") => "This app authorization expired. Start again in HivemindOS.",
+        Some("authentication-required") => "Enter your PassBook password to continue.",
+        Some("request-expired") => "This request expired. Start a new one in the app that asked.",
+        Some("policy-denied") => "Your key permissions block this request. Check the app and destination allowed for each key.",
+        Some("missing-key") => "Choose a workspace that contains all the requested keys.",
+        Some("locked") => "This workspace is locked. Use your PassBook password to continue.",
+        Some("window-required") => "PassBook could not confirm Touch ID. Use your PassBook password instead.",
+        Some("storage-busy") => "PassBook is busy. Wait a moment and try again.",
+        Some("service-unverified") => "PassBook could not verify the connection. Restart PassBook before continuing.",
+        Some("invalid-challenge" | "invalid-proof" | "invalid-request") =>
+            "PassBook could not verify this request. Start a new one in the app that asked.",
+        Some("consent-required") => "Review your choices and confirm them to continue.",
+        Some("broker-unavailable" | "request-failed" | "outcome-unknown") =>
+            "PassBook could not confirm the result. Check the request status before trying again.",
         Some("already-resolved") => "This app authorization has already been answered.",
         Some("request-not-found") => "This app authorization is no longer available.",
-        Some("authorization-busy") => "Wait, then start a new app authorization in HivemindOS.",
+        Some("authorization-busy") => "Wait a moment before trying again. If this continues, start a new request.",
         Some("workspace-recovery-required") => "Recover the existing workspace before connecting this app.",
         Some("already-connected") => "Disconnect this app before choosing another workspace.",
         Some("background-unavailable") => "Background access is unavailable. Connect without it or use a supported device.",
         Some("broker-update-required") => "Finish updating PassBook and try again.",
-        _ => "This app authorization could not finish. Review the request and try again.",
+        _ => "PassBook could not confirm the result. Check the request status before trying again.",
     }
 }
 
@@ -103,24 +114,55 @@ pub fn dismiss(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn matches_review(review: &Value, id: &str, workspace: &str, digest: &str) -> bool {
+    crate::is_digest(digest)
+        && review.pointer("/request/id").and_then(Value::as_str) == Some(id)
+        && review.pointer("/request/status").and_then(Value::as_str) == Some("pending")
+        && review.get("operation").is_some_and(Value::is_object)
+        && review.get("operationDigest").and_then(Value::as_str) == Some(digest)
+        && review.get("workspaces").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|row| {
+            row.get("id").and_then(Value::as_str) == Some(workspace)
+                && row.get("unlocked").and_then(Value::as_bool) == Some(true)
+        }))
+}
+
 pub fn decide(id: String, decision: String, workspace: String, create_workspace: bool,
               background: bool, consent: bool, password: String, same_as: String,
-              operation_digest: Option<String>) -> Result<Value, String> {
+              operation_digest: Option<String>, touch_id: bool) -> Result<Value, String> {
     let password = Zeroizing::new(password);
     if password.len() > 4096 { return Err("The password is too long.".into()); }
-    {
+    let check_pending = || -> Result<(), String> {
         let pending = PENDING.lock().map_err(|_| "This app authorization is unavailable.")?;
         if pending.as_deref() != Some(&id) { return Err("The request on screen has changed. Review it again.".into()); }
+        Ok(())
+    };
+    check_pending()?;
+    if touch_id {
+        if decision != "allow" || !consent || create_workspace || background || !same_as.is_empty() || !password.is_empty() {
+            return Err(refusal(Some("invalid-request")).into());
+        }
+        let review = exchange("authorize-inspect", json!({"requestId": id}))?;
+        if !matches_review(&review, &id, &workspace, operation_digest.as_deref().unwrap_or_default()) {
+            return Err("Check that this workspace is unlocked and review the request again.".into());
+        }
+        check_pending()?;
+        // Only this native prompt can produce a window confirmation. A new
+        // link arriving while the owner answers must not inherit it.
+        let prompt = format!("approve request {} once", id[..8].to_ascii_uppercase());
+        passbook_biometric::authenticate(&prompt)
+            .map_err(|_| "Touch ID didn’t finish. Try again or use your PassBook password.")?;
+        check_pending()?;
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Decision<'a> { request_id: &'a str, decision: &'a str, workspace: &'a str,
         create_workspace: bool, background: bool, consent: bool, password: &'a str,
         // "Use the same password as" this workspace: the password above is that workspace's, checked by opening it.
-        same_as: &'a str, #[serde(skip_serializing_if = "Option::is_none")] operation_digest: Option<&'a str> }
+        same_as: &'a str, #[serde(skip_serializing_if = "Option::is_none")] operation_digest: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")] touch_id: Option<bool> }
     let result = exchange("authorize-decide", Decision { request_id: &id, decision: &decision,
         workspace: &workspace, create_workspace, background, consent, password: &password,
-        same_as: same_as.trim(), operation_digest: operation_digest.as_deref() })?;
+        same_as: same_as.trim(), operation_digest: operation_digest.as_deref(), touch_id: touch_id.then_some(true) })?;
     // The owner approved this exact ID. A link arriving while the CLI runs is
     // a separate pending request; keep it and never block the UI event thread.
     if let Ok(mut pending) = PENDING.lock() {
@@ -131,7 +173,28 @@ pub fn decide(id: String, decision: String, workspace: String, create_workspace:
 
 #[cfg(test)]
 mod tests {
-    use super::link_id;
+    use super::{link_id, matches_review, refusal};
+    #[test]
+    fn only_a_pending_operation_in_the_selected_open_workspace_can_prompt() {
+        let digest = "a".repeat(64);
+        let mut review = serde_json::json!({"request":{"id":"first","status":"pending"}, "operation":{},
+            "operationDigest":digest, "workspaces":[{"id":"main","unlocked":true},{"id":"other","unlocked":false}]});
+        assert!(matches_review(&review, "first", "main", &digest));
+        assert!(!matches_review(&review, "second", "main", &digest));
+        assert!(!matches_review(&review, "first", "main", &"b".repeat(64)));
+        assert!(!matches_review(&review, "first", "other", &digest));
+        review["request"]["status"] = serde_json::json!("approved");
+        assert!(!matches_review(&review, "first", "main", &digest));
+    }
+
+    #[test]
+    fn permissions_and_locked_workspace_have_different_repairs() {
+        assert!(refusal(Some("policy-denied")).contains("permissions"));
+        assert!(refusal(Some("locked")).contains("password"));
+        assert!(refusal(Some("storage-busy")).contains("busy"));
+        assert!(refusal(Some("broker-unavailable")).contains("status"));
+    }
+
     #[test]
     fn links_carry_exactly_one_opaque_identifier() {
         assert_eq!(link_id("passbook://authorize?requestId=0123456789abcdef0123456789abcdef"), Some("0123456789abcdef0123456789abcdef"));

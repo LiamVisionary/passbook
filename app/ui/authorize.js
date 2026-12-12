@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // This sheet uses names-only broker metadata. Passwords go only to the native
 // decision command; the requesting application receives a signed status poll.
-window.createPassbookAuthorization = function ({ invoke, container, esc, repaint }) {
+window.createPassbookAuthorization = function ({ invoke, container, esc, repaint, touchId = () => false }) {
   let current = null, choice = "", sameAs = "", background = false, consent = false;
-  let busy = false, error = "", done = null, failure = null, needsReload = false, generation = 0;
+  let typing = false, busy = false, error = "", done = null, failure = null, needsReload = false, generation = 0;
   const freshName = (rows) => {
     let name = "hivemindos", suffix = 1;
     while (rows.some((row) => row.id === name)) name = `hivemindos-${++suffix}`;
@@ -103,6 +103,8 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
   }
   function paintOperation() {
     const { request, operation, workspaces } = current;
+    const canTouch = selected()?.unlocked === true && touchId();
+    const useTouch = canTouch && !typing;
     container.innerHTML = `<div class="awrap"><div class="acard"><div class="ahead">
       <h1>Approve ${esc(asker(request))}'s request?</h1>
       ${request.askerVerified ? "" : '<p class="aorigin">PassBook could not confirm which app this is. The name is what the request says.</p>'}
@@ -116,26 +118,35 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
           <div class="asame" role="group" aria-labelledby="authorize-workspace-label">
             ${workspaces.map((row) => `<button type="button" aria-pressed="${choice === row.id}" data-auth-workspace="${esc(row.id)}" ${busy ? "disabled" : ""}>${esc(row.name)}</button>`).join("")}
           </div></div>
-        <div class="akey"><label class="aplain" for="authorize-password">PassBook password</label>
-          <input id="authorize-password" type="password" autocomplete="current-password" maxlength="4096" required ${busy ? "disabled" : ""}></div>
+        ${useTouch ? "" : `<div class="akey"><label class="aplain" for="authorize-password">PassBook password</label>
+          <input id="authorize-password" type="password" autocomplete="current-password" maxlength="4096" required ${busy ? "disabled" : ""}></div>`}
         ${error ? `<p class="aerr" role="alert">${esc(error)}</p>` : ""}
         <div class="arow"><button class="aghost" type="button" data-auth-deny ${busy ? "disabled" : ""}>Decline</button>
-          <button class="aprimary" type="submit" ${busy || !choice ? "disabled" : ""}>${busy ? "Approving…" : "Approve once"}</button></div>
-      </form></div></div>`;
-    container.querySelectorAll("[data-auth-workspace]").forEach((button) => button.onclick = () => {
-      choice = button.dataset.authWorkspace;
+          <button class="aprimary" type="submit" ${busy || !choice ? "disabled" : ""}>${busy ? "Approving…" : useTouch ? "Approve once with Touch ID" : "Approve once"}</button></div>
+      </form>
+      ${canTouch ? `<button class="alink" data-auth-switch ${busy ? "disabled" : ""}>${typing ? "Use Touch ID instead" : "Use PassBook password instead"}</button>` : ""}
+      </div></div>`;
+    if (canTouch) container.querySelector("[data-auth-switch]").onclick = () => {
+      typing = !typing;
       error = "";
       paint(true);
-      container.querySelector("#authorize-password").focus();
+      container.querySelector("#authorize-password")?.focus();
+    };
+    container.querySelectorAll("[data-auth-workspace]").forEach((button) => button.onclick = () => {
+      choice = button.dataset.authWorkspace;
+      typing = false;
+      error = "";
+      paint(true);
+      container.querySelector("#authorize-password")?.focus();
     });
     container.querySelector("[data-auth-deny]").onclick = () => decide("deny", "");
     container.querySelector("#authorize-request").onsubmit = (event) => {
       event.preventDefault();
-      void decide("allow", container.querySelector("#authorize-password").value);
+      void decide("allow", useTouch ? "" : container.querySelector("#authorize-password").value, useTouch);
     };
     return true;
   }
-  async function decide(decision, password) {
+  async function decide(decision, password, useTouch = false) {
     if (!current || busy) return;
     const id = current.request.id;
     busy = true; error = ""; paint(true);
@@ -143,7 +154,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       done = await invoke("decide_authorization", { id, decision, workspace: choice === "new" ? freshName(current.workspaces) : choice,
         createWorkspace: current.operation ? false : creating(), background: current.operation ? false : background,
         consent: current.operation ? decision === "allow" : consent, password, sameAs: matching()?.id || null,
-        operationDigest: current.operationDigest ?? null });
+        operationDigest: current.operationDigest ?? null, touchId: useTouch });
       current = null;
     } catch (caught) { error = String(caught); }
     finally { password = ""; busy = false; paint(true); if (needsReload) { needsReload = false; void load(); } }
@@ -156,7 +167,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       if (loading !== generation) return;
       if (next?.ok === false) { failure = next; current = null; done = null; repaint(); paint(true); return; }
       if (!next || current?.request.id === next.request.id) return;
-      current = next; done = null; failure = null; error = ""; consent = false;
+      current = next; done = null; failure = null; error = ""; consent = false; typing = false;
       sameAs = "";
       // Nothing connected yet: the machine's existing keys, as before. Already connected: the first workspace
       // HivemindOS does not have yet, since a second request is how it asks for another.

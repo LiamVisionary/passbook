@@ -16,7 +16,7 @@ A `passbook use` request that says `surface: "requests"` is not answered in the
 password window at all. It is put to its owner as every other use of a key is
 (passbook_broker `review_operation`): the request card, with how long the yes
 stands, Touch ID, a notification, and a standing yes that covers the next one.
-The password window remains for a command line from before 2026-12-11.
+The one-time approval window also accepts Touch ID for an open workspace.
 """
 from __future__ import annotations
 
@@ -94,6 +94,14 @@ def _operation_digest(operation):
     return sha256(canonical(operation).encode()).hexdigest()
 
 
+def _open_key(root, workspace, broker):
+    from passbook_integrations import vault, workspace_path
+    dek, profile = broker._held_dek(workspace)
+    if profile and profile == vault.active_profile_id(root=workspace_path(root, workspace).parent):
+        return dek
+    return None
+
+
 def _approve_operation(row, body, workspace, root, tx, broker):
     from passbook_integrations import _password_key, record
     from passbook_managed_use import _policy_denials, _raw
@@ -107,11 +115,18 @@ def _approve_operation(row, body, workspace, root, tx, broker):
         raise ManagedError("This operation is restricted by your key permissions.", "policy-denied")
     if any(not _raw(root, workspace).get(key) for key in keys):
         raise ManagedError("Choose a workspace that contains the requested keys.", "missing-key")
-    dek, _ = _password_key(root, workspace, body.get("password"))
-    if broker._held_dek(workspace)[0] != dek:
-        opened = broker._signin({"workspace": workspace, "password": body["password"], "app": "codex"}, root, None)
-        if not opened.get("ok"):
-            raise ManagedError("This workspace could not be opened.", "locked")
+    if body.get("touchId"):
+        # The signed window proved presence. Only the selected, still-open
+        # workspace can seal this answer; never silently reopen another one.
+        dek = _open_key(root, workspace, broker)
+        if dek is None:
+            raise ManagedError("Unlock this workspace with your PassBook password.", "locked")
+    else:
+        dek, _ = _password_key(root, workspace, body.get("password"))
+        if broker._held_dek(workspace)[0] != dek:
+            opened = broker._signin({"workspace": workspace, "password": body["password"], "app": "codex"}, root, None)
+            if not opened.get("ok"):
+                raise ManagedError("This workspace could not be opened.", "locked")
     row.update(workspace=workspace, status="approved")
     row["approval"] = managed_store.authority_seal("app-operation", row, dek)
     record(root, binding, "approve", keys, request_id=row["id"], agent_id=row.get("asker") or "", granted=True)
@@ -260,7 +275,8 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     if not isinstance(body, dict):
         raise ManagedError("This app authorization is invalid.")
     allowed = {"requestId"} if action != "authorize-decide" else {
-        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs", "operationDigest"}
+        "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs",
+        "operationDigest", "touchId"}
     if set(body) - allowed:
         raise ManagedError("This app authorization contains unsupported information.")
     row = _request(body, tx)
@@ -287,6 +303,8 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         if row["app"] == "codex":
             operation = row["operation"]
             workspaces = [item for item in _workspace_rows(root) if item["hasProfile"]]
+            for item in workspaces:
+                item["unlocked"] = _open_key(root, item["id"], broker) is not None
             return {"ok": True, "request": summary, "workspaces": workspaces,
                     "workspace": next((item["id"] for item in workspaces if item["id"] == "main"), None),
                     "operation": {key: operation[key] for key in ("keys", "operation", "destination", "reason")},
@@ -299,6 +317,14 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
                 "backgroundAvailable": passbook_keystore.available()}
     if action != "authorize-decide":
         raise ManagedError("This app authorization is not supported.")
+    if "touchId" in body:
+        if (body["touchId"] is not True or row["app"] != "codex" or body.get("decision") != "allow"
+                or body.get("background") is not False or body.get("createWorkspace") is not False
+                or body.get("password") or body.get("sameAs")):
+            raise ManagedError("Touch ID is available only for a one-time request.")
+        # Only this fixed proof is accepted. No ticket or identity from the body.
+        if not broker._owner_proof({"window": True}, root, envelope.get("_caller"))[0]:
+            raise ManagedError("Confirm this request in PassBook.", "window-required")
     if body.get("decision") == "deny":
         # Refusal reduces authority and does not require a password. There is
         # still no enrollment, credential access, or result pickup via the link.

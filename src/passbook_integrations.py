@@ -420,7 +420,8 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
     try:
         action = text(envelope.get("action"), limit=32, required=True)
         store = Store(root)
-        if action in {"authorize-begin", "authorize-status", "authorize-cancel", "authorize-use"}:
+        if action in {"authorize-begin", "authorize-status", "authorize-cancel", "authorize-use",
+                      "authorize-inspect", "authorize-decide"}:
             from passbook_managed_authorize import handle as authorize
             from passbook_managed_use import execute
             try:
@@ -456,9 +457,6 @@ def handle(envelope: Mapping[str, Any], root: Path, broker: Any) -> dict[str, An
                 with store.transaction() as tx:
                     return web_link.revoke(str(body.get("did") or ""), tx)
         with store.transaction() as tx:
-            if action in {"authorize-inspect", "authorize-decide"}:
-                import passbook_managed_authorize
-                return passbook_managed_authorize.handle(action, envelope, root, tx, broker)
             if action in {"state", "begin"} and not envelope.get("signature"):
                 return _state(root, tx, None, broker)
             if action == "recovery-pair":

@@ -2249,7 +2249,7 @@ Use the copy button to put it on the clipboard."
     if (asked && shown.wait) until = new Date(asked + shown.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
     const label = choices.find((c) => c.for === span)?.label || "";
     const wide = wideRequest(shown);
-    const allowWords = wide && wideProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
+    const allowWords = (wide || (shown.operation && !span)) && wideProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
       : label && span ? `Allow for ${label.toLowerCase()}` : "Allow";
     // The password box lives in this layer, not in `main`, so the paint that keeps typing there does not reach it.
     const typed = heldTyping(reqLayer);
@@ -5980,7 +5980,7 @@ Use the copy button to put it on the clipboard."
         <div class="go">
           <button class="yes" data-ok="${esc(p.id)}" data-for="${esc(span)}"
             data-asking="${esc(askingWords(p, span, choices.find((c) => c.for === span)?.label || ""))}"
-            ${busy || (wide && !wideAck[p.id]) ? "disabled" : ""}>${wide && wideProof(p) === "touch" ? `Allow with ${esc(biometry.label || "Touch ID")}` : "Allow"}</button>
+            ${busy || (wide && !wideAck[p.id]) ? "disabled" : ""}>${(wide || (p.operation && !span)) && wideProof(p) === "touch" ? `Allow with ${esc(biometry.label || "Touch ID")}` : "Allow"}</button>
           <button data-no="${esc(p.id)}" ${busy ? "disabled" : ""}>Don\u2019t allow</button>
           ${standing ? `<span class="hint">You can end it here at any time.</span>` : ""}
         </div>
@@ -9201,7 +9201,8 @@ Use the copy button to put it on the clipboard."
     if (go) go.onclick = () => submitAdd();
   }
 
-  const authorization = window.createPassbookAuthorization({ invoke, container: ask, esc, repaint: paint });
+  const authorization = window.createPassbookAuthorization({ invoke, container: ask, esc, repaint: paint,
+    touchId: () => biometry.available && biometry.kind === "touch-id" });
   const webLink = window.createPassbookWebLink({ invoke, container: ask, esc, repaint: paint });
   // A change to the rules, waiting for its owner (rules.js). `state.access.rules` says whether one is.
   // How this Mac proves its owner there: Touch ID first, as the other approvals; a passkey where the page can run one.

@@ -110,6 +110,7 @@ def test_just_once_is_once(asked):
     asked.site_allowed()
     first, shown = asked.use([("read", True, "")])
     assert first["ok"] and len(shown) == 1
+    assert shown[0]["operation"] is True
     assert access.sessions(root=asked.root) == []
     second, shown = asked.use([("read", True, "")])
     assert second["ok"] and len(shown) == 1 and len(asked.calls) == 2

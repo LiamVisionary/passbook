@@ -636,7 +636,7 @@ def _queue(app: str, keys: list[str], reason: str,
            caller: Mapping[str, Any] | None = None, agent: str = "",
            account: str = "", face: Mapping[str, str] | None = None,
            host: str = "", matches: Mapping[str, str] | None = None,
-           once_only: bool = False, command: str = "") -> tuple[str, threading.Event]:
+           once_only: bool = False, command: str = "", operation: bool = False) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
@@ -658,6 +658,8 @@ def _queue(app: str, keys: list[str], reason: str,
             if party:
                 same["_party"] = party
                 _ASKERS[party] = time.time()
+            if operation:
+                same["operation"] = True
             joined = (same["id"], same["event"])
         else:
             joined = None
@@ -700,6 +702,7 @@ def _queue(app: str, keys: list[str], reason: str,
                         if kind == "read" else []),
             # Asked by a program PassBook cannot name: a yes is for this use, and no span is offered or taken.
             "_once": bool(once_only),
+            **({"operation": True} if operation else {}),
             "_party": party,
             # The span the owner picked in the agent's chat, for which Touch ID was asked at once; "" when none.
             "touch_id": wish.get("span", ""),
@@ -2820,7 +2823,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
                                    root=root, caller=caller, agent=agent, account=account, face=face,
-                                   once_only=once_only)
+                                   once_only=once_only, operation=operation)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -4331,8 +4334,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         # for the owner's window and the record (passbook_managed_authorize `_asker`). Only this service can say
         # it, so whatever the request carried under the name goes first.
         payload = {name: value for name, value in payload.items() if name not in ("vouchedAgent", "_caller")}
-        if payload.get("action") == "authorize-begin":
-            # The asking process, as this socket saw it: the request card says where it runs (`review_operation`).
+        if payload.get("action") in ("authorize-begin", "authorize-decide"):
+            # Only the socket identifies the asker or the child of the signed window answering with Touch ID.
             payload["_caller"] = dict(caller or {})
         if payload.get("action") == "authorize-begin" and _signed_agents_on():
             signed = _signed_agent_of(int((caller or {}).get("pid") or 0))

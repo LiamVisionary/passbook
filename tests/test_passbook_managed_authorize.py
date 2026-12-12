@@ -391,3 +391,62 @@ def test_a_connected_app_asks_for_another_workspace_and_takes_a_proven_password(
                   consent=True, createWorkspace=True, password=PASSWORD, sameAs="main")
     assert right["ok"] and right["request"]["status"] == "approved", right
     assert [row["workspace"] for row in app.call("state")["connections"]] == ["main", "client"]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("signed", "approved"), ("spoof", "window-required"), ("other-app", "window-required"),
+    ("changed", "invalid-challenge"), ("locked", "locked"), ("different-profile", "locked"),
+    ("restricted", "policy-denied"), ("background", "invalid-request"), ("connect", "invalid-request"),
+])
+def test_touch_id_only_approves_one_reviewed_operation_in_the_signed_window(root, calls, monkeypatch, case, expected):
+    import passbook_broker as broker
+    import passbook_managed_use as use
+    from test_passbook_integrations import operation
+
+    host, client = Installation(root), Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"API_KEY": "synthetic-test-key"}})["ok"]
+    request = {"app": "hivemindos"} if case == "connect" else {"app": "codex", "operation": operation()}
+    rid = client.call("authorize-begin", {"publicKey": client.public, **request})["request"]["id"]
+    review = owner(host, "authorize-inspect", rid)
+    if case != "connect":
+        assert next(row for row in review["workspaces"] if row["id"] == "main")["unlocked"]
+    monkeypatch.setattr(broker, "_answered_through", lambda who, *_: {1: "PassBook window", 2: "HivemindOS"}.get(who["pid"]))
+    if case == "locked":
+        broker._forget_dek("main")
+        assert not owner(host, "authorize-inspect", rid)["workspaces"][0]["unlocked"]
+    if case == "different-profile":
+        held, _ = broker._held_dek("main")
+        monkeypatch.setattr(broker, "_held_dek", lambda workspace: (held, "changed"))
+    if case == "restricted":
+        monkeypatch.setattr(use, "_policy_denials", lambda *args: ["API_KEY"])
+    body = {"requestId": rid, "decision": "allow", "workspace": "main", "createWorkspace": False,
+            "background": case == "background", "consent": True, "password": "", "touchId": True,
+            "operationDigest": "other" if case == "changed" else review.get("operationDigest")}
+    envelope = {"op": "managed", "action": "authorize-decide", "body": body, "_caller": {"pid": 1}}
+    caller = {"pid": {"spoof": 3, "other-app": 2}.get(case, 1)}
+    answer = broker._handle(envelope, root, caller)
+    assert calls == []
+    if case != "signed":
+        assert answer["code"] == expected
+        assert client.call("authorize-status", {"requestId": rid})["request"]["status"] == "pending"
+        return
+    assert answer["request"]["status"] == "approved"
+    assert broker._handle(envelope, root, caller)["code"] == "already-resolved"
+    assert client.call("state")["code"] == "not-connected"
+    for _ in range(2):
+        assert client.call("authorize-use", {"requestId": rid})["ok"]
+    assert len(calls) == 1
+
+
+def test_authorization_decision_reports_busy_without_answering(root, monkeypatch):
+    client = Installation(root)
+    rid = client.call("authorize-begin", {"app": "hivemindos", "publicKey": client.public})["request"]["id"]
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.Store, "transaction", busy)
+        assert owner(client, "authorize-decide", rid, decision="deny")["code"] == "storage-busy"
+    assert client.call("authorize-status", {"requestId": rid})["request"]["status"] == "pending"

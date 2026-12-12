@@ -103,6 +103,8 @@ def test_what_counts_as_a_secret_on_its_way_to_the_service():
     assert service.carries_secret({"op": "signin", "password": "x"})
     assert service.carries_secret({"op": "signin", "prf_secret": "x"})
     assert service.carries_secret({"op": "seal_values", "values": {"A": "1"}})
+    assert service.carries_secret({"op": "managed", "action": "authorize-decide", "body": {"password": "x"}})
+    assert service.carries_secret({"op": "managed", "action": "authorize-decide", "body": {"touchId": True}})
     assert not service.carries_secret({"op": "ping"})
     assert not service.carries_secret({"op": "signin", "password": ""})
 

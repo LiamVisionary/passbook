@@ -4,6 +4,19 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.72] — 2026-12-13
+
+### Faster unlocking for large vaults and clearer messages when a push is blocked
+
+- Fixed a sign-in timeout that could leave the window stuck on “Unlocking…”
+  even after the vault opened. PassBook now checks long access histories
+  in the background while you work.
+- Fixed a case where the background service stopped while you were entering
+  your password. PassBook starts it again before submitting your sign-in.
+- `passbook push` now explains when a workspace blocks a direct push or an
+  approval is pending or declined. It asks you to sign in only when the vault
+  is locked.
+
 ## [1.10.71] — 2026-12-11
 
 - One updater. Updating the app now moves the background service onto the new

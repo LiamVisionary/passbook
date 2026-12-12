@@ -4,6 +4,17 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.73] — 2026-12-13
+
+### Approve one-time requests with Touch ID
+
+- On a Mac with Touch ID, you can approve a single request in an unlocked
+  workspace with your fingerprint. The one-time approval window also lets
+  you choose your PassBook password.
+- PassBook now explains when permissions block a request, a workspace is
+  locked, or a request has changed. You can tell when to wait and when
+  to check your settings.
+
 ## [1.10.72] — 2026-12-13
 
 ### Faster unlocking for large vaults and clearer messages when a push is blocked

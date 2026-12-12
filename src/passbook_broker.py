@@ -1583,13 +1583,45 @@ def _ledger_key(dek: bytes) -> bytes:
     return _hmac.new(bytes(dek), b"passbook/v2/ledger-head", hashlib.sha256).digest()
 
 
-def _vouch_for_the_record(dek: bytes | None, root: Path | None) -> None:
-    """Start, or stop, vouching for the access record as the machine store's vault opens and shuts.
+# Repeated unlocks while an archive is being checked share one reader per store.
+_RECORD_CHECK_LOCK = threading.Lock()
+_RECORD_CHECKS: dict[Path, set[str]] = {}
 
-    Before it starts, the head left by the last sign-in is checked against the record as it is now: that is
-    the one moment a record cut or rewritten while nobody was signed in can be seen, because the next row this
-    service writes replaces the head. What is found is written into the record itself.
-    """
+
+def _report_record_check(found: Mapping[str, Any], root: Path) -> None:
+    if found.get("state") == "altered":
+        _record("denied", ["*"], app="passbook-record", granted=False,
+                reason=f"the access record failed its check at sign-in: {found['detail']}"[:200], root=root)
+
+
+def _check_record_in_background(root: Path, head: str) -> None:
+    import passbook_stamp
+
+    def check() -> None:
+        while True:
+            with _RECORD_CHECK_LOCK:
+                pending = _RECORD_CHECKS[root]
+                if not pending:
+                    del _RECORD_CHECKS[root]
+                    return
+                heads = pending.copy()
+                pending.clear()
+            try:
+                found = passbook_stamp.verify_recorded_heads(heads, root=root)
+            except Exception:  # A malformed archive must never leave the reader stuck.
+                found = {"state": "altered", "detail": "The access record could not be verified."}
+            _report_record_check(found, root)
+
+    with _RECORD_CHECK_LOCK:
+        if root in _RECORD_CHECKS:
+            _RECORD_CHECKS[root].add(head)
+            return
+        _RECORD_CHECKS[root] = {head}
+        threading.Thread(target=check, name="passbook-record-check", daemon=True).start()
+
+
+def _vouch_for_the_record(dek: bytes | None, root: Path | None) -> None:
+    """Authenticate the old head now. Reading years of history must not delay an unlock."""
     try:
         import hashlib
         import hmac as _hmac
@@ -1599,12 +1631,14 @@ def _vouch_for_the_record(dek: bytes | None, root: Path | None) -> None:
             passbook_stamp.set_head_signer(None)
             return
         key = _ledger_key(dek)
-        passbook_stamp.set_head_signer(
-            lambda proof_hash: _hmac.new(key, str(proof_hash).encode("utf-8"), hashlib.sha256).hexdigest())
-        found = passbook_stamp.verify_head(root=root)
-        if found.get("state") == "altered":
-            _record("denied", ["*"], app="passbook-record", granted=False,
-                    reason=f"the access record failed its check at sign-in: {found['detail']}"[:200], root=root)
+        place = store_root(root)
+        head = passbook_stamp.start_head_signing(
+            lambda proof_hash: _hmac.new(key, str(proof_hash).encode("utf-8"), hashlib.sha256).hexdigest(),
+            root=place)
+        if isinstance(head, str):
+            _check_record_in_background(place, head)
+        else:
+            _report_record_check(head, place)
     except Exception:  # noqa: BLE001 — a sign-in never fails over the record's bookkeeping
         pass
 

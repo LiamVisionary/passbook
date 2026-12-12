@@ -217,3 +217,58 @@ def test_every_rewrite_is_noticed_not_only_the_first(record):
                         encoding="utf-8")
         stamp.stamp(op="read", keys=["DEMO_KEY"], app=f"use-{round_}", granted=True, reason="demo", root=root)
         assert _rows(path)[-2]["app"] == "passbook-record", round_
+
+
+def test_unlock_returns_while_audit_checks_the_previous_signed_row(tmp_path, monkeypatch):
+    """Re-signing a large store must neither wait on the archive nor verify the new head in place of the old."""
+    import threading
+    import passbook_broker as broker
+    import passbook_vault as vault
+
+    for name in ("HIVE_ENV_FILES", "APP_SANDBOX_CONTAINER_ID", "HIVE_WORKSPACE", "HIVE_WORKSPACE_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path))
+    monkeypatch.setattr(vault, "SCRYPT_N", 1 << 12)
+    password = "synthetic unlock test password"
+    profile = vault.create_profile("Owner", password=password, root=tmp_path)["id"]
+    payload = {"op": "signin", "workspace": "main", "profile": profile, "password": password}
+    broker._forget_dek()
+    assert broker._handle(payload, tmp_path)["ok"]
+    broker._forget_dek()
+    path = stamp.proof_path(tmp_path)
+    # A missing signed row looks like an intact shorter record once a new sign-in has been appended.
+    path.write_bytes(b"")
+    entered, release, reported = threading.Event(), threading.Event(), threading.Event()
+    original, record = stamp.recompute_proof_hash, broker._record
+    stamp.stamp(op="read", keys=["DEMO"], app="demo", root=tmp_path)
+
+    def paused(row):
+        if row.get("app") == "demo":
+            entered.set()
+            release.wait(5)
+        return original(row)
+
+    def observe(*args, **kwargs):
+        record(*args, **kwargs)
+        if kwargs.get("app") == "passbook-record":
+            reported.set()
+
+    monkeypatch.setattr(stamp, "recompute_proof_hash", paused)
+    monkeypatch.setattr(broker, "_record", observe)
+    answers = []
+    attempt = threading.Thread(target=lambda: answers.append(broker._handle(payload, tmp_path)))
+    attempt.start()
+    try:
+        assert entered.wait(3)
+        attempt.join(1)
+        assert not attempt.is_alive(), "the window is still waiting for the history scan"
+        assert answers[0]["ok"]
+        assert broker._handle({"op": "vault", "workspace": "main"}, tmp_path)["unlocked"]
+        assert _rows(path)[-1]["op"] == "signin"
+        release.set()
+        assert reported.wait(3)
+        assert "cut or rewritten" in _rows(path)[-1]["reason"]
+    finally:
+        release.set()
+        attempt.join(5)
+        broker._forget_dek()

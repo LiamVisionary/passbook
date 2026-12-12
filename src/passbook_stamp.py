@@ -686,23 +686,31 @@ def verify_chain(*, root: Path | None = None) -> dict[str, Any]:
     (a writer that never stamped leaves no trace), only that what is written has
     not been altered since.
     """
+    return _verify_chain(root, set())
+
+
+def _verify_chain(root: Path | None, missing: set[str]) -> dict[str, Any]:
+    """Stream each segment once, crossing off signed hashes as we verify them."""
     path = proof_path(root)
     segments = _archives(path) + ([path] if path.exists() else [])
-    texts: list[str] = []
-    for segment in segments:
-        try:
-            texts.append(_segment_text(segment))
-        except (OSError, UnicodeDecodeError, EOFError):
-            texts.append("")  # an unreadable segment shows up as the break after it
     if not segments:
         return {"ok": True, "rows": 0, "breaks": [], "detail": "No access ledger on this machine yet."}
 
-    # The archived segments and the ledger, oldest first, are one chain.
-    lines = (item for text in texts for item in text.split("\n") if item.strip())
+    def lines() -> Iterable[str]:
+        for segment in segments:
+            try:
+                opener = gzip.open if segment.name.endswith(".gz") else open
+                with opener(segment, "rt", encoding="utf-8") as stream:
+                    for line in stream:
+                        if line.strip():
+                            yield line.rstrip("\n")
+            except (OSError, UnicodeDecodeError, EOFError):
+                breaks.append(ChainBreak(row=count + 1, reason="unreadable segment"))
+
     breaks: list[ChainBreak] = []
     expected_previous: str | None = None
     count = 0
-    for index, line in enumerate(lines, start=1):
+    for index, line in enumerate(lines(), start=1):
         count += 1
         try:
             row = json.loads(line)
@@ -719,6 +727,8 @@ def verify_chain(*, root: Path | None = None) -> dict[str, Any]:
         recomputed = recompute_proof_hash(row)
         if row.get("proofHash") != recomputed:
             breaks.append(ChainBreak(row=index, reason="row contents do not match its own hash"))
+        elif missing:
+            missing.discard(recomputed)
         expected_previous = row.get("proofHash") if isinstance(row.get("proofHash"), str) else recomputed
     return {
         "ok": not breaks,
@@ -830,11 +840,29 @@ def verify_head(*, root: Path | None = None) -> dict[str, Any]:
     Only meaningful in the process that holds the key (`set_head_signer`); elsewhere it says it cannot check.
     `state` is one of: `unchecked` (no key here), `none` (nothing vouched for yet), `ok`, or `altered`.
     """
-    signer = _HEAD_SIGNER
+    head = _authenticated_head(proof_path(root), _HEAD_SIGNER)
+    if isinstance(head, dict):
+        return head
+    return verify_recorded_heads({head}, root=root)
+
+
+def start_head_signing(signer: Callable[[str], str], *, root: Path | None) -> str | dict[str, Any]:
+    """Authenticate the previous head before any new receipt can replace it.
+
+    Only the public hash goes to the archive reader. It needs neither the key nor
+    an open session and cannot accidentally check a newer sign-in's receipt.
+    """
+    path = proof_path(root)
+    with _FileLock(path.with_suffix(path.suffix + ".lock")):
+        head = _authenticated_head(path, signer)
+        set_head_signer(signer)
+        return head
+
+
+def _authenticated_head(path: Path, signer: Callable[[str], str] | None) -> str | dict[str, Any]:
     if signer is None:
         return {"ok": True, "state": "unchecked",
                 "detail": "Not checked against the signed-in service's record: the vault is locked."}
-    path = proof_path(root)
     try:
         head = json.loads(path.with_name(HEAD_FILENAME).read_text(encoding="utf-8"))
         last, mac = str(head["last"]), str(head["mac"])
@@ -852,17 +880,14 @@ def verify_head(*, root: Path | None = None) -> dict[str, Any]:
         return {"ok": False, "state": "altered",
                 "detail": "The record's head is older than the last one PassBook's service wrote: an earlier copy "
                           "of the record was put back."}
-    chain = verify_chain(root=root)
-    segments = _archives(path) + ([path] if path.exists() else [])
-    found = False
-    for segment in segments:
-        try:
-            text = _segment_text(segment)
-        except (OSError, UnicodeDecodeError, EOFError):
-            continue
-        if f'"proofHash":"{last}"' in text:
-            found = True
-    if not found:
+    return last
+
+
+def verify_recorded_heads(heads: set[str], *, root: Path | None) -> dict[str, Any]:
+    """Check the chain and the presence of each previously authenticated row."""
+    missing = set(heads)
+    chain = _verify_chain(root, missing)
+    if missing:
         return {"ok": False, "state": "altered",
                 "detail": "Rows PassBook's service wrote are no longer in the record: it was cut or rewritten."}
     if not chain["ok"]:

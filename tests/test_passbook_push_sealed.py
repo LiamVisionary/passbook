@@ -94,6 +94,42 @@ def test_the_value_really_is_sealed_and_unreadable_here(machine):
     assert access.read_policy()["reads"] == "sealed"
 
 
+def test_push_only_suggests_signin_when_locked(machine, monkeypatch, capsys):
+    import passbook_cli as cli
+
+    home, run, landed = machine
+    policy = access.read_policy()
+    policy["reads"] = "open"
+    access.write_policy(policy)
+    monkeypatch.setattr(passbook, "_UNSEALER", None)
+    monkeypatch.setattr(passbook_broker, "_OWNER_SAID", {})
+    real_ask = passbook_broker._ask
+    reason = "declined"
+
+    def answer(payload, **kwargs):
+        if payload["op"] == "request":
+            return {"ok": True, "granted": {}, "why": {"API_KEY": reason}}
+        return real_ask(payload, **kwargs)
+
+    monkeypatch.setattr(passbook_broker, "_ask", answer)
+    for reason, message in [("declined", "did not allow"), ("no answer in time", "30 minutes"),
+                            ("", "open")]:
+        assert cli._value_for_push("API_KEY", "passbook-push") == ("", 1)
+        err = capsys.readouterr().err
+        assert message in err and "passbook signin" not in err
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(passbook_broker, "vault_status", lambda: {
+            "ok": False, "status": "unavailable", "unlocked": None, "error": "Cannot reach PassBook."})
+        assert cli._value_for_push("API_KEY", "passbook-push") == ("", 1)
+        err = capsys.readouterr().err
+        assert "Cannot reach PassBook" in err and "passbook signin" not in err
+    assert passbook_broker.signout()["ok"]
+    result = run(["push", "API_KEY", "--to", "wrangler:edge"])
+    assert result.returncode == 1 and "passbook signin" in result.stderr
+    assert not (landed / "wrangler-edge").exists()
+    _clean(result)
+
+
 def test_a_push_on_a_sealed_store_goes_through_a_grant(machine):
     home, run, landed = machine
     pushed = run(["push", "API_KEY", "--to", "wrangler:edge"])

@@ -210,6 +210,30 @@ def test_managed_refusal_does_not_tell_codex_to_sign_in(root, inherited_managed_
     assert "passbook signin" not in output.err
 
 
+@pytest.mark.parametrize("workspace", ["main", "legacy"])
+def test_push_reports_managed_refusal_even_when_signed_in(root, inherited_managed_main, monkeypatch, capsys, workspace):
+    import passbook_cli as cli
+    import passbook_services as services
+
+    monkeypatch.setenv("HIVE_WORKSPACE", "main")
+    monkeypatch.delenv("PASSBOOK_GRANT", raising=False)
+    monkeypatch.setattr(passbook, "_UNSEALER", None)
+    monkeypatch.setattr(broker, "_OWNER_SAID", {})
+    monkeypatch.setattr(broker, "_ask", lambda payload, **kwargs: broker._handle(payload, root))
+    monkeypatch.setattr(broker, "spawn_streaming", lambda *a, **k: pytest.fail("retried a refusal"))
+    monkeypatch.setattr(services, "write", lambda *a: pytest.fail("recorded a refused push"))
+    monkeypatch.setattr(cli, "_run_service_updates", lambda *a: pytest.fail("ran a refused push"))
+    assert cli.main(["signin"]) == 0
+    assert "Already signed in" in capsys.readouterr().out
+    monkeypatch.setenv("HIVE_WORKSPACE", workspace)
+    assert cli.main(["push", "MANAGED_ONLY", "--to", "wrangler:edge"]) == 1
+    output = capsys.readouterr()
+    assert "verified connection" in output.err and "MANAGED_ONLY" in output.err
+    assert "passbook signin" not in output.err and "vault is shut" not in output.err
+    assert "passbook use" not in output.err
+    assert "synthetic-managed-main" not in output.out + output.err
+
+
 def test_legacy_proxy_refuses_inherited_managed_owner_before_network(root, inherited_managed_main, monkeypatch):
     import passbook_grant
     policy = access.read_policy(root)

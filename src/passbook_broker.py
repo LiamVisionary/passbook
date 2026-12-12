@@ -2292,6 +2292,9 @@ def _resolve_values(keys: Iterable[str], *, workspace: str = "", root: Path | No
     return {key: available[key] for key in keys if available.get(key)}
 
 
+_MANAGED_OWNER_REFUSAL = "This key's owning workspace requires a verified connection."
+
+
 def _managed_owned_names(workspace: str, root: Path | None) -> set[str]:
     """Effective names owned by managed stores, after local overrides."""
     import passbook_integrations
@@ -2732,7 +2735,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     allowed, refused, asked = [], [], []
     for key in keys:
         if key in protected:
-            refused.append((key, "This key's owning workspace requires a verified connection."))
+            refused.append((key, _MANAGED_OWNER_REFUSAL))
             continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
@@ -4437,7 +4440,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     allowed, refused, asked = [], [], []
     for key in wanted:
         if key in protected:
-            refused.append((key, "This key's owning workspace requires a verified connection."))
+            refused.append((key, _MANAGED_OWNER_REFUSAL))
             continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=asking_workspace, project=asking_project, agent=agent)
@@ -4877,14 +4880,16 @@ def _ask(payload: Mapping[str, Any], *, root: Path | None = None, timeout: float
     except PermissionError:
         if report_transport_error:
             return {"ok": False, "status": "unavailable", "running": None, "unlocked": None,
-                    "error": "This process cannot access PassBook. Check its sandbox or system permissions; the vault's sign-in state is unknown."}
+                    "error": "This app cannot access PassBook. Check its permissions and try again."}
         return None
-    except (TimeoutError, ValueError, UnicodeDecodeError):
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    except (OSError, ValueError) as error:
         if report_transport_error:
+            detail = ("PassBook didn't respond in time." if isinstance(error, TimeoutError)
+                      else "PassBook couldn't confirm the result.")
             return {"ok": False, "status": "unavailable", "running": None, "unlocked": None,
-                    "error": "PassBook could not confirm its status. Try again from an accessible terminal."}
-        return None
-    except OSError:
+                    "error": detail + " Check your sign-in status in PassBook before trying again."}
         return None
 
 
@@ -5114,8 +5119,12 @@ def request_through_broker(
         _OWNER_SAID.update(dict.fromkeys(requested, "managed-connection-required"))
     why = answer.get("why")
     if isinstance(why, dict):
-        _OWNER_SAID.update({str(key): str(said) for key, said in why.items()
-                            if said in ("declined", "no answer in time")})
+        for key, said in why.items():
+            # An inherited key can be the only managed key in a mixed reply.
+            if said == _MANAGED_OWNER_REFUSAL:
+                _OWNER_SAID[str(key)] = "managed-connection-required"
+            elif said in ("declined", "no answer in time"):
+                _OWNER_SAID[str(key)] = said
     granted = answer.get("granted")
     return granted if isinstance(granted, dict) else {}
 
@@ -5210,9 +5219,9 @@ def signin(
             payload["device_factor"] = device_factor
         if device_key:
             payload["device_key"] = device_key
-    answer = _ask(payload, root=root, timeout=30.0)
+    answer = _ask(payload, root=root, timeout=30.0, report_transport_error=True)
     if answer is None:
-        return {"ok": False, "error": "no broker is running to sign in to"}
+        return {"ok": False, "error": "Couldn't reach PassBook. Open PassBook and try signing in again."}
     return answer
 
 

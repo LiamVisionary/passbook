@@ -1057,17 +1057,27 @@ def _value_for_push(key: str, app: str, *, rerun: bool = True,
     service. The one environment that is trusted is a grant's, which the broker
     filled from the store a moment ago.
 
-    Three reasons it may not be readable, and they are said apart: not in the
-    store, refused by policy, or sealed with the vault shut. On a machine that
+    Keep the service's reason for withholding a key. On a machine that
     seals reads, the command re-runs itself under a grant for this one key —
     the way `sync` does — and `code` is that run's exit status.
     """
     if os.environ.get("PASSBOOK_GRANT") and os.environ.get(key):
         return os.environ[key], None
+    import passbook_broker
+
+    passbook_broker.forget_owner_said()
     _use_broker_for_sealed_values(app, f"push {key} to the services that hold it", (key,))
     value = ""
     for path in passbook._scoped_paths():
         value = passbook._read(path).get(key, value)
+    # A refusal ends this attempt, even when a less specific store had a value.
+    # A grant cannot override a workspace restriction or an owner's answer.
+    decision = passbook_broker.owner_said([key]).get(key)
+    if decision == "managed-connection-required":
+        return "", _fail(f"{key} requires a verified connection. Its workspace blocks direct pushes.",
+                         "Use the connected app to manage this key. Nothing was sent.")
+    if decision:
+        return "", _fail(f"Could not push {key} because {_OWNER_WORDS[decision]}.")
     if value:
         return value, None
     if key not in set(passbook.key_names()):
@@ -1092,8 +1102,15 @@ def _value_for_push(key: str, app: str, *, rerun: bool = True,
         return "", _fail(f"{key} is guarded: PassBook's broker gives it only to the commands you allowed, "
                          "and did not hand it to this push.",
                          f"Allow this push:  passbook guard {key} --into {shlex.quote(' '.join([*_self_command(), *sys.argv[1:]]))}")
-    return "", _fail(f"{key} is in this store, but encrypted and the vault is shut.",
-                     "Sign in to push it:  passbook signin")
+    live = passbook_broker.vault_status()
+    if live.get("ok") and live.get("supported") and live.get("unlocked") is False:
+        return "", _fail(f"The vault is locked. Run `passbook signin`, then push {key} again.")
+    if live.get("unlocked") is True:
+        return "", _fail(f"The vault is open, but PassBook couldn't access {key} for this push.",
+                         f"Check its permissions with `passbook check {key}`.")
+    if live.get("running") is False:
+        return "", _fail("PassBook isn't running. Open PassBook and try again.")
+    return "", _fail(live.get("error") or "PassBook couldn't check the vault. Try again.")
 
 
 def _guarded_keys(keys: Iterable[str]) -> set[str]:
@@ -7020,37 +7037,23 @@ def cmd_signin(args: argparse.Namespace) -> int:
             print("Already signed in.")
             return 0
 
-    # Signing in *means* "hold my key in the broker", so a missing broker is a
-    # step in that job rather than a reason to refuse it. This sent people away
-    # to run one command so they could come back and run this one, and the app's
-    # own sign-in card had been claiming for weeks that signing in starts it.
-    if not passbook_broker.running():
-        started = passbook_broker.start()
-        if not started.get("ok"):
-            return _fail("PassBook could not start its background service.",
-                         str(started.get("detail") or "Try passbook signin again."))
+    factor: dict[str, Any]
     if created:
-        answer = passbook_broker.signin(profile=profile, workspace=workspace,
-                                        password=created[1], duration=args.duration)
+        factor = {"password": created[1]}
     elif args.passkey:
         supplied = sys.stdin.readline().strip()
         if not supplied:
             return _fail("No PRF secret arrived on stdin.")
-        answer = passbook_broker.signin(
-            profile=profile, workspace=workspace, credential_id=args.passkey,
-            prf_secret=base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4)),
-            duration=args.duration)
+        factor = {"credential_id": args.passkey,
+                  "prf_secret": base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4))}
     elif getattr(args, "device_key_stdin", False):
         handed = _app_key_from_stdin()
         if handed is None:
             return _fail("No device key arrived on stdin.")
-        answer = passbook_broker.signin(
-            profile=profile, workspace=workspace, device=True, device_factor=handed[0],
-            device_key=base64.urlsafe_b64encode(handed[1]).decode("ascii").rstrip("="),
-            duration=args.duration)
+        factor = {"device": True, "device_factor": handed[0],
+                  "device_key": base64.urlsafe_b64encode(handed[1]).decode("ascii").rstrip("=")}
     elif args.device:
-        answer = passbook_broker.signin(profile=profile, workspace=workspace,
-                                        device=True, duration=args.duration)
+        factor = {"device": True}
     elif getattr(args, "recovery", False):
         try:
             code = _ask_password("Recovery code: ",
@@ -7060,8 +7063,7 @@ def cmd_signin(args: argparse.Namespace) -> int:
             return 1
         except ValueError as error:
             return _fail(str(error))
-        answer = passbook_broker.signin(profile=profile, workspace=workspace,
-                                        recovery=code, duration=args.duration)
+        factor = {"recovery": code}
     else:
         try:
             password = _ask_password(from_stdin=getattr(args, "password_stdin", False))
@@ -7070,8 +7072,16 @@ def cmd_signin(args: argparse.Namespace) -> int:
             return 1
         except ValueError as error:
             return _fail(str(error))
-        answer = passbook_broker.signin(profile=profile, workspace=workspace,
-                                        password=password, duration=args.duration)
+        factor = {"password": password}
+
+    # The service can exit while the owner is at the prompt. Check just before
+    # sending the factor, and never replay it if the reply is lost.
+    if not passbook_broker.running():
+        started = passbook_broker.start()
+        if not started.get("ok"):
+            return _fail("PassBook could not start its background service.",
+                         str(started.get("detail") or "Try passbook signin again."))
+    answer = passbook_broker.signin(profile=profile, workspace=workspace, duration=args.duration, **factor)
     if not answer.get("ok"):
         error = answer.get("error", "Sign-in failed.")
         # The broker is long-running, so it can be older than the command
@@ -7086,7 +7096,7 @@ def cmd_signin(args: argparse.Namespace) -> int:
         return _fail(error)
     print(answer.get("detail", "Signed in."))
     _say_rules_at_signin(answer)
-    if answer.get("factor") == "password" and not created and _new_password_problem(password):
+    if answer.get("factor") == "password" and not created and _new_password_problem(factor["password"]):
         # Only the moment of signing in knows what the password is like. Said every time, in one line,
         # because a vault made under the old floor of eight characters has nothing else to tell its owner.
         print("\nThis vault's password would not be accepted as a new one today. "

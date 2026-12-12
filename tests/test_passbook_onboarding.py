@@ -115,6 +115,20 @@ def test_existing_open_session_does_not_ask_again(machine, monkeypatch):
     assert cli.main(["signin"]) == 0
 
 
+def test_signin_recovers_if_service_exits_during_password_prompt(machine, monkeypatch, capsys):
+    profile = vault.create_profile("Owner", password=PASSWORD)
+    assert broker.start()["ok"]
+    def password(*args, **kwargs):
+        assert broker.stop()["ok"]
+        return PASSWORD
+    monkeypatch.setattr(cli, "_ask_password", password)
+    assert cli.main(["signin"]) == 0
+    state = broker.vault_status()
+    assert state["unlocked"] and state["profile"] == profile["id"]
+    output = capsys.readouterr()
+    assert PASSWORD not in output.out + output.err
+
+
 def test_invalid_profile_never_prompts_or_starts_service(machine, monkeypatch, capsys):
     vault.create_profile("Owner", password=PASSWORD)
     monkeypatch.setattr(cli, "_ask_password", lambda *a, **k: pytest.fail("unknown profile"))

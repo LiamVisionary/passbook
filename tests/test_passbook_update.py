@@ -47,6 +47,27 @@ def test_signin_preserves_a_healthy_running_broker(machine, monkeypatch, capsys)
     assert "Already signed in" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("failure, message", [
+    (TimeoutError, "didn't respond in time"),
+    (ConnectionResetError, "couldn't confirm"),
+    (PermissionError, "permissions"),
+    (FileNotFoundError, "Couldn't reach PassBook"),
+])
+def test_signin_reports_connection_failures(machine, monkeypatch, capsys, failure, message):
+    vault.create_profile("Owner", password=PASSWORD)
+    monkeypatch.setattr(broker, "vault_status", lambda **k: {
+        "ok": True, "supported": True, "unlocked": False, "workspace": "main"})
+    monkeypatch.setattr(cli, "_ask_password", lambda *a, **k: PASSWORD)
+    def unavailable(*args):
+        raise failure()
+    monkeypatch.setattr(broker, "_dial", unavailable)
+    assert cli.main(["signin"]) == 1
+    output = capsys.readouterr()
+    assert "no broker" not in output.err.lower()
+    assert message in output.err and PASSWORD not in output.err + output.out
+    assert "Signed in" not in output.out
+
+
 def test_signin_refreshes_an_unusable_legacy_broker_before_setup(machine, monkeypatch, capsys):
     events = []
     states = iter([{"ok": True, "supported": False}, {"ok": True, "supported": True}])

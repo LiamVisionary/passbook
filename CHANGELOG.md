@@ -4,6 +4,32 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.74] — 2026-12-14
+
+### Give an agent access: it uses your keys and never sees them
+
+- A new "Give an agent access" button pairs PassBook with any AI agent:
+  Claude, Claude Code, ChatGPT or a cloud agent. Copy one message into the
+  agent's chat, then tap the number the agent shows. One wrong tap ends the
+  pairing. Confirm with Touch ID or your PassBook password.
+- A paired agent sends its requests to this PassBook sealed end to end.
+  PassBook makes each call itself, puts the key only in the auth header,
+  and sends back the answer. The agent never holds a key, and the relay
+  in between can read neither the requests nor the answers.
+- Each call goes on the usual request card, named "(paired agent)", with
+  the same choices of how long to allow. The Agents list shows every
+  paired agent, with End access for each.
+- Agents that can run commands use `passbook agent pair`. Claude Code has
+  a plugin: `/plugin marketplace add LiamVisionary/passbook`. Chat apps
+  that cannot run anything add PassBook as a connector.
+
+### Limit a key to one endpoint
+
+- A key's allowed destinations can now name a method and a path, such as
+  `POST api.openai.com/v1/chat/completions`. Calls that create keys,
+  change members or webhooks, or move money are asked every time and are
+  never remembered.
+
 ## [1.10.73] — 2026-12-13
 
 ### Approve one-time requests with Touch ID

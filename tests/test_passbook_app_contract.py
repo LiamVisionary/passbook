@@ -2206,3 +2206,28 @@ def test_one_time_approval_offers_touch_id_only_for_open_workspaces_and_keeps_pa
       submit(false,true,false), submit(true,undefined,false)]).then(rows => console.log(JSON.stringify(rows)));
     """)
     assert result == [[True, False, True, True, "reviewed"]] + [[False, True, False, False, "reviewed"]] * 4
+
+
+# Giving an agent access: app/ui/addagent.js over eight thin commands on `passbook agent`.
+AGENT_UI = REPO / "app" / "ui" / "addagent.js"
+
+
+def test_the_agent_sheet_calls_only_commands_the_app_has_and_proves_the_owner_first():
+    """A sheet that calls a command the app does not have fails when its button is pressed. And saving an
+    agent is the one step here that gives something away, so it is asked about before it runs: Touch ID
+    before `agent approve` is started, and a typed password only ever on stdin."""
+    commands = _commands()
+    rust = RUST.read_text(encoding="utf-8")
+    handler = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", re.search(r"tauri::generate_handler!\[(.*?)\]", rust, re.S).group(1)))
+    called = _called_from(AGENT_UI.read_text(encoding="utf-8"))
+    assert {"agent_invite", "agent_invite_status", "agent_approve", "agent_approve_password",
+            "agent_decline", "agent_cancel", "agent_list", "agent_end"} <= called
+    for name in sorted(called):
+        assert name in commands and name in handler, f'addagent.js calls invoke("{name}") and the app does not have it'
+
+    touch = _rust_function("agent_approve")
+    assert touch.index("passbook_biometric::authenticate") < touch.index('"approve"'), "approve runs before Touch ID"
+    assert "--password-stdin" not in touch
+    typed = _rust_function("agent_approve_password")
+    assert '"--password-stdin"' in typed and "Zeroizing::new(password)" in typed
+    assert "password.as_str()" not in typed.split("agent_json(")[1].split("line.as_str()")[0], "the password is on argv"

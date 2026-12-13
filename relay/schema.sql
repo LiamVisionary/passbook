@@ -100,3 +100,69 @@ CREATE TABLE IF NOT EXISTS passbook_team_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_passbook_team_events_owner ON passbook_team_events(owner_did, created_at, id);
+
+-- An AI agent pairs with an owner's PassBook (src/agents.ts). Both sides are did:keys and sign every
+-- call. Stored here: public seal keys, the agent's commitment to a nonce, and HMACs only the two
+-- parties can check, because the invite's secret never arrives. `answer` is a box sealed to the agent.
+CREATE TABLE IF NOT EXISTS passbook_agent_invites (
+  id TEXT PRIMARY KEY,
+  owner_did TEXT NOT NULL,
+  owner_label TEXT NOT NULL,
+  status TEXT NOT NULL,             -- open, joined, revealed, matching, answered, declined
+  agent_did TEXT,
+  agent_seal TEXT,
+  agent_name TEXT,
+  commit_hash TEXT,                 -- base64url SHA-256("passbook-agent-commit:v1\n" || agent nonce)
+  join_mac TEXT,
+  owner_seal TEXT,
+  owner_nonce TEXT,
+  reveal_mac TEXT,
+  agent_nonce TEXT,
+  answer TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  answered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_passbook_agent_invites_owner ON passbook_agent_invites(owner_did, expires_at);
+
+-- An agent an owner linked. Ending it sets revoked_at and drops its waiting requests.
+CREATE TABLE IF NOT EXISTS passbook_agent_links (
+  agent_did TEXT NOT NULL,
+  owner_did TEXT NOT NULL,
+  name TEXT NOT NULL,
+  linked_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT,
+  PRIMARY KEY (agent_did, owner_did)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passbook_agent_links_owner ON passbook_agent_links(owner_did, revoked_at);
+
+-- A linked agent's request, sealed to the owner, and the owner's answer, sealed to the agent. The id
+-- is the agent's own; an answer is deleted once the agent reads it, and anything is gone after an hour.
+CREATE TABLE IF NOT EXISTS passbook_agent_requests (
+  id TEXT NOT NULL,
+  agent_did TEXT NOT NULL,
+  owner_did TEXT NOT NULL,
+  status TEXT NOT NULL,             -- pending, taken, answered
+  box TEXT NOT NULL,
+  answer TEXT,
+  created_at TEXT NOT NULL,
+  taken_at TEXT,
+  answered_at TEXT,
+  PRIMARY KEY (agent_did, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passbook_agent_requests_owner ON passbook_agent_requests(owner_did, status, created_at);
+
+-- A remote MCP connector (src/connector.ts): an agent that lives here, for chat apps that cannot run code.
+-- Its URL is /mcp/<cid>; the row is keyed by SHA-256(cid) in hex, and `state` (its Ed25519 and X25519
+-- private keys, its pairings, and the ids of requests still waiting) is AES-GCM sealed under a key derived
+-- from the cid, so whoever holds this database but not the URL cannot open it. It never holds an owner's key.
+CREATE TABLE IF NOT EXISTS passbook_agent_connectors (
+  id_hash TEXT PRIMARY KEY,         -- hex SHA-256 of the cid in the connector's URL
+  state TEXT NOT NULL,              -- pbcs1.<nonce>.<AES-GCM ciphertext>, key HKDF(cid, "passbook-connector-state:v1")
+  created_at TEXT NOT NULL,
+  used_at TEXT NOT NULL
+);

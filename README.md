@@ -1450,6 +1450,23 @@ anyway (plain http, or another key in it refused). The question is answered in
 PassBook's window and `passbook approve`, never in a chat or on a phone.
 Until 1.10.61 this was a refusal that named the command to type.
 
+**One endpoint, not the whole site.** `passbook guard KEY --to` takes a host
+(`api.example.com`), a domain and everything under it (`.example.com`), a host
+and a path (`api.example.com/v1/chat/completions`, which covers that path and
+anything under it, never `/v1/chatter`; a `*` stands for one whole segment, as
+in `/v1/files/*/content`), and an optional method in front
+(`'POST api.example.com/v1/chat/completions'`). A leading `https://` is
+dropped; plain http, a query, a port other than 443, a user name or an IP
+address is refused with what is wrong. The host is lowercased and the path
+keeps its case. Once a key has a path entry for a site, a yes on the card for
+another endpoint there keeps that endpoint (`POST api.example.com/v1/files/*`,
+its IDs written as `*`), not the whole site. Separately, a request that changes
+something at a path that usually means API keys, money, members, webhooks or
+secrets (`POST …/api_keys`, `…/transfers`, `…/hooks`) is asked about every
+time, even to a site the key is allowed, with the reason on the card; Allow
+lets that one request through and keeps nothing. Capture (`--capture`) only
+matches whole hosts, so it skips path entries and never widens them.
+
 **A guarded key in a command its guard does not name.** A guarded key goes
 only into the commands its guard names. When `passbook run` asks for one in
 any other command, PassBook asks on the same card as any key, with the command

@@ -100,7 +100,14 @@ def _request_cards() -> bool:
     return features.get("operation_requests") == 1
 
 
-def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, Any]:
+def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=None,
+                  own_name: bool = True) -> dict[str, Any]:
+    """Ask for `operation` on the request card and run it once allowed.
+
+    `transport` and `own_name` are for PassBook's own service answering a paired agent (passbook_agents): it
+    talks to the integration handler in its own process, and names the agent itself instead of reading this
+    process's agent variables, which describe the service, not the agent.
+    """
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from passbook_connect import envelope
@@ -114,20 +121,21 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
     # where not. The variable an agent's runtime sets for every command it runs is taken over an `agentName`
     # that may have been copied from an example (2026-12-11: a Claude Code request was shown as Codex).
     import passbook_access as access
-    runtime = access.agent_runtime()
+    runtime = access.agent_runtime() if own_name else ""
     if runtime:
         operation = {**operation, "agentName": runtime}
     def send(action: str, body: dict[str, Any]) -> dict[str, Any]:
-        answer = exchange(envelope(action, body, key, ident))
+        carry = transport or exchange
+        answer = carry(envelope(action, body, key, ident))
         if answer.get("code") == "storage-busy":
             # Keep the original identity and request. Only the nonce changes.
-            answer = exchange(envelope(action, body, key, ident))
+            answer = carry(envelope(action, body, key, ident))
         return answer
 
     # Asked on the request card, like every other use of a key: how long the yes stands, Touch ID, a
     # notification, and a standing yes that covers the next request (Liam, 2026-12-11). The window that took the
     # vault password is opened only for a service from before that.
-    cards = _request_cards()
+    cards = True if transport is not None else _request_cards()
     begin: dict[str, Any] = {"app": "codex", "publicKey": public, "operation": operation}
     if cards:
         try:
@@ -161,8 +169,9 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float) -> dict[str, A
             return {"ok": False, "state": "locked",
                     "error": str(opened.get("error") or "PassBook is locked. Its owner signs in, then ask again.")}
     if answer.get("review") == "requests":
-        print(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
-              "They answer in PassBook, in HivemindOS or on their phone.", file=sys.stderr, flush=True)
+        if transport is None:
+            print(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
+                  "They answer in PassBook, in HivemindOS or on their phone.", file=sys.stderr, flush=True)
     else:
         if not open_link(f"passbook://authorize?requestId={request_id}"):
             send("authorize-cancel", body)

@@ -615,7 +615,7 @@ def test_proxy_uses_explicit_workspace_and_does_not_change_process_environment(t
     received = []
     monkeypatch.setattr(passbook_grant, "proxy", lambda request, values, **kwargs:
                         received.append(values) or {"ok": True})
-    monkeypatch.setattr(passbook_grant, "host_allowed", lambda *args: {"allowed": True})
+    monkeypatch.setattr(passbook_grant, "host_allowed", lambda *args, **kwargs: {"allowed": True})
     original = dict(os.environ)
     answer = passbook_broker._handle({"op": "proxy", "workspace": "client", "app": "agent",
         "url": "https://example.test/", "headers": {"Authorization": "Bearer {{SAME_KEY}}"}}, root=tmp_path)

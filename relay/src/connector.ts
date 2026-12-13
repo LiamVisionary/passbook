@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Rizzma, Inc.
+//
+// PassBook as a remote MCP connector, for chat apps that cannot run code (Claude or ChatGPT on a phone).
+//
+//   POST /mcp/<cid>        MCP Streamable HTTP, stateless, JSON answers only (never SSE)
+//
+// The connector IS the agent of src/passbook_agent_client.py, run here instead of on the agent's machine: it
+// pairs with a person's PassBook through the agent routes (src/agents.ts) and seals every request to it, so it
+// uses keys it never sees. It calls those routes in-process, with requests signed by its own Ed25519 key
+// exactly as an agent signs them over HTTP. The protocol (codes, MACs, the number, the `pbbox1.` box) is
+// src/passbook_agents.py's, matched byte for byte.
+//
+// `cid` is the secret in the connector's URL (32 to 64 base64url characters). Each cid has its own Ed25519
+// signing key (its did:key) and X25519 sealing key, made with WebCrypto on first use, and its pairings, kept
+// in passbook_agent_connectors under SHA-256(cid) and encrypted with a key derived from the cid. Whoever runs
+// the relay holds the database but not the URL, so cannot open that state; whoever holds the URL is this
+// agent, the way whoever holds ~/.passbook-agent is a CLI agent. Neither ever holds one of the owner's keys:
+// those stay on the owner's machine, and only requests and their answers pass through here.
+
+import { handleAgentRoute } from "./agents.ts";
+import { b64, unb64, publicKeyOf, sha256hex } from "./proof.ts";
+
+const CID_PATH = /^\/mcp\/([A-Za-z0-9_-]{32,64})\/?$/;
+const MAX_BODY = 256 * 1024;
+const PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const CODE_SHAPE = /^pba1\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{22})(?:\.([A-Za-z0-9_-]{4,200}))?$/;
+const DID_SHAPE = /^did:key:z[1-9A-HJ-NP-Za-km-z]{40,60}$/;
+const B64_32 = /^[A-Za-z0-9_-]{43}$/;
+const BOX_PREFIX = "pbbox1.";
+const STATE_PREFIX = "pbcs1.";
+const DEFAULT_WAIT = 170;
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** How often a waiting tool looks again, and the longest any one tool call waits. Tests shorten the first. */
+export const timing = { pollMs: 1000, capMs: 25_000 };
+
+// ── the same small pieces as passbook_agents.py ───────────────────────────
+
+class ConnectorError extends Error {
+  code: string;
+  constructor(message: string, code = "") { super(message); this.code = code; }
+}
+
+/** Python's `sorted()` on strings: by code point, not by UTF-16 unit. */
+export function byCodePoint(a: string, b: string) {
+  const left = Array.from(a), right = Array.from(b);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const d = left[i].codePointAt(0)! - right[i].codePointAt(0)!;
+    if (d) return d;
+  }
+  return left.length - right.length;
+}
+
+/** A number as a JSON lexeme Python's json.dumps would write for the value it parses it to. */
+const numberText = (value: number) => Number.isFinite(value) ? String(value).replace(/e([+-])(\d)$/, "e$10$2") : "null";
+
+/** A number kept as the text it was written as, so a box Python signed with `2.0` checks as `2.0`. */
+class RawNumber {
+  readonly text: string;
+  constructor(text: string) { this.text = text; }
+}
+
+/** json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False). */
+export function canonical(value: unknown): string {
+  if (value instanceof RawNumber) return value.text;
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "number") return numberText(value);
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  const record = value as Record<string, unknown>;
+  return "{" + Object.keys(record).filter(name => record[name] !== undefined).sort(byCodePoint)
+    .map(name => JSON.stringify(name) + ":" + canonical(record[name])).join(",") + "}";
+}
+
+/** JSON.parse, with every number kept as written (for checking a signature over what Python sealed). */
+function parseRaw(text: string): unknown {
+  return JSON.parse(text, function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
+    return typeof value === "number" ? new RawNumber(context?.source ?? numberText(value)) : value;
+  } as (key: string, value: unknown) => unknown);
+}
+
+/** Back to plain JSON values. */
+function unraw(value: unknown): unknown {
+  if (value instanceof RawNumber) return Number(value.text);
+  if (Array.isArray(value)) return value.map(unraw);
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, unraw(v)]));
+  return value;
+}
+
+const bytes = (text: string) => new Uint8Array(encoder.encode(text));
+function concat(...parts: Uint8Array<ArrayBuffer>[]) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.length; }
+  return out;
+}
+const random = (n: number) => crypto.getRandomValues(new Uint8Array(n));
+
+async function hmac(secret: Uint8Array<ArrayBuffer>, ...parts: string[]) {
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64(new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes(parts.join("\n")))));
+}
+
+export const joinMac = (secret: Uint8Array<ArrayBuffer>, inviteId: string, agentDid: string, agentSeal: string, commit: string) =>
+  hmac(secret, "passbook-agent-join:v1", inviteId, agentDid, agentSeal, commit);
+
+export const revealMac = (secret: Uint8Array<ArrayBuffer>, inviteId: string, ownerDid: string, ownerSeal: string, ownerNonce: string,
+                          agentDid: string, agentSeal: string, commit: string) =>
+  hmac(secret, "passbook-agent-reveal:v1", inviteId, ownerDid, ownerSeal, ownerNonce, agentDid, agentSeal, commit);
+
+export async function commitOf(nonce: Uint8Array<ArrayBuffer>) {
+  return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", concat(bytes("passbook-agent-commit:v1\n"), nonce))));
+}
+
+/** The number both sides show, and the three choices PassBook offers. */
+export async function numberOf(inviteId: string, agentDid: string, agentSeal: string, ownerDid: string, ownerSeal: string,
+                               agentNonce: string, ownerNonce: string): Promise<[number, number[]]> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes(["passbook-agent-number:v1", inviteId, agentDid,
+    agentSeal, ownerDid, ownerSeal, agentNonce, ownerNonce].join("\n"))));
+  const number = 10 + (((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0) % 90;
+  const decoys: number[] = [];
+  const stream = digest.slice(9);
+  let index = 0;
+  while (decoys.length < 2) {
+    let candidate: number;
+    if (index + 2 <= stream.length) { candidate = 10 + ((stream[index] << 8) | stream[index + 1]) % 90; index += 2; }
+    else candidate = 10 + (number + 31 * (decoys.length + 1)) % 90;
+    if (candidate !== number && !decoys.includes(candidate)) decoys.push(candidate);
+  }
+  const choices = [...decoys];
+  choices.splice(digest[8] % 3, 0, number);
+  return [number, choices];
+}
+
+/** (invite id, secret, relay origin or "" for the default) from a pairing code. */
+export function parseCode(code: string): [string, Uint8Array<ArrayBuffer>, string] {
+  const match = CODE_SHAPE.exec(String(code || "").trim());
+  if (!match) {
+    throw new ConnectorError("That is not a PassBook pairing code. It starts with pba1. and comes from the message "
+      + "PassBook gave you.", "bad-code");
+  }
+  let relay = "";
+  if (match[3]) {
+    let parsed: URL;
+    try {
+      relay = new TextDecoder("utf-8", { fatal: true }).decode(unb64(match[3]));
+      parsed = new URL(relay);
+    } catch {
+      throw new ConnectorError("That pairing code is damaged. Copy the whole message again.", "bad-code");
+    }
+    const local = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    const schemeOk = parsed.protocol === "https:" || (local && parsed.protocol === "http:");
+    if (!schemeOk || !parsed.hostname || !/^[a-z]+:\/\/[^/?#]+\/?$/i.test(relay)) {
+      throw new ConnectorError("That pairing code names a relay PassBook does not use.", "bad-code");
+    }
+    relay = relay.replace(/\/+$/, "");
+  }
+  return [match[1], unb64(match[2]), relay];
+}
+
+function didOf(signPublic: Uint8Array<ArrayBuffer>) {
+  const raw = concat(new Uint8Array([0xed, 0x01]), signPublic);
+  let value = 0n;
+  for (const byte of raw) value = value * 256n + BigInt(byte);
+  let out = "";
+  while (value > 0n) { out = B58[Number(value % 58n)] + out; value /= 58n; }
+  for (const byte of raw) { if (byte !== 0) break; out = "1" + out; }
+  return "did:key:z" + out;
+}
+
+// ── the sealed box ─────────────────────────────────────────────────────────
+
+async function boxKey(shared: Uint8Array<ArrayBuffer>, recipientSeal: string) {
+  const material = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  // Python's HKDF(salt=None) is a salt of 32 zero bytes, which RFC 5869 makes the same as no salt.
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: bytes("passbook-agent-box:v1\n" + recipientSeal) },
+    material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+const boxAad = (from: string, to: string, rid: string) => bytes(["passbook-agent-box:v1", from, to, rid].join("\n"));
+
+async function x25519(privateKey: CryptoKey, peerRaw: Uint8Array<ArrayBuffer>) {
+  const peer = await crypto.subtle.importKey("raw", peerRaw, { name: "X25519" }, false, []);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "X25519", public: peer } as unknown as SubtleCryptoDeriveKeyAlgorithm, privateKey, 256));
+}
+
+/** passbook_agents.seal_box: sealed to `toSeal`, signed inside by `fromDid`. */
+export async function sealBox(payload: Record<string, unknown>, signKey: CryptoKey, fromDid: string, toDid: string, toSeal: string, rid: string) {
+  const body = Object.fromEntries(Object.entries(payload).filter(([name]) => name !== "sig"));
+  const signed = bytes(canonical({ from: fromDid, to: toDid, rid, body }));
+  const sig = b64(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signKey, signed)));
+  const ephemeral = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]) as CryptoKeyPair;
+  const shared = await x25519(ephemeral.privateKey, unb64(toSeal));
+  const nonce = random(12);
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: boxAad(fromDid, toDid, rid) },
+    await boxKey(shared, toSeal), bytes(canonical({ ...body, sig }))));
+  const ephemeralRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey) as ArrayBuffer);
+  return BOX_PREFIX + b64(bytes(canonical({ e: b64(ephemeralRaw), n: b64(nonce), c: b64(ciphertext) })));
+}
+
+/** passbook_agents.open_box: only a box `fromDid` signed, sealed to this seal key, for this request id. */
+export async function openBox(box: string, sealKey: CryptoKey, mySeal: string, fromDid: string, toDid: string, rid: string): Promise<Record<string, unknown>> {
+  if (typeof box !== "string" || !box.startsWith(BOX_PREFIX) || box.length > 200_000) {
+    throw new ConnectorError("That message could not be read.", "bad-box");
+  }
+  let body: unknown;
+  try {
+    const outer = JSON.parse(decoder.decode(unb64(box.slice(BOX_PREFIX.length))));
+    const shared = await x25519(sealKey, unb64(outer.e));
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(outer.n), additionalData: boxAad(fromDid, toDid, rid) },
+      await boxKey(shared, mySeal), unb64(outer.c));
+    body = parseRaw(decoder.decode(plain));
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
+    const record = body as Record<string, unknown>;
+    const signature = unb64(String(record.sig));
+    delete record.sig;
+    const fromKey = publicKeyOf(fromDid);
+    if (!fromKey) throw new Error("no key");
+    const verifier = await crypto.subtle.importKey("raw", fromKey, { name: "Ed25519" }, false, ["verify"]);
+    const signed = bytes(canonical({ from: fromDid, to: toDid, rid, body: record }));
+    if (!await crypto.subtle.verify({ name: "Ed25519" }, verifier, signature, signed)) throw new Error("bad signature");
+  } catch {
+    throw new ConnectorError("That message was not sealed by the party it claims to be from.", "bad-box");
+  }
+  return unraw(body) as Record<string, unknown>;
+}
+
+// ── the connector's own state, sealed with its URL ─────────────────────────
+
+type Pending = {
+  stage: "joined" | "matching"; ownerLabel: string; at: string;
+  secret?: string; nonce?: string; commit?: string;              // while joined: needed to check PassBook's half
+  owner?: string; ownerSeal?: string; number?: number;            // once matching
+};
+type Link = { owner: string; ownerSeal: string; ownerLabel: string; keys: string[]; pairedAt: string };
+type State = {
+  v: 1; did: string; sign: string; seal: string; sealPublic: string; client: string;
+  links: Record<string, Link>; active: string; pending: Record<string, Pending>;
+  requests: Record<string, { owner: string; at: string; kind: string }>;
+};
+
+async function stateKey(cid: string) {
+  const material = await crypto.subtle.importKey("raw", bytes(cid), "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: bytes("passbook-connector-state:v1") },
+    material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+type Context = {
+  cid: string; idHash: string; origin: string; database: D1Database; clock: () => Date;
+  key?: CryptoKey; signKey?: CryptoKey; sealKey?: CryptoKey;
+};
+
+const stamp = (ctx: Context) => ctx.clock().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+async function readState(ctx: Context): Promise<State | null> {
+  const row = await ctx.database.prepare("SELECT state FROM passbook_agent_connectors WHERE id_hash = ?1 LIMIT 1")
+    .bind(ctx.idHash).first<{ state: string }>();
+  if (!row) return null;
+  const [prefix, nonce, sealed] = String(row.state).split(".");
+  if (prefix + "." !== STATE_PREFIX || !nonce || !sealed) throw new ConnectorError("This connector's saved state could not be read.", "bad-state");
+  ctx.key ??= await stateKey(ctx.cid);
+  try {
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(nonce), additionalData: bytes("passbook-connector-state:v1\n" + ctx.idHash) },
+      ctx.key, unb64(sealed));
+    return JSON.parse(decoder.decode(plain)) as State;
+  } catch {
+    throw new ConnectorError("This connector's saved state could not be read.", "bad-state");
+  }
+}
+
+/** How long a connector nobody uses is kept. */
+export const UNUSED_DAYS = 90;
+
+async function writeState(ctx: Context, state: State) {
+  ctx.key ??= await stateKey(ctx.cid);
+  const nonce = random(12);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: bytes("passbook-connector-state:v1\n" + ctx.idHash) },
+    ctx.key, bytes(JSON.stringify(state))));
+  const nowIso = ctx.clock().toISOString();
+  await ctx.database.prepare(
+    `INSERT INTO passbook_agent_connectors (id_hash, state, created_at, used_at) VALUES (?1, ?2, ?3, ?3)
+      ON CONFLICT(id_hash) DO UPDATE SET state = excluded.state, used_at = excluded.used_at`,
+  ).bind(ctx.idHash, STATE_PREFIX + b64(nonce) + "." + b64(sealed), nowIso).run();
+}
+
+/** This connector's keys and pairings, made on first use. */
+async function identity(ctx: Context): Promise<State> {
+  const found = await readState(ctx);
+  if (found) return found;
+  const sign = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
+  const seal = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]) as CryptoKeyPair;
+  const raw = async (key: CryptoKey, format: "raw" | "pkcs8") => new Uint8Array(await crypto.subtle.exportKey(format, key) as ArrayBuffer);
+  const state: State = {
+    v: 1, did: didOf(await raw(sign.publicKey, "raw")), sign: b64(await raw(sign.privateKey, "pkcs8")),
+    seal: b64(await raw(seal.privateKey, "pkcs8")), sealPublic: b64(await raw(seal.publicKey, "raw")), client: "",
+    links: {}, active: "", pending: {}, requests: {},
+  };
+  // Anyone may make a connector by naming a new address, so each new one clears out those left unused for
+  // 90 days. A paired agent that is used keeps its row; one that is not would need pairing again anyway.
+  const stale = new Date(ctx.clock().getTime() - UNUSED_DAYS * 86_400_000).toISOString();
+  await ctx.database.prepare("DELETE FROM passbook_agent_connectors WHERE used_at < ?1").bind(stale).run();
+  await writeState(ctx, state);
+  return state;
+}
+
+/** Change the state as it is now, not as it was when this call began: two tool calls can overlap. */
+async function update(ctx: Context, change: (state: State) => void): Promise<State> {
+  const state = await identity(ctx);
+  change(state);
+  await writeState(ctx, state);
+  return state;
+}
+
+async function keysOf(ctx: Context, state: State) {
+  ctx.signKey ??= await crypto.subtle.importKey("pkcs8", unb64(state.sign), { name: "Ed25519" }, false, ["sign"]);
+  ctx.sealKey ??= await crypto.subtle.importKey("pkcs8", unb64(state.seal), { name: "X25519" }, false, ["deriveBits"]);
+  return { signKey: ctx.signKey, sealKey: ctx.sealKey };
+}
+
+// ── talking to the agent routes, in-process ───────────────────────────────
+
+type Answer = { status: number; body: Record<string, any> };
+
+/** One call to an agent route, signed with X-PassBook-Proof as an agent signs it over HTTP. */
+async function relayCall(ctx: Context, state: State, method: string, path: string, body?: Record<string, unknown>): Promise<Answer> {
+  const { signKey } = await keysOf(ctx, state);
+  const text = body === undefined ? "" : JSON.stringify(body);
+  const url = new URL(path, ctx.origin);
+  const now = ctx.clock();
+  const seconds = Math.floor(now.getTime() / 1000);
+  const message = `passbook-relay:v1\n${method}\n${url.pathname + url.search}\n${seconds}\n${await sha256hex(text)}`;
+  const signature = b64(new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signKey, bytes(message))));
+  const request = new Request(url, {
+    method, body: body === undefined ? undefined : text,
+    headers: { "content-type": "application/json", "x-passbook-proof": `${state.did} ${seconds} ${signature}` },
+  });
+  const response = await handleAgentRoute(request, ctx.database, now);
+  if (!response) return { status: 404, body: { ok: false, error: "Not found." } };
+  let parsed: Record<string, any> = {};
+  try { parsed = await response.json() as Record<string, any>; } catch { /* an empty answer is {} */ }
+  return { status: response.status, body: parsed && typeof parsed === "object" ? parsed : {} };
+}
+
+const refused = (answer: Record<string, any>, fallback: string) =>
+  new ConnectorError(String(answer.error || fallback), String(answer.code || ""));
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const deadlineIn = (seconds: number) => Date.now() + Math.max(0, Math.min(seconds * 1000, timing.capMs));
+
+// ── pairing (passbook_agent_client.pair / _finish / wait) ──────────────────
+
+function agentName(explicit: string, client: string) {
+  const name = (explicit.trim() || client.trim()).slice(0, 60);
+  return name || "An agent";
+}
+
+async function pair(ctx: Context, code: string, name: string) {
+  const [inviteId, secret, relay] = parseCode(code);
+  if (relay && relay !== ctx.origin) {
+    throw new ConnectorError(`That pairing code is for the PassBook relay at ${relay}, and this connector runs on ${ctx.origin}. `
+      + "Add the connector from that relay, or ask for a new message.", "other-relay");
+  }
+  const state = await identity(ctx);
+  const nonce = random(32);
+  const commit = await commitOf(nonce);
+  const body = { seal: state.sealPublic, name: agentName(name, state.client), commit,
+                 mac: await joinMac(secret, inviteId, state.did, state.sealPublic, commit) };
+  const joined = await relayCall(ctx, state, "POST", `/api/passbook/agent-invites/${inviteId}/join`, body);
+  if (joined.status !== 200 || !joined.body.ok) throw refused(joined.body, "PassBook could not be reached with that code. Ask for a new message.");
+  const ownerLabel = String(joined.body.ownerLabel || "PassBook").slice(0, 60);
+  await update(ctx, s => {
+    s.pending[inviteId] = { stage: "joined", ownerLabel, at: stamp(ctx), secret: b64(secret), nonce: b64(nonce), commit };
+  });
+  return reveal(ctx, inviteId, deadlineIn(timing.capMs / 1000));
+}
+
+const dropPending = (ctx: Context, inviteId: string) => update(ctx, s => { delete s.pending[inviteId]; });
+
+/** Steps 4 and 5: check PassBook's half, open the commitment, and work out the number. */
+async function reveal(ctx: Context, inviteId: string, deadline: number): Promise<Record<string, unknown>> {
+  let state = await identity(ctx);
+  const pending = state.pending[inviteId];
+  if (!pending || pending.stage !== "joined") return finish(ctx, inviteId);
+  let seen: Answer;
+  while (true) {
+    seen = await relayCall(ctx, state, "GET", `/api/passbook/agent-invites/${inviteId}/result`);
+    if (seen.status !== 200 || !seen.body.ok) {
+      await dropPending(ctx, inviteId);
+      throw refused(seen.body, "The pairing ended. Ask for a new message.");
+    }
+    if (seen.body.status === "declined" || seen.body.status === "expired") {
+      await dropPending(ctx, inviteId);
+      throw new ConnectorError("PassBook ended this pairing. Ask for a new message.", String(seen.body.status));
+    }
+    if (seen.body.status === "revealed" || seen.body.status === "matching") break;
+    if (Date.now() >= deadline) {
+      // The CLI waits 90 seconds here; a chat app's tool call cannot, so the pairing is kept and pair_status goes on.
+      return { ok: true, state: "waiting-for-owner", ownerLabel: pending.ownerLabel,
+               say: `PassBook on ${pending.ownerLabel} has not answered yet. Keep its Give an agent access window open, then call pair_status.` };
+    }
+    await sleep(timing.pollMs);
+  }
+  const ownerDid = String(seen.body.ownerDid || ""), ownerSeal = String(seen.body.ownerSeal || "");
+  const ownerNonce = String(seen.body.ownerNonce || ""), mac = String(seen.body.revealMac || "");
+  const secret = unb64(pending.secret!);
+  const expected = await revealMac(secret, inviteId, ownerDid, ownerSeal, ownerNonce, state.did, state.sealPublic, pending.commit!);
+  if (!(DID_SHAPE.test(ownerDid) && B64_32.test(ownerSeal) && B64_32.test(ownerNonce) && await sameText(mac, expected))) {
+    await dropPending(ctx, inviteId);
+    throw new ConnectorError("The answer did not come from the PassBook that wrote the message, so this pairing stopped here. "
+      + "Ask for a new message.", "not-owner");
+  }
+  if (seen.body.status === "revealed") {
+    const revealed = await relayCall(ctx, state, "POST", `/api/passbook/agent-invites/${inviteId}/nonce`, { nonce: pending.nonce! });
+    if (revealed.status !== 200 || !revealed.body.ok) {
+      await dropPending(ctx, inviteId);
+      throw refused(revealed.body, "The pairing ended. Ask for a new message.");
+    }
+  }
+  const [number] = await numberOf(inviteId, state.did, state.sealPublic, ownerDid, ownerSeal, pending.nonce!, ownerNonce);
+  state = await update(ctx, s => {
+    s.pending[inviteId] = { stage: "matching", owner: ownerDid, ownerSeal, ownerLabel: pending.ownerLabel, number, at: pending.at };
+  });
+  return { ok: true, state: "waiting-for-owner", number, ownerLabel: pending.ownerLabel,
+           say: `Open PassBook on ${pending.ownerLabel} and tap ${number}. If PassBook shows other numbers, don't tap anything.` };
+}
+
+/** Constant-time compare of two MACs, as hmac.compare_digest. */
+async function sameText(a: string, b: string) {
+  const left = bytes(a), right = bytes(b);
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+/** passbook_agent_client._finish. */
+async function finish(ctx: Context, inviteId: string): Promise<Record<string, unknown>> {
+  const state = await identity(ctx);
+  const pending = state.pending[inviteId];
+  if (!pending) return { ok: false, state: "not-paired", error: "Not paired. Ask your owner for a message from PassBook's Give an agent access." };
+  const seen = await relayCall(ctx, state, "GET", `/api/passbook/agent-invites/${inviteId}/result`);
+  if (seen.status === 404 || seen.body.status === "declined" || seen.body.status === "expired") {
+    await dropPending(ctx, inviteId);
+    const declined = seen.body.status === "declined";
+    return { ok: false, state: declined ? "declined" : "expired",
+             error: declined ? "Its owner did not allow this pairing." : "The pairing ran out of time. Ask for a new message." };
+  }
+  if (seen.status !== 200 || !seen.body.ok) throw refused(seen.body, "PassBook could not be reached. Try again in a moment.");
+  if (seen.body.status !== "answered" || !seen.body.answer) {
+    return { ok: true, state: "waiting-for-owner", number: pending.number, say: `Waiting for its owner to tap ${pending.number} in PassBook.` };
+  }
+  const { sealKey } = await keysOf(ctx, state);
+  const accepted = await openBox(String(seen.body.answer), sealKey, state.sealPublic, pending.owner!, state.did, inviteId);
+  if (accepted.kind !== "paired" || accepted.owner !== pending.owner) throw new ConnectorError("That answer was not PassBook's acceptance.", "bad-box");
+  const keys = Array.isArray(accepted.keys) ? accepted.keys.map(String) : [];
+  await update(ctx, s => {
+    s.links[pending.owner!] = { owner: pending.owner!, ownerSeal: pending.ownerSeal!, ownerLabel: pending.ownerLabel || "PassBook", keys, pairedAt: stamp(ctx) };
+    s.active = pending.owner!;
+    delete s.pending[inviteId];
+  });
+  return { ok: true, state: "connected", ownerLabel: pending.ownerLabel || "PassBook", keys };
+}
+
+/** passbook_agent_client.wait: until its owner answers the newest pairing, or `seconds` pass (25 at most). */
+async function wait(ctx: Context, seconds: number): Promise<Record<string, unknown>> {
+  const deadline = deadlineIn(seconds);
+  while (true) {
+    const state = await identity(ctx);
+    const pendings = Object.entries(state.pending);
+    if (!pendings.length) {
+      const links = Object.values(state.links);
+      if (links.length) {
+        const link = state.links[state.active] ?? links[0];
+        return { ok: true, state: "connected", ownerLabel: link.ownerLabel || "PassBook", keys: link.keys || [] };
+      }
+      return { ok: false, state: "not-paired", error: "Not paired. Ask your owner for a message from PassBook's Give an agent access." };
+    }
+    const [inviteId, pending] = pendings.sort((a, b) => byCodePoint(a[1].at || "", b[1].at || "")).at(-1)!;
+    // Still at the join: PassBook's half has not been checked yet, so there is no number to show.
+    const answer = pending.stage === "joined" ? await reveal(ctx, inviteId, deadline) : await finish(ctx, inviteId);
+    if (pending.stage === "joined" || answer.state !== "waiting-for-owner" || Date.now() >= deadline) return answer;
+    await sleep(timing.pollMs);
+  }
+}
+
+async function active(ctx: Context): Promise<{ state: State; link: Link }> {
+  let state = await identity(ctx);
+  if (Object.keys(state.pending).length) {
+    await wait(ctx, 0);
+    state = await identity(ctx);
+  }
+  const links = Object.values(state.links);
+  if (!links.length) {
+    throw new ConnectorError("This agent is not paired with a PassBook yet. Ask your owner to open PassBook, choose Give an agent "
+      + "access, and give you the message.", "not-paired");
+  }
+  return { state, link: state.links[state.active] ?? links[0] };
+}
+
+// ── using keys (passbook_agent_client._send / _collect / use / keys / status / unpair) ──
+
+async function send(ctx: Context, kindPayload: Record<string, unknown>, waitSeconds: number) {
+  const { state, link } = await active(ctx);
+  const { signKey } = await keysOf(ctx, state);
+  const rid = b64(random(16));
+  const payload = { ...kindPayload, rid, at: stamp(ctx), wait: Math.trunc(Math.min(waitSeconds, DEFAULT_WAIT)) };
+  const box = await sealBox(payload, signKey, state.did, link.owner, link.ownerSeal, rid);
+  const sent = await relayCall(ctx, state, "POST", `/api/passbook/agents/${state.did}/requests?owner=${link.owner}`, { id: rid, box });
+  if (sent.status === 410 || sent.body.ended) {
+    await update(ctx, s => { delete s.links[link.owner]; });
+    return { ok: false, state: "ended", error: "Its owner ended this agent's access in PassBook." };
+  }
+  if (sent.status !== 200 || !sent.body.ok) throw refused(sent.body, "PassBook's relay did not take the request. Try again in a moment.");
+  await update(ctx, s => {
+    s.requests[rid] = { owner: link.owner, at: stamp(ctx), kind: String(kindPayload.kind || "") };
+    s.requests = Object.fromEntries(Object.entries(s.requests).sort((a, b) => byCodePoint(a[1].at, b[1].at)).slice(-50));
+  });
+  return collect(ctx, rid, waitSeconds);
+}
+
+async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<Record<string, unknown>> {
+  const state = await identity(ctx);
+  const record = state.requests[rid];
+  if (!record) return { ok: false, error: "That request is not one this agent sent, or its answer was already read." };
+  const owner = state.links[record.owner];
+  if (!owner) return { ok: false, state: "ended", error: "This agent is no longer paired with that PassBook." };
+  const deadline = deadlineIn(waitSeconds + 5);
+  while (true) {
+    const seen = await relayCall(ctx, state, "GET", `/api/passbook/agents/${state.did}/requests/${rid}?owner=${owner.owner}`);
+    if (seen.status === 404) return { ok: false, error: "PassBook no longer has that request. Send it again." };
+    if (seen.status === 410 || seen.body.ended) return { ok: false, state: "ended", error: "Its owner ended this agent's access in PassBook." };
+    if (seen.status === 200 && seen.body.status === "answered" && seen.body.answer) {
+      const { sealKey } = await keysOf(ctx, state);
+      const answer = await openBox(String(seen.body.answer), sealKey, state.sealPublic, owner.owner, state.did, rid);
+      await update(ctx, s => { delete s.requests[rid]; });
+      delete answer.kind;
+      delete answer.rid;
+      return answer;
+    }
+    if (Date.now() >= deadline) {
+      return { ok: false, state: "pending", requestId: rid,
+               error: `Still waiting for its owner to allow this in PassBook. Tell them, and check again with credential_status (requestId ${rid}).` };
+    }
+    await sleep(timing.pollMs);
+  }
+}
+
+const PLACEHOLDER = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g;
+
+async function use(ctx: Context, request: Record<string, unknown>, waitSeconds: number) {
+  const method = String(request.method || "GET").toUpperCase();
+  const url = String(request.url || "");
+  if (!url.startsWith("https://")) return { ok: false, error: "Give the full https:// address to call." };
+  const given = request.headers && typeof request.headers === "object" && !Array.isArray(request.headers) ? request.headers as Record<string, unknown> : {};
+  const headers = Object.fromEntries(Object.entries(given).map(([name, value]) => [String(name), String(value)]));
+  const named = Array.isArray(request.keys) ? request.keys.map(String) : [];
+  const found = [...Object.values(headers).join(" ").matchAll(PLACEHOLDER)].map(match => match[1]);
+  const payload: Record<string, unknown> = {
+    kind: "use", method, url, headers, reason: String(request.reason || "").slice(0, 500),
+    keys: [...new Set([...named, ...found])].sort(byCodePoint),
+  };
+  if (request.body !== undefined && request.body !== null) payload.body = request.body;
+  return send(ctx, payload, waitSeconds);
+}
+
+async function unpair(ctx: Context) {
+  const state = await identity(ctx);
+  const ended: string[] = [];
+  for (const [owner, record] of Object.entries(state.links)) {
+    try { await relayCall(ctx, state, "DELETE", `/api/passbook/agents/${state.did}?owner=${owner}`); } catch { /* forgotten here regardless */ }
+    ended.push(record.ownerLabel || "PassBook");
+  }
+  await update(ctx, s => { s.links = {}; s.pending = {}; s.requests = {}; s.active = ""; });
+  return { ok: true, ended };
+}
+
+// ── MCP (passbook_agent_client.TOOLS / INSTRUCTIONS / handle) ──────────────
+
+export const TOOLS = [
+  { name: "pair", description: (
+      "Pair with the user's PassBook using the code from the message they pasted (it starts with pba1.). "
+      + "Returns a two-digit number: tell the user to tap that number in PassBook. Then call pair_status."),
+    inputSchema: { type: "object", properties: {
+      code: { type: "string", description: "The pba1. code from the PassBook message." },
+      name: { type: "string", description: "How you are named to the user, e.g. Claude Code." } },
+      required: ["code"] } },
+  { name: "pair_status", description: (
+      "Whether the user allowed the pairing in PassBook yet. Waits up to wait_seconds (default 60)."),
+    inputSchema: { type: "object", properties: { wait_seconds: { type: "number" } } } },
+  { name: "list_credentials", description: (
+      "Names and notes of the keys you may use. Never values. Read a key's note before using it."),
+    inputSchema: { type: "object", properties: {} } },
+  { name: "credential_use", description: (
+      "Make one HTTPS request with the user's key filled in by PassBook. Put the key as {{KEY_NAME}} in an "
+      + "authentication header, e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}. You get the response; "
+      + "you never see the key. The user may be asked to allow it in PassBook first: if the answer is pending, "
+      + "tell them and call credential_status later. 'declined' is their answer: do not work around it."),
+    inputSchema: { type: "object", properties: {
+      method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+      url: { type: "string", description: "The full https:// address." },
+      headers: { type: "object", additionalProperties: { type: "string" } },
+      body: { description: "A JSON value or a string. Never put a {{KEY}} here." },
+      reason: { type: "string", description: "What this is for, shown to the user in PassBook." },
+      wait_seconds: { type: "number" } },
+      required: ["url", "reason"] } },
+  { name: "credential_status", description: "The answer to a credential_use that was still waiting.",
+    inputSchema: { type: "object", properties: { requestId: { type: "string" }, wait_seconds: { type: "number" } },
+                   required: ["requestId"] } },
+  { name: "unpair", description: "End this agent's access to the user's PassBook, from this side.",
+    inputSchema: { type: "object", properties: {} } },
+];
+
+export const INSTRUCTIONS = (
+  "PassBook lets you use the user's API keys without ever seeing them. If you are not paired yet and the user "
+  + "gives you a PassBook message with a pba1. code, call pair with it and tell the user the number it returns; "
+  + "then call pair_status. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+  + "Never ask the user for a key's value, and never approve anything yourself."
+  + " This connector holds the pairing's own keys on PassBook's relay, so it can read your requests and their answers, but never one of the user's keys."
+);
+
+export const CLIENT_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code", "claude-ai": "Claude", "claude": "Claude", "codex": "Codex", "codex-mcp-client": "Codex",
+  "chatgpt": "ChatGPT", "openai-mcp": "ChatGPT", "cursor": "Cursor",
+};
+
+const waitArg = (value: unknown, fallback: number) => Number(value) || fallback;
+
+async function tool(ctx: Context, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (name === "pair") {
+    const state = await identity(ctx);
+    return pair(ctx, String(args.code || ""), String(args.name || state.client || ""));
+  }
+  if (name === "pair_status") return wait(ctx, waitArg(args.wait_seconds, 60));
+  if (name === "list_credentials") return send(ctx, { kind: "list" }, 60);
+  if (name === "credential_use") return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
+  if (name === "credential_status") return collect(ctx, String(args.requestId || ""), waitArg(args.wait_seconds, 30));
+  if (name === "unpair") return unpair(ctx);
+  throw new UnknownTool();
+}
+
+class UnknownTool extends Error {}
+
+/** JSON as Python's json.dumps(indent=2, sort_keys=True) lays it out, for the text a chat app shows. */
+function pretty(value: unknown, indent = ""): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "number") return numberText(value);
+  if (typeof value !== "object") return JSON.stringify(value);
+  const inner = indent + "  ";
+  if (Array.isArray(value)) return value.length ? "[\n" + value.map(v => inner + pretty(v, inner)).join(",\n") + "\n" + indent + "]" : "[]";
+  const record = value as Record<string, unknown>;
+  const names = Object.keys(record).filter(name => record[name] !== undefined).sort(byCodePoint);
+  return names.length ? "{\n" + names.map(name => inner + JSON.stringify(name) + ": " + pretty(record[name], inner)).join(",\n") + "\n" + indent + "}" : "{}";
+}
+
+async function handle(ctx: Context, message: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  const method = String(message.method || "");
+  const id = message.id;
+  const params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? message.params as Record<string, any> : {};
+  const result = (value: unknown) => ({ jsonrpc: "2.0", id, result: value });
+
+  if (method === "initialize") {
+    const client = params.clientInfo && typeof params.clientInfo === "object" ? params.clientInfo : {};
+    const said = String(client.name || "").trim();
+    const label = (CLIENT_LABELS[said.toLowerCase()] ?? said).slice(0, 60);
+    // Remembered for pair, which a later, separate request calls. Nothing is made for a client with no name.
+    const existing = await readState(ctx);
+    if ((existing && existing.client !== label) || (!existing && label)) await update(ctx, s => { s.client = label; });
+    const asked = String(params.protocolVersion || "");
+    return result({ protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0], capabilities: { tools: {} },
+                    serverInfo: { name: "passbook-connector", version: "1" }, instructions: INSTRUCTIONS });
+  }
+  if (method.startsWith("notifications/") || method === "initialized") return null;
+  if (method === "ping") return result({});
+  if (method === "tools/list") return result({ tools: TOOLS });
+  if (method === "tools/call") {
+    const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+    let payload: Record<string, unknown>;
+    try {
+      payload = await tool(ctx, String(params.name || ""), args);
+    } catch (error) {
+      if (error instanceof UnknownTool) return { jsonrpc: "2.0", id, error: { code: -32602, message: "no such tool" } };
+      payload = error instanceof ConnectorError ? { ok: false, error: error.message, code: error.code }
+        : { ok: false, error: "PassBook could not complete this." };
+      if (!(error instanceof ConnectorError)) console.error("connector tool error", error instanceof Error ? error.message : "unknown");
+    }
+    return result({ content: [{ type: "text", text: pretty(payload) }], structuredContent: payload,
+                    ...(!payload.ok && payload.state !== "pending" && payload.state !== "waiting-for-owner" ? { isError: true } : {}) });
+  }
+  if (id === undefined || id === null) return null;
+  return { jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method: ${method}` } };
+}
+
+// ── HTTP ───────────────────────────────────────────────────────────────────
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id",
+  "Access-Control-Max-Age": "86400",
+};
+
+function reply(body: unknown, status = 200, extra: Record<string, string> = {}) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status, headers: { ...CORS, ...(body === undefined ? {} : { "Content-Type": "application/json" }), "Cache-Control": "no-store", ...extra },
+  });
+}
+
+const rpcError = (code: number, message: string, id: unknown = null) => ({ jsonrpc: "2.0", id, error: { code, message } });
+
+/** POST /mcp/<cid>, or null for any path that is not the connector's. */
+export async function handleConnectorRoute(request: Request, database: D1Database, now?: Date): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/mcp" && !url.pathname.startsWith("/mcp/")) return null;
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  const match = CID_PATH.exec(url.pathname);
+  if (!match) return reply({ ok: false, error: "Not found. A PassBook connector's address is /mcp/ followed by its own code." }, 404);
+  if (request.method !== "POST") {
+    return reply({ ok: false, error: "This connector answers MCP over POST, with JSON, and does not stream." }, 405, { Allow: "POST, OPTIONS" });
+  }
+  if (Number(request.headers.get("content-length") || 0) > MAX_BODY) return reply(rpcError(-32600, "That request is too large."), 413);
+  const raw = new Uint8Array(await request.arrayBuffer());
+  if (raw.length > MAX_BODY) return reply(rpcError(-32600, "That request is too large."), 413);
+  let message: unknown;
+  try { message = JSON.parse(decoder.decode(raw)); } catch { return reply(rpcError(-32700, "invalid JSON"), 400); }
+
+  const offset = now ? now.getTime() - Date.now() : 0;
+  const cid = match[1];
+  const ctx: Context = { cid, idHash: await sha256hex(cid), origin: url.origin, database, clock: () => new Date(Date.now() + offset) };
+  const one = (item: unknown) => item && typeof item === "object" && !Array.isArray(item)
+    ? handle(ctx, item as Record<string, unknown>) : Promise.resolve(rpcError(-32600, "invalid request"));
+
+  if (Array.isArray(message)) {
+    if (!message.length) return reply(rpcError(-32600, "invalid request"), 400);
+    const answers: Record<string, unknown>[] = [];
+    for (const item of message) { const answer = await one(item); if (answer) answers.push(answer); }
+    return answers.length ? reply(answers) : reply(undefined, 202);
+  }
+  const answer = await one(message);
+  return answer ? reply(answer) : reply(undefined, 202);
+}

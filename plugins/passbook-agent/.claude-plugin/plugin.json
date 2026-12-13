@@ -1,0 +1,9 @@
+{
+  "name": "passbook-agent",
+  "version": "1.0.0",
+  "description": "Pair this Claude with your PassBook, then call APIs with your keys filled in by PassBook. Claude never sees a key.",
+  "author": { "name": "PassBook" },
+  "homepage": "https://github.com/LiamVisionary/passbook",
+  "license": "Apache-2.0",
+  "keywords": ["credentials", "api keys", "secrets", "passbook"]
+}

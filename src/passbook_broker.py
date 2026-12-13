@@ -428,16 +428,21 @@ def _sweep_late(now: float) -> None:
 
 
 def _open_request(app: str, agent: str, keys: list[str], workspace: str, project: str,
-                  kind: str = "read", host: str = "", command: str = "") -> dict[str, Any] | None:
+                  kind: str = "read", host: str = "", command: str = "", detail: str = "") -> dict[str, Any] | None:
     """A request to use exactly these keys (or, for `send`, to send them to this host; for `run`, to put them
-    into this command), from the same asker, not yet answered. Called with the lock held."""
+    into this command), from the same asker, not yet answered. Called with the lock held.
+
+    `detail` is a `send`'s method and path when its answer depends on them (a risky request, or a key its
+    owner allows one endpoint at a time): such a request joins only a card for the same endpoint, so a yes
+    is never given to a request its card did not show."""
     wanted = sorted(keys)
     for item in _PENDING.values():
         if (item["kind"] == kind and not item["decision"] and item["app"] == app
                 and (item.get("agent") or "") == (agent or "") and item["workspace"] == workspace
                 and (item.get("project") or "") == (project or "") and item["keys"] == wanted
                 and (item.get("host") or "") == (host or "")
-                and (item.get("command") or "") == (command or "")):
+                and (item.get("command") or "") == (command or "")
+                and (item.get("_detail") or "") == (detail or "")):
             return item
     return None
 
@@ -636,13 +641,15 @@ def _queue(app: str, keys: list[str], reason: str,
            caller: Mapping[str, Any] | None = None, agent: str = "",
            account: str = "", face: Mapping[str, str] | None = None,
            host: str = "", matches: Mapping[str, str] | None = None,
-           once_only: bool = False, command: str = "", operation: bool = False) -> tuple[str, threading.Event]:
+           once_only: bool = False, command: str = "", operation: bool = False,
+           send: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
     with _PENDING_LOCK:
         _sweep_late(time.time())
-        same = (_open_request(app, agent, keys, workspace, project, kind, host, command)
+        same = (_open_request(app, agent, keys, workspace, project, kind, host, command,
+                              str((send or {}).get("detail") or ""))
                 if kind in ("read", "send") else None)
         if same is not None:
             # The same agent asking again for the same keys: one request, not a second card.
@@ -709,6 +716,13 @@ def _queue(app: str, keys: list[str], reason: str,
             # A `send`: the host these keys would go to, and for each key the word in its name that the
             # host's name carries too ("" where none does, which the card shows as a warning).
             **({"host": host, "matches": {key: str((matches or {}).get(key) or "") for key in sorted(keys)}}
+               if kind == "send" else {}),
+            # A `send`'s method and path; `risky`, the plain reason it is asked every time ("" when it is not),
+            # in which case a yes lets this one request through and keeps nothing; and `keeps`, what a yes adds
+            # to the keys' guards (the host, or `METHOD host/path` for a key allowed one endpoint at a time).
+            **({"method": str((send or {}).get("method") or ""), "path": str((send or {}).get("path") or ""),
+                "risky": str((send or {}).get("risky") or ""), "keeps": str((send or {}).get("keeps") or ""),
+                "_detail": str((send or {}).get("detail") or "")}
                if kind == "send" else {}),
             # A guarded key's question: the command it would go into, which its guard does not name.
             **({"command": command} if command else {}),
@@ -861,6 +875,37 @@ def _answered_through(answerer: Mapping[str, Any], parties: Iterable[int], said_
     if any(passbook_lineage.inside(pid, int(party), parents) for party in parties if party):
         return ""
     return "HivemindOS"
+
+
+def _answer_paired_agents(root: Path | None) -> None:
+    """Answer agents paired from Give an agent access (passbook_agents.serve). Never raises."""
+    try:
+        import passbook_agents
+        passbook_agents.serve(threading.Event(), root=root)
+    except Exception:  # noqa: BLE001 - a missing module or a crash here must not take the service down
+        pass
+
+
+def _agent_approve(payload: Mapping[str, Any], root: Path | None,
+                   caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Accept an agent its owner paired: only from PassBook's own window (which asks Touch ID first) or with the
+    vault's password. An agent cannot approve its own pairing from its shell."""
+    import passbook_agents
+    password = str(payload.get("password") or "")
+    proof, why = _answer_proof([], dict(caller or {}), password=password, workspace=passbook.ROOT_WORKSPACE_ID,
+                               root=root)
+    if not proof:
+        return {"ok": False, "code": OWNER_REQUIRED, "error": why}
+    try:
+        answer = passbook_agents.approve(str(payload.get("inviteId") or ""), int(payload.get("number") or 0),
+                                         root=store_root(root))
+    except passbook_agents.AgentError as error:
+        return {"ok": False, "code": error.code, "error": str(error)}
+    except (TypeError, ValueError):
+        return {"ok": False, "code": "bad-number", "error": "Choose one of the numbers PassBook shows."}
+    _record("approve", ["*"], app="give an agent access", granted=True,
+            reason=f"paired {answer['agent']['name']} ({proof})"[:200], workspace="", root=root)
+    return answer
 
 
 def _answer_proof(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
@@ -1111,17 +1156,31 @@ def _send_allowed(item: Mapping[str, Any], approved_by: str) -> bool:
     does not change between one request and the next: a one-time pass would put the same card in front of
     the owner on every call an agent makes to the same API, which is the friction this exists to remove.
     The host is added to the key's guard exactly as `passbook guard KEY --to HOST` would add it, so it
-    shows on the key's page and comes off the same way.
+    shows on the key's page and comes off the same way. A key its owner has been allowing one endpoint at a
+    time on this host is given this endpoint instead (`_kept_entry`), not the whole host.
+
+    A risky request (`risky` on the card) is the exception: the yes lets that one request through
+    (`_decide_hosts`) and nothing is saved, so the next one is asked about again.
     """
     host = str(item.get("host") or "")
     root = Path(item["_root"])
     keys = list(item.get("keys") or [])
     if not host or not keys:
         return False
+    if item.get("risky"):
+        gone = bool(item.get("_stopped_at")) and not item.get("_waiters")
+        _record("approve", keys, app=item["app"], granted=True,
+                reason=(f"may be sent to {host} for one request, which {item['risky']}; not kept"
+                        + ("; it had stopped waiting, so nothing was sent" if gone else "")
+                        + f" (answered by {approved_by})")[:200],
+                workspace=item["workspace"], root=root)
+        return True
+    kept: list[str] = []
     try:
         policy = read_policy(root)
         for key in keys:
-            access.set_guard(key, policy, destinations=[host])
+            kept.append(_kept_entry(key, item, policy))
+            access.set_guard(key, policy, destinations=[kept[-1]])
         _write_rules(policy, root)
     except Exception as error:  # noqa: BLE001 - an answer must still be recorded, and say what went wrong
         _record("denied", keys, app=item["app"], granted=False,
@@ -1129,9 +1188,22 @@ def _send_allowed(item: Mapping[str, Any], approved_by: str) -> bool:
                 workspace=item["workspace"], root=root)
         return False
     _record("approve", keys, app=item["app"], granted=True,
-            reason=f"may be sent to {host} from now on (answered by {approved_by})"[:200],
+            reason=f"may be sent to {', '.join(sorted(set(kept)))} from now on (answered by {approved_by})"[:200],
             workspace=item["workspace"], root=root)
     return True
+
+
+def _kept_entry(key: str, item: Mapping[str, Any], policy: Mapping[str, Any]) -> str:
+    """What a yes to a `send` adds to this key's guard: the host; or, when the key's guard already names
+    paths or methods on this host, this endpoint as `METHOD host/path`, with the path's IDs as `*`
+    (`passbook_grant.path_template`), so a key allowed one endpoint at a time stays that way."""
+    import passbook_grant
+
+    host = str(item.get("host") or "")
+    method = str(item.get("method") or "")
+    if method and passbook_grant.path_limited(key, host, policy):
+        return f"{method} {host}{passbook_grant.path_template(str(item.get('path') or ''))}"
+    return host
 
 
 def _guard_commands(allowed: list[str], refused: list, command: Sequence[str], policy: Mapping[str, Any], *,
@@ -3428,6 +3500,22 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
 OPERATION_APP = "passbook use"
 _OPERATION_REVIEWS: set[str] = set()
 _OPERATION_LOCK = threading.Lock()
+# `passbook use` requests whose keys were let through to a host they are not allowed by a one-time yes on the
+# card (a risky request: `_decide_hosts`), by request id, with when the yes runs out. Nothing is saved to a guard
+# for those, so the use that follows (passbook_managed_authorize `_use_operation`) spends this instead.
+_ONCE_SENDS: dict[str, float] = {}
+
+
+def once_send(request_id: str, *, spend: bool = False) -> bool:
+    """Was this `passbook use` request's host answered with a one-time yes that is still good? `spend` uses it."""
+    with _OPERATION_LOCK:
+        now = time.time()
+        for held in [held for held, until in _ONCE_SENDS.items() if until <= now]:
+            _ONCE_SENDS.pop(held, None)
+        good = str(request_id) in _ONCE_SENDS
+        if spend:
+            _ONCE_SENDS.pop(str(request_id), None)
+    return good
 
 
 def _operation_workspace(keys: Iterable[str], hint: str, root: Path | None) -> str:
@@ -3513,12 +3601,17 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
             allowed, refused = _decide_many(keys, app=app, policy=policy, root=root, workspace=workspace,
                                             project="", reason=reason, caller=caller, agent=agent,
                                             operation=True, once_only=not agent)
+        once: set[str] = set()
         if not refused:
+            method = str((operation.get("parameters") or {}).get("method") or "GET").upper()
             allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                              project="", root=root, caller=caller, agent=agent,
-                                             policy=read_policy(root))
+                                             policy=read_policy(root), method=method, once=once)
         if not refused and set(allowed) == set(keys):
             outcome, detail = "approve", ""
+            if once:
+                with _OPERATION_LOCK:
+                    _ONCE_SENDS[request_id] = time.time() + LATE_SECONDS
         else:
             whys = sorted({why for _, why in refused}) or ["not every key was allowed"]
             waited = all(why.startswith("no answer in time") for why in whys)
@@ -3564,23 +3657,39 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
 def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, *, app: str, reason: str,
                   workspace: str, project: str, root: Path | None, caller: Mapping[str, Any] | None,
                   agent: str, account: str = "", face: Mapping[str, str] | None = None,
-                  policy: Mapping[str, Any]) -> tuple[list[str], list[tuple[str, str]]]:
+                  policy: Mapping[str, Any], method: str | None = None,
+                  once: set[str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """Which of the keys already allowed may go to this URL's host. Returns (allowed, refused).
 
     One decision for a proxied request and a `passbook use` operation (`_proxy`, `_review_operation`): a key
-    that has not been allowed to go to this host is a question to its owner in PassBook, and a yes is kept.
+    that has not been allowed to go to this host (or, where its guard names paths or methods, to this
+    endpoint) is a question to its owner in PassBook, and a yes is kept.
+
+    A risky request (`passbook_grant.risky_endpoint`: one that changes something at a path that usually means
+    API keys, money, members, webhooks or secrets) is asked about every time, even to a host the key is
+    allowed, and the card says why. A yes to it lets this one request through and is never saved
+    (`_send_allowed`). The keys let through that way are added to `once`, when given, for a caller that
+    acts on the yes later (`_review_operation`).
     """
     import passbook_grant
 
     refused = list(refused)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        site, path = (parsed.hostname or "").lower(), parsed.path
+    except ValueError:
+        site, path = "", ""
+    verb = str(method).upper() if method else ""
+    risk = passbook_grant.risky_endpoint(method, url) if site else ""
     keeping, unbound, host, said = [], [], "", {}
     for key in allowed:
-        verdict = passbook_grant.host_allowed(key, url, policy)
-        if verdict["allowed"]:
+        verdict = passbook_grant.host_allowed(key, url, policy, method=method)
+        if verdict["allowed"] and not risk:
             keeping.append(key)
-        elif verdict.get("askable"):
+        elif verdict["allowed"] or verdict.get("askable"):
             unbound.append(key)
-            host, said[key] = str(verdict.get("host") or ""), verdict["why"]
+            host = str(verdict.get("host") or site)
+            said[key] = f"this request {risk}, so it is asked about every time" if risk else verdict["why"]
         else:
             refused.append((key, verdict["why"]))
     allowed = keeping
@@ -3594,21 +3703,35 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
             refused.extend((key, said[key]) for key in unbound)
         else:
             matches = {key: passbook_grant.name_matches_host(key, host) for key in unbound}
+            scoped = [key for key in unbound if passbook_grant.path_limited(key, host, policy)]
+            keeps = "" if risk else _kept_entry(scoped[0] if scoped else unbound[0],
+                                                {"host": host, "method": verb, "path": path}, policy)
+            send = {"method": verb, "path": path, "risky": risk, "keeps": keeps,
+                    "detail": f"{verb} {path}" if risk or scoped else ""}
             request_id, event = _queue(app, unbound, reason, kind="send", workspace=workspace, project=project,
                                        root=root, caller=caller, agent=agent,
                                        account=account, face=face,
-                                       host=host, matches=matches)
-            _record("ask", unbound, app=app, granted=False, reason=f"to send to {host}: {reason}"[:200],
+                                       host=host, matches=matches, send=send)
+            _record("ask", unbound, app=app, granted=False,
+                    reason=(f"to send to {host}" + (f" ({verb} {path or '/'}, which {risk})" if risk else "")
+                            + f": {reason}")[:200],
                     workspace=workspace, root=root)
             decision = _await_decision(request_id, event)
-            if decision == "approve":
+            if decision == "approve" and risk:
+                # This one request, and nothing kept: `_send_allowed` saves nothing for a risky card.
+                allowed.extend(unbound)
+                if once is not None:
+                    once.update(unbound)
+            elif decision == "approve":
                 policy = read_policy(root)
                 for key in unbound:
-                    verdict = passbook_grant.host_allowed(key, url, policy)
+                    verdict = passbook_grant.host_allowed(key, url, policy, method=method)
                     (allowed if verdict["allowed"] else refused).append(
                         key if verdict["allowed"] else (key, "allowed, but the host could not be saved for it"))
             else:
-                waited = (f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
+                waited = ("no answer in time; this request is asked about every time, so try it again when its "
+                          "owner can answer" if risk else
+                          f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
                           f"and once allowed the next try goes through")
                 refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
     return allowed, refused
@@ -3660,7 +3783,8 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
 
     allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                      project=project, root=root, caller=caller, agent=_agent_of(payload),
-                                     account=_account_of(payload), face=_face_of(payload), policy=policy)
+                                     account=_account_of(payload), face=_face_of(payload), policy=policy,
+                                     method=str(payload.get("method") or "GET").upper())
 
     if refused:
         _record("denied", [key for key, _ in refused], app=app, granted=False,
@@ -4238,7 +4362,8 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
                 # be written, no value is.
                 for key, (rule, at) in plan["guard"].items():
                     access.set_guard(key, policy, commands=rule.get("commands") or None,
-                                     destinations=rule.get("destinations") or None, replace=True, now=at)
+                                     destinations=rule.get("destinations") or None, replace=True, now=at,
+                                     strict=False)
                 for key, at in plan["clear"].items():
                     access.clear_guard(key, policy, now=at)
                 if plan["guard"] or plan["clear"]:
@@ -4328,6 +4453,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             return _schedule_scan(payload, root)
         except (ValueError, OSError) as error:
             return {"ok": False, "error": str(error)}
+    if operation == "agent_approve":
+        return _agent_approve(payload, root, caller)
     if operation == "managed":
         import passbook_integrations
         # Which agent is asking `passbook use` for a key, by the signature of the program its caller runs under,
@@ -4769,6 +4896,7 @@ def serve(*, root: Path | None = None, ready: threading.Event | None = None,
 
     threading.Thread(target=_keep_web_links_current, args=(root,), daemon=True).start()
     threading.Thread(target=_keep_balances_watched, args=(root,), daemon=True).start()
+    threading.Thread(target=_answer_paired_agents, args=(root,), daemon=True, name="passbook-agents").start()
 
     # A throwaway store — a test tree, a `mktemp -d` HIVE_HOME, a container
     # layer — is deleted far more often than it is shut down. Without this the

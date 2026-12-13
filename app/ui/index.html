@@ -449,6 +449,10 @@
   input { font: inherit; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line2);
           background: var(--bg2); color: var(--ink1); min-width: 0; }
   input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  /* WebKit stretches its square Caps Lock icon to fill tall password fields. */
+  input[type="password"]::-webkit-caps-lock-indicator {
+    align-self: center; width: 17px; height: 17px;
+  }
   select { font: inherit; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--line2);
            background: var(--card); color: var(--ink1); }
   .add { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--line); }
@@ -1430,6 +1434,53 @@
   .aoffer { display: grid; gap: 8px; justify-items: start; }
   .aoffer > p { justify-self: stretch; }
 
+  /* ── Give an agent access (addagent.js) ───────────────────────────────────
+     The Add a device card, with what pairing an agent adds: a choice of two, the
+     message in a box, a waiting ring, three numbers on hexagons (Hive's shape),
+     and result marks. Card states are the whole card; nothing runs down a side. */
+  .agcard.agnew { animation: agrise .28s ease; }
+  @keyframes agrise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .amark.good { background: var(--good-soft); color: var(--good); }
+  .amark.bad { background: var(--warn-soft); color: var(--warn); }
+  .agcard .amark { width: 52px; height: 52px; border-radius: 14px; }
+  .agcard .amark svg.ic { width: 24px; height: 24px; flex-basis: 24px; stroke-width: 2; }
+  .agopts { display: grid; gap: 8px; }
+  .agopt { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1px solid var(--line2);
+    border-radius: 11px; background: var(--paper); text-align: left; color: var(--ink); font: 500 13.5px/1.4 inherit;
+    font-family: inherit; cursor: pointer; }
+  .agopt[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .agopt i { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line2); margin-top: 1px; }
+  .agopt[aria-checked="true"] i { border: 5px solid var(--accent); }
+  .agopt small { display: block; color: var(--ink3); font-size: 12px; font-weight: 400; margin-top: 2px; }
+  .agmsg { background: var(--soft); border: 1px solid var(--line2); border-radius: 12px; padding: 12px 14px;
+    font-size: 12px; line-height: 1.55; color: var(--ink); max-height: 220px; overflow: auto; white-space: pre-wrap;
+    overflow-wrap: anywhere; user-select: text; }
+  .agwide { width: 100%; min-height: 44px; border: 0; border-radius: 10px; font: 600 14px inherit; font-family: inherit; cursor: pointer; }
+  .agcenter { justify-self: center; min-height: 32px; }
+  .agback { justify-self: start; background: none; border: 0; padding: 0; min-height: 32px; cursor: pointer;
+    color: var(--accent); font: 600 12.5px inherit; font-family: inherit; }
+  .agback:hover { text-decoration: underline; }
+  .agwait { display: grid; justify-items: center; gap: 14px; padding: 4px 0; }
+  .agring { width: 64px; height: 64px; border-radius: 50%; border: 4px solid var(--line2); border-top-color: var(--accent);
+    animation: dspin 1s linear infinite; }
+  .agtime { background: var(--accent-soft); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; color: var(--ink); }
+  .aghexes { display: flex; justify-content: center; gap: 14px; }
+  .aghex { width: 78px; height: 86px; border: 0; background: var(--accent-soft); color: var(--ink); cursor: pointer;
+    font: 700 26px/1 -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif; font-variant-numeric: tabular-nums;
+    clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); transition: transform .12s, background .12s, color .12s; }
+  .aghex:hover:not(:disabled), .aghex:focus-visible { background: var(--accent); color: var(--accent-ink); transform: translateY(-2px); outline: 0; }
+  .aghex:disabled { opacity: .5; cursor: default; }
+  .agtiny { margin: 0; font-size: 12px; color: var(--ink3); text-align: center; line-height: 1.5; }
+  .agchip { justify-self: center; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); }
+  .aglines { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .aglines li { display: flex; gap: 10px; font-size: 13px; color: var(--ink); line-height: 1.45; }
+  .aglines li span { flex: none; color: var(--good); font-weight: 700; }
+  .arow.agone { grid-template-columns: 1fr; }
+  .dtabs.three { grid-template-columns: repeat(3, 1fr); }
+  .group > .plist.aglist { margin: 2px 14px 12px; }
+  @media (prefers-reduced-motion: reduce) { .agcard.agnew, .agring { animation: none; } .aghex { transition: none; } }
+
   /* ── Plan, backup on the relay, a phone, people (plan.js) ─────────────────
      The same sheet as Add a device. What is new is small: a table of what the
      plan includes, a stepper for how many people, and lists whose rows carry
@@ -1612,6 +1663,7 @@
 <script src="/weblink.js"></script>
 <script src="/rules.js"></script>
 <script src="/adddevice.js"></script>
+<script src="/addagent.js"></script>
 <script src="/plan.js"></script>
 <script>
 (() => {
@@ -3486,6 +3538,7 @@ Use the copy button to put it on the clipboard."
           <span class="grow"></span>
           ${all ? `<button class="act ${selectMode ? "primary" : ""}" data-selectmode="1">
             ${selectMode ? "Done" : "Select"}</button>` : ""}
+          ${agentButton()}
           <button class="act" data-addopen="1" aria-expanded="${adding}"
             title="${adding ? "Put the form away" : `Add a key (${MOD_KEY}N)`}">
             ${adding ? "Close" : `${icon("plus")} Add key`}</button>
@@ -5422,6 +5475,13 @@ Use the copy button to put it on the clipboard."
         their history and the logos.</div><button class="act danger" data-balances-off="1" ${v.busy ? "disabled" : ""}>Turn off</button></div></div>`;
   }
 
+  /** "Give an agent access", or the way back to a message that is still out. On Apps and on Keys. */
+  function agentButton() {
+    return addAgent.waiting()
+      ? `<button class="act" data-resume-agent>Agent waiting\u2026</button>`
+      : `<button class="act primary" data-add-agent ${busy ? "disabled" : ""}>Give an agent access</button>`;
+  }
+
   function appsPage() {
     const cat = state.catalog;
     if (!cat?.available) {
@@ -5458,14 +5518,17 @@ Use the copy button to put it on the clipboard."
           restricting yourself. They are all in Activity.</p>`, "About these names")}
       </div>`;
 
+    // Any agent, in any app: pair it with a message and a number (addagent.js), and list the ones paired.
+    // An agent on this Mac can still ask directly over `passbook mcp`, so that line stays, one press away.
     const mcp = `
       <div class="group">
         <h3>Give an agent access</h3>
-        <p class="note">So an agent can ask for one credential at a time instead of you
-        pasting keys into a chat.</p>
-        <pre class="snippet">claude mcp add passbook -- passbook mcp</pre>
-        ${aside(`<p>For anything else, point it at <code>passbook mcp</code> over
-          stdio.</p>`, "Other agents")}
+        <div class="row"><div class="grow">Any agent, in any app. It uses your keys to make calls, and never sees them.</div>
+          ${agentButton()}</div>
+        ${addAgent.listHtml()}
+        ${aside(`<p>An agent on this Mac can also ask directly, one credential at a time:</p>
+          <pre class="snippet">claude mcp add passbook -- passbook mcp</pre>
+          <p>For anything else, point it at <code>passbook mcp</code> over stdio.</p>`, "Agents on this Mac")}
       </div>`;
 
     if (!grid) {
@@ -5708,9 +5771,16 @@ Use the copy button to put it on the clipboard."
     const keys = p.keys || [];
     const strange = Object.entries(p.matches || {}).filter(([, word]) => !word).map(([key]) => key);
     const them = keys.length === 1 ? "it" : "them";
-    return `<div class="rq-send"><div class="rq-site mono">${esc(p.host || "a website")}</div>
-      <div>Allow lets ${keys.length === 1 ? "this key" : "these keys"} go to this site from now on, through PassBook,
-        without the value ever reaching the agent. It shows on the key's page, where you can take it off.</div></div>
+    // `risky` (passbook_grant.risky_endpoint): asked every time, and a yes is for this one request. `keeps`: what
+    // a yes adds to the key's page, the site or, for a key allowed one endpoint at a time, this endpoint.
+    const site = p.risky ? `${p.method || ""} ${p.host || "a website"}${p.path || "/"}`.trim()
+      : p.keeps || p.host || "a website";
+    const does = p.risky
+      ? `<div><b>This request ${esc(p.risky)}.</b> Allow lets this one request through, and PassBook asks again next time.</div>`
+      : `<div>Allow lets ${keys.length === 1 ? "this key" : "these keys"} go to ${p.keeps && p.keeps !== p.host ? "this endpoint" : "this site"} from now on, through PassBook,
+        without the value ever reaching the agent. It shows on the key's page, where you can take it off.</div>`;
+    return `<div class="rq-send"><div class="rq-site mono">${esc(site)}</div>
+      ${does}</div>
       ${strange.length ? `<div class="rq-danger" role="alert"><div><b>Nothing in ${esc(strange.join(", "))} names this site.</b>
         A key sent somewhere it does not belong is how it gets stolen. Allow ${them} only if you know why
         ${them} would go to ${esc(p.host || "this site")}.</div></div>` : ""}`;
@@ -5747,8 +5817,10 @@ Use the copy button to put it on the clipboard."
     const stopped = Date.parse(p.stopped || "");
     if (!stopped || p.kind && p.kind !== "read" && p.kind !== "send") return "";
     const who = askerOf(p) || "Its agent";
-    const after = p.kind === "send"
-      ? `If you allow it, these keys may go to ${esc(p.host || "this site")} from now on, and its next try goes through.`
+    const after = p.kind === "send" && p.risky
+      ? "This request is asked about every time, so allowing it now sends nothing; its next try asks again."
+      : p.kind === "send"
+      ? `If you allow it, these keys may go to ${esc(p.keeps || p.host || "this site")} from now on, and its next try goes through.`
       : "If you allow it, its next try with these keys goes through without asking again.";
     return `<div class="rq-stopped">${icon("history")}<div><b>${esc(who)} stopped waiting at ${esc(clockAt(stopped))}.</b>
       You can still answer until ${esc(clockAt(stopped + lateSeconds() * 1000))}. ${after}</div></div>`;
@@ -5798,7 +5870,8 @@ Use the copy button to put it on the clipboard."
       : `${keys.slice(0, 2).join(", ")}${keys.length > 2 ? " and more" : ""}`;
     const duration = span === "forever" ? " until you end it" : span && label ? ` for ${label}` : "";
     // A send's yes is kept for that site (main.rs `resolve` asks Touch ID for it as a standing answer).
-    if (p.kind === "send") return `let ${who} send ${what} to ${p.host || "a website"} from now on`;
+    if (p.kind === "send" && p.risky) return `let ${who} send ${what} to ${p.host || "a website"} for one request that ${p.risky}`;
+    if (p.kind === "send") return `let ${who} send ${what} to ${p.keeps || p.host || "a website"} from now on`;
     if (p.scan_purpose) return `let the ${who} ${p.scan_purpose}${duration || " this once"} using ${what}`;
     return `let ${who} use ${what}${duration}`;
   }
@@ -5813,7 +5886,8 @@ Use the copy button to put it on the clipboard."
     const change = { add: "add", modify: "change", delete: "remove" }[p.kind];
     const proof = wideProof(p);
     const head = all ? `It wants every key you have: all ${n}.` : `It wants ${n} keys at once.`;
-    const does = p.kind === "send" ? `Allowing lets every one of them go to ${esc(p.host || "this site")} from now on.`
+    const does = p.kind === "send" && p.risky ? `Allowing sends every one of them to ${esc(p.host || "this site")} in a request that ${esc(p.risky)}.`
+      : p.kind === "send" ? `Allowing lets every one of them go to ${esc(p.keeps || p.host || "this site")} from now on.`
       : change ? `Allowing lets it ${change} every one of them.`
       : `Allowing hands it every one of them, and anything it runs can read them.`;
     const proved = proof === "touch" ? `Allow asks for ${esc(biometry.label || "Touch ID")}.`
@@ -5875,10 +5949,15 @@ Use the copy button to put it on the clipboard."
     const what = keys.length === 1 ? keys[0] : `these ${keys.length} keys`;
     if (!approve) return { title: "Not allowed", line: `${who} was told no. It can ask again if it needs ${keys.length === 1 ? "it" : "them"}.` };
     const label = (p.choices || state?.access?.grant_choices || []).find((c) => c.for === span)?.label || "";
+    if (p.kind === "send" && p.risky) {
+      // Once, never kept: passbook_broker._send_allowed saves nothing for a risky request.
+      return { title: "Allowed once", line: p.stopped ? `${who} had stopped waiting, so nothing was sent. Its next try asks again.`
+                 : `${who} can make this one request. The next one asks again.` };
+    }
     if (p.kind === "send") {
       // Kept, not once: passbook_broker._send_allowed binds the site to the key, late answers included.
       const sent = keys.length === 1 ? keys[0] : `These ${keys.length} keys`;
-      return { title: "Allowed", line: `${sent} can go to ${p.host || "this site"} from now on.`
+      return { title: "Allowed", line: `${sent} can go to ${p.keeps || p.host || "this site"} from now on.`
                  + (p.stopped ? ` ${who}'s next try goes through.` : "") };
     }
     if (p.stopped && !span) {
@@ -7482,6 +7561,7 @@ Use the copy button to put it on the clipboard."
     if (authorization.paint()) return;
     if (addDevice.paint()) return;
     if (addPerson.paint()) return;
+    if (addAgent.paint()) return;
     if (plan.paint()) return;
     if (ghShouldShow()) { paintGithub(); return; }
     if (impShouldShow() || impView.done) { paintImport(); return; }
@@ -9004,6 +9084,9 @@ Use the copy button to put it on the clipboard."
     main.querySelectorAll("[data-resume-device]").forEach((b) => b.onclick = () => addDevice.resume());
     main.querySelectorAll("[data-add-person]").forEach((b) => b.onclick = () => { void addPerson.start(); });
     main.querySelectorAll("[data-resume-person]").forEach((b) => b.onclick = () => addPerson.resume());
+    main.querySelectorAll("[data-add-agent]").forEach((b) => b.onclick = () => { void addAgent.start(); });
+    main.querySelectorAll("[data-resume-agent]").forEach((b) => b.onclick = () => addAgent.resume());
+    if (page === "apps") addAgent.wireList(main);
     main.querySelectorAll("[data-member-remove]").forEach((b) => b.onclick = () =>
       plan.open("people", { remove: b.dataset.memberRemove }));
     // The plan, the backup and the phone are sheets; "teams" is the plan sheet opened at Teams.
@@ -9234,6 +9317,10 @@ Use the copy button to put it on the clipboard."
     plans: { refused: plan.refused, offer: () => plan.offer("machine_limit"), open: () => plan.open("plan") } });
   const addPerson = window.createPassbookAddDevice({ invoke, container: ask, esc, repaint: paint, onJoined: joined, mode: "person",
     plans: { refused: plan.refused, offer: () => plan.offer("seat_limit"), open: () => plan.open("plan", { want: "teams" }) } });
+  // Giving an agent access: a pairing sheet over `passbook agent`, and the list of agents on the Apps page.
+  const addAgent = window.createPassbookAddAgent({ invoke, container: ask, esc, icon, repaint: paint,
+    touchId: () => (biometry.available ? biometry.label || "Touch ID" : ""),
+    onPaired: () => addAgent.reloadList() });
 
   async function boot() {
     if (!invoke) {

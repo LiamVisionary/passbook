@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Give an agent access: pairing any agent with PassBook so it uses keys it never sees (passbook_agents.py).
+
+The end-to-end tests run the real relay code (relay/src, served by relay/scripts/serve-local.ts over an
+in-memory database) with PassBook and the agent in separate homes, the way they run on two machines.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import passbook  # noqa: E402
+import passbook_link  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not passbook_link.available(), reason="pairing needs the `cryptography` package")
+
+import passbook_access as access  # noqa: E402
+import passbook_agent_client as client  # noqa: E402
+import passbook_agents as pa  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+# ── the pieces ─────────────────────────────────────────────────────────────
+
+
+def test_both_sides_derive_one_number_and_passbook_offers_it_among_three():
+    seen = set()
+    for index in range(200):
+        args = (f"id{index}", "did:a", "sealA", "did:o", "sealO", f"na{index}", f"no{index}")
+        number, choices = pa.number_of(*args)
+        assert number in choices and len(set(choices)) == 3
+        assert all(10 <= choice <= 99 for choice in choices)
+        assert pa.number_of(*args) == (number, choices)
+        seen.add(choices.index(number))
+    assert seen == {0, 1, 2}, "the right number is not always in the same place"
+
+
+def test_a_box_opens_only_for_its_recipient_and_only_from_its_signer(tmp_path):
+    alice, bob, mallory = (passbook_link.identity(root=tmp_path / name) for name in ("a", "b", "m"))
+    seal = lambda who: pa.b64(who["seal_public"])  # noqa: E731
+    box = pa.seal_box({"kind": "use", "x": 1}, sign_private=alice["_sign_private"], from_did=alice["did"],
+                      to_did=bob["did"], to_seal=seal(bob), rid="r1")
+    opened = pa.open_box(box, seal_private=bob["_seal_private"], my_seal=seal(bob), from_did=alice["did"],
+                         to_did=bob["did"], rid="r1")
+    assert opened == {"kind": "use", "x": 1}
+    with pytest.raises(pa.AgentError):  # another request id: a box cannot be moved to another request
+        pa.open_box(box, seal_private=bob["_seal_private"], my_seal=seal(bob), from_did=alice["did"],
+                    to_did=bob["did"], rid="r2")
+    with pytest.raises(pa.AgentError):  # nobody else opens it
+        pa.open_box(box, seal_private=mallory["_seal_private"], my_seal=seal(mallory), from_did=alice["did"],
+                    to_did=mallory["did"], rid="r1")
+    forged = pa.seal_box({"kind": "use"}, sign_private=mallory["_sign_private"], from_did=mallory["did"],
+                         to_did=bob["did"], to_seal=seal(bob), rid="r1")
+    with pytest.raises(pa.AgentError):  # sealed to bob by mallory, claiming to be alice
+        pa.open_box(forged, seal_private=bob["_seal_private"], my_seal=seal(bob), from_did=alice["did"],
+                    to_did=bob["did"], rid="r1")
+
+
+def test_a_code_carries_its_relay_only_when_it_is_not_the_default():
+    secret = os.urandom(16)
+    default = pa.default_relay()
+    plain = pa.make_code("A" * 22, secret, default, default)
+    assert plain.count(".") == 2 and pa.parse_code(plain) == ("A" * 22, secret, "")
+    other = pa.make_code("A" * 22, secret, "https://relay.example.com", default)
+    assert pa.parse_code(other)[2] == "https://relay.example.com"
+    assert pa.parse_code(pa.make_code("A" * 22, secret, "http://127.0.0.1:8787", default))[2] == "http://127.0.0.1:8787"
+    for bad in ("pbj1.x", "pba1.short.code", pa.make_code("A" * 22, secret, "http://relay.example.com", default),
+                pa.make_code("A" * 22, secret, "https://relay.example.com/path", default)):
+        with pytest.raises(pa.AgentError):
+            pa.parse_code(bad)
+
+
+def test_a_paired_agent_is_named_as_such_and_a_claimed_one_is_not_verified():
+    assert access.agent_label("paired Claude Duet") == "Claude Duet (paired agent)"
+    assert access.agent_label(access.unvouched("paired Claude Duet")) == "paired Claude Duet (not verified)"
+
+
+# ── end to end, over the real relay ────────────────────────────────────────
+
+
+def _node_ok() -> bool:
+    node = shutil.which("node")
+    if not node:
+        return False
+    version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip().lstrip("v")
+    major, minor = (int(part) for part in version.split(".")[:2])
+    return (major, minor) >= (23, 6)
+
+
+@pytest.fixture(scope="module")
+def relay():
+    if not _node_ok():
+        pytest.skip("the relay's tests need Node 23.6 or newer")
+    process = subprocess.Popen(["node", str(REPO / "relay" / "scripts" / "serve-local.ts"), "0"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = process.stdout.readline()
+    match = re.match(r"listening (\d+)", line)
+    if not match:
+        process.kill()
+        pytest.fail("the local relay did not start: " + line + process.stderr.read())
+    yield f"http://127.0.0.1:{match.group(1)}"
+    process.kill()
+    process.wait()
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch, relay):
+    owner, agent = tmp_path / "owner", tmp_path / "agent"
+    owner.mkdir()
+    monkeypatch.setenv("PASSBOOK_WEB_RELAYS", relay)
+    monkeypatch.setenv("PASSBOOK_MACHINE_RELAY", relay)
+    monkeypatch.setenv("HIVE_HOME", str(owner))
+    monkeypatch.setenv(client.HOME_ENV, str(agent))
+    monkeypatch.setattr(client, "POLL", 0.05)
+    passbook.set_values({"OPENAI_API_KEY": "sk-owner-secret-1", "ANTHROPIC_API_KEY": "sk-ant-secret-2"},
+                        overwrite=True)
+    return {"owner": owner, "agent": agent, "relay": relay}
+
+
+def _pair_until_matching(code: str, name: str = "Claude Duet"):
+    result: dict = {}
+
+    def run():
+        try:
+            result["answer"] = client.pair(code, name=name, wait=30)
+        except pa.AgentError as error:
+            result["error"] = error
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, result
+
+
+def _poll_owner(invite_id: str, until: set[str], seconds: float = 20) -> dict:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        seen = pa.invite_status(invite_id)
+        if seen["status"] in until:
+            return seen
+        time.sleep(0.05)
+    raise AssertionError(f"pairing never reached {until}: {seen}")
+
+
+def _paired(world, keys="all"):
+    made = pa.invite(keys=keys)
+    assert made["code"] in made["message"] and made["code"].startswith("pba1.")
+    thread, result = _pair_until_matching(made["code"])
+    seen = _poll_owner(made["inviteId"], {"matching"})
+    thread.join(30)
+    assert result["answer"]["number"] in seen["choices"]
+    assert seen["agentName"] == "Claude Duet"
+    return made, result["answer"], seen
+
+
+def test_an_agent_pairs_on_the_right_number_and_never_holds_a_key(world):
+    made, said, seen = _paired(world)
+    assert said["state"] == "waiting-for-owner"
+    assert client.wait(0)["state"] == "waiting-for-owner"
+
+    answer = pa.approve(made["inviteId"], said["number"])
+    assert answer["agent"]["name"] == "Claude Duet"
+    assert [row["name"] for row in pa.agents()] == ["Claude Duet"]
+
+    connected = client.wait(5)
+    assert connected["state"] == "connected"
+    assert connected["keys"] == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    for path in world["agent"].rglob("*"):
+        if path.is_file():
+            text = path.read_text(errors="replace")
+            assert "sk-owner-secret-1" not in text and "sk-ant-secret-2" not in text
+
+
+def test_a_wrong_number_ends_the_pairing(world):
+    made, said, seen = _paired(world)
+    wrong = next(choice for choice in seen["choices"] if choice != said["number"])
+    with pytest.raises(pa.AgentError) as refused:
+        pa.approve(made["inviteId"], wrong)
+    assert refused.value.code == "wrong-number"
+    assert client.wait(2)["state"] == "declined"
+    assert pa.agents() == []
+    with pytest.raises(pa.AgentError):  # and the code is spent
+        client.pair(made["code"], wait=1)
+
+
+def test_one_wrong_tap_ends_it_before_any_touch_id(world):
+    made, said, seen = _paired(world)
+    wrong = next(choice for choice in seen["choices"] if choice != said["number"])
+    assert pa.check(made["inviteId"], wrong) == {"ok": True, "match": False}
+    assert client.wait(2)["state"] == "declined"
+    with pytest.raises(pa.AgentError):  # nothing left to approve, even with the right number
+        pa.approve(made["inviteId"], said["number"])
+
+
+def test_the_right_tap_is_checked_and_then_still_needs_approving(world):
+    made, said, _ = _paired(world)
+    assert pa.check(made["inviteId"], said["number"]) == {"ok": True, "match": True}
+    assert pa.agents() == [] and client.wait(0)["state"] == "waiting-for-owner"
+    pa.approve(made["inviteId"], said["number"])
+    assert client.wait(5)["state"] == "connected"
+
+
+def test_a_code_with_the_wrong_secret_never_reaches_the_number(world):
+    made = pa.invite()
+    invite_id, secret, relay = pa.parse_code(made["code"])
+    forged = pa.make_code(invite_id, os.urandom(16), relay or world["relay"], pa.default_relay())
+    thread, result = _pair_until_matching(forged)
+    seen = _poll_owner(made["inviteId"], {"declined"})
+    thread.join(30)
+    assert "had not read your message" in seen["error"]
+    assert "error" in result
+
+
+def _send_and_answer(request, *, use, wait=20):
+    """The agent sends `request` on its own thread; PassBook's service collects and answers it here."""
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.setdefault("answer", client.use(request, wait_seconds=wait)))
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not pa.collect(use=use, run_async=False):
+        time.sleep(0.05)
+    thread.join(30)
+    return result["answer"]
+
+
+def test_a_request_goes_sealed_and_runs_as_passbook_use_with_the_agents_name(world):
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+    calls = []
+
+    def use(operation, wait, *, vouched, root):
+        calls.append((operation, vouched))
+        return {"ok": True, "result": {"status": 200, "body": '{"id":"chatcmpl-1"}'}, "request": {"id": "x" * 32}}
+
+    answer = _send_and_answer({"method": "POST", "url": "https://api.openai.com/v1/chat/completions",
+                               "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"},
+                               "body": {"model": "gpt"}, "reason": "summarise the notes"}, use=use)
+    assert answer == {"ok": True, "result": {"status": 200, "body": '{"id":"chatcmpl-1"}'}}
+    operation, vouched = calls[0]
+    assert vouched == "paired Claude Duet" and operation["agentName"] == "paired Claude Duet"
+    assert operation["keys"] == ["OPENAI_API_KEY"]
+    assert operation["parameters"]["headers"] == {"Authorization": "Bearer {{OPENAI_API_KEY}}"}
+    assert operation["destination"] == "https://api.openai.com/v1/chat/completions"
+    assert pa.collect(use=use, run_async=False) == 0, "an answered request is not handed out again"
+    assert pa.agents()[0]["lastUsed"]
+
+
+def test_an_agent_given_some_keys_cannot_use_another(world):
+    made, said, _ = _paired(world, keys=["OPENAI_API_KEY"])
+    pa.approve(made["inviteId"], said["number"])
+    assert client.wait(5)["keys"] == ["OPENAI_API_KEY"]
+    answer = _send_and_answer({"url": "https://api.anthropic.com/v1/messages",
+                               "headers": {"x-api-key": "{{ANTHROPIC_API_KEY}}"}, "reason": "x"},
+                              use=lambda *a, **k: pytest.fail("a key it was not given must not be asked about"))
+    assert answer["ok"] is False and answer["code"] == "not-shared"
+
+
+def test_ending_an_agent_closes_its_mailbox(world):
+    made, said, _ = _paired(world)
+    agent = pa.approve(made["inviteId"], said["number"])["agent"]
+    client.wait(5)
+    assert pa.end(agent["did"])["ended"] is True
+    answer = client.use({"url": "https://api.openai.com/v1/models",
+                         "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"}, "reason": "x"}, wait_seconds=1)
+    assert answer["state"] == "ended"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the window's signature is checked on macOS")
+def test_an_agent_cannot_approve_its_own_pairing_from_a_shell(world, monkeypatch):
+    import passbook_broker as broker
+    made, said, _ = _paired(world)
+    monkeypatch.setenv("PASSBOOK_OWNER_CHECK", "on")
+    refused = broker._agent_approve({"inviteId": made["inviteId"], "number": said["number"]}, None,
+                                    {"pid": os.getpid()})
+    assert refused["ok"] is False and refused["code"] == broker.OWNER_REQUIRED
+    assert pa.agents() == []
+
+
+def test_the_mcp_server_offers_the_pairing_tools():
+    state: dict = {}
+    hello = client.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"clientInfo": {"name": "claude-code"}}}, state)
+    assert hello["result"]["serverInfo"]["name"] == "passbook-agent" and state["client"] == "Claude Code"
+    names = [tool["name"] for tool in client.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, state)
+             ["result"]["tools"]]
+    assert names == ["pair", "pair_status", "list_credentials", "credential_use", "credential_status", "unpair"]
+    bad = client.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                         "params": {"name": "pair", "arguments": {"code": "nope"}}}, state)
+    assert bad["result"]["isError"] is True and "pba1" in bad["result"]["structuredContent"]["error"]
+
+
+# ── the real `passbook use` path, from inside the service ──────────────────
+
+from test_passbook_integrations import calls, operation, root  # noqa: E402,F401
+from test_passbook_use_requests import HOST, asked  # noqa: E402,F401
+
+
+def test_a_paired_agents_request_is_its_owners_card_with_the_agents_name(asked, monkeypatch):
+    import passbook_broker as broker
+    asked.as_agent(None)
+    asked.site_allowed()
+    agent = {"did": "did:key:z" + "1" * 44, "name": "Claude Duet", "keys": "all"}
+    shown = []
+
+    def owner():
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            card = next((item for item in broker.pending() if item["kind"] == "read"), None)
+            if card:
+                shown.append(card)
+                assert broker.resolve(card["id"], approve=True, remember="", answerer=None)["ok"]
+                return
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=owner, daemon=True)
+    thread.start()
+    monkeypatch.setattr(pa, "_scope_names", lambda scope, root=None: ["API_KEY"])
+    answer = pa._use_answer(agent, {"kind": "use", "rid": "R" * 22, "method": "GET",
+                                    "url": f"https://{HOST}/account",
+                                    "headers": {"Authorization": "Bearer {{API_KEY}}"},
+                                    "reason": "check the account", "wait": 8}, asked.root)
+    thread.join(8)
+    assert answer["ok"] and answer["result"]["status"] == 200, answer
+    assert set(answer) <= {"ok", "state", "error", "code", "result"}
+    [card] = shown
+    assert card["agent"] == "paired Claude Duet" and card["asker"] == "Claude Duet (paired agent)"
+    assert card["keys"] == ["API_KEY"] and asked.windows == [] and len(asked.calls) == 1

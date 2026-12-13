@@ -107,6 +107,8 @@ def _approve_operation(row, body, workspace, root, tx, broker):
     from passbook_managed_use import _policy_denials, _raw
 
     operation = row["operation"]
+    if "connector" in operation["parameters"] and workspace != "main":
+        raise ManagedError("Use the main workspace for this Worker secret.")
     if body.get("operationDigest") != _operation_digest(operation):
         raise ManagedError("Review the updated Codex request before approving it.", "invalid-challenge")
     binding = _binding(row, workspace)
@@ -147,6 +149,8 @@ def settle_operation(tx, request_id, *, outcome, workspace, dek, detail="", root
     if not row or row.get("app") != "codex" or not row.get("operation") or _summary(row)["status"] != "pending":
         return False
     if outcome == "approve":
+        if "connector" in row["operation"].get("parameters", {}):
+            return False
         if dek is None:
             return False
         row.update(workspace=workspace, status="approved")
@@ -178,11 +182,16 @@ def _use_operation(row, root, tx, broker):
     operation = row["operation"]
     binding = _binding(row, workspace)
     keys = operation["keys"]
-    if _policy_denials(root, binding, operation, keys, broker):
+    # A risky request let through to its host once on the request card has no saved host to be checked
+    # against: the yes is held by the service for this request (passbook_broker `once_send`), and spent here.
+    answered = bool(getattr(broker, "once_send", None)) and broker.once_send(row["id"])
+    if _policy_denials(root, binding, operation, keys, broker, host_answered=answered):
         raise ManagedError("This operation is restricted by your key permissions.", "policy-denied")
     values = _values(root, workspace, keys, broker)
     if set(values) != set(keys):
         raise ManagedError("The approved keys are unavailable in this workspace.", "locked")
+    if answered:
+        broker.once_send(row["id"], spend=True)
     row["status"] = "consumed"
     row["settledMs"] = now_ms()
     row["approval"] = managed_store.authority_seal("app-operation", row, dek)
@@ -223,13 +232,15 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
             if not isinstance(args, dict):
                 raise ManagedError("Choose an operation for Codex to use.")
             operation = _normalize({**args, "agentId": "codex", "agentName": "Codex", "project": ""},
-                                   _binding({"installationId": ident}, ""))
+                                   _binding({"installationId": ident}, ""), owner_window=True)
             # The workspace is chosen in PassBook after the operation is shown.
             operation.pop("workspace")
             asker = _asker(args.get("agentName") or args.get("agentId"), envelope.get("vouchedAgent"))
 
         def reviewed(answer, row):
-            if not codex or body.get("surface") != "requests":
+            # A production secret write needs the owner's exact, signed
+            # one-time review even when both keys have standing grants.
+            if not codex or body.get("surface") != "requests" or "connector" in operation["parameters"]:
                 return answer
             # Which workspace the caller is in is a hint for which store to look in first, never an authority:
             # the service picks one that holds the keys (passbook_broker `_operation_workspace`).

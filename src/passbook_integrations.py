@@ -17,6 +17,7 @@ from threading import Lock
 from typing import Any, Mapping
 
 import passbook
+import passbook_grant as grant_tools
 import passbook_vault as vault
 import passbook_managed_store as managed_store
 from passbook_managed_store import (ManagedError, Store, Transaction, canonical, identifier,
@@ -317,6 +318,10 @@ def _challenge(body: Mapping[str, Any], tx: Transaction, binding: Mapping[str, A
         raise ManagedError("Choose how to answer this request.")
     if scope == "task" and not row["taskId"]:
         raise ManagedError("This request has no task. Choose Allow once.")
+    if row.get("risky") and scope != "once" and decision == "allow":
+        # passbook_grant `risky_endpoint`: asked about every time, so a yes is for this request alone.
+        raise ManagedError(f"This request {row['risky']}, so it can only be allowed once. Choose Allow once.",
+                           "risky-once")
     challenge = {"requestId": row["id"], "requestDigest": row["digest"], "scope": scope,
                  "decision": decision, "challenge": identifier(), "expiresAt": stamp(now_ms() + CHALLENGE_MS)}
     tx.put("challenge", challenge["challenge"], {**challenge, "installationId": binding["installationId"],
@@ -353,6 +358,11 @@ def _decision(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Map
                  "operation": row["operation"], "destination": row["destination"], "account": row["account"],
                  "taskId": row["taskId"] if scope == "task" else "", "fingerprint": row["fingerprint"],
                  "createdAt": stamp(), "expiresMs": expires, "expiresAt": stamp(expires) if expires else ""}
+        # A grant for more than one use covers the same endpoint with another ID in it, or other values in its
+        # query (passbook_managed_use `_covering_grant`); a once grant stays bound to its exact request.
+        rule = grant_tools.destination_template(row["destination"]) if scope != "once" else ""
+        if rule:
+            grant["destinationRule"] = rule
         tx.put("grant", grant["id"], grant)
         row["grantId"] = grant["id"]
     tx.put("request", row["id"], row)

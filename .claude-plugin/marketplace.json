@@ -1,0 +1,12 @@
+{
+  "name": "passbook",
+  "owner": { "name": "PassBook" },
+  "description": "Use your PassBook keys from any agent without the agent ever seeing them.",
+  "plugins": [
+    {
+      "name": "passbook-agent",
+      "source": "./plugins/passbook-agent",
+      "description": "Pair this Claude with your PassBook, then call APIs with your keys filled in by PassBook. Claude never sees a key."
+    }
+  ]
+}

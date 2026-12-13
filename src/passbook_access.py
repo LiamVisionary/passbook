@@ -610,6 +610,9 @@ def unvouched(name: str) -> str:
 
 def agent_label(name: str) -> str:
     known = agent_name(name)
+    # An agent paired from Give an agent access (passbook_agents): named so only PassBook's service can name it.
+    if known.startswith("paired ") and not known.endswith(UNVOUCHED):
+        return f"{known[len('paired '):]} (paired agent)"
     if known.endswith(UNVOUCHED):
         base = known[:-len(UNVOUCHED)]
         return f"{AGENT_LABELS.get(base, base)} (not verified)"
@@ -1248,14 +1251,32 @@ def _note_guard_change(name: str, policy: MutableMapping[str, Any], now: float |
 def set_guard(key: str, policy: MutableMapping[str, Any], *,
               commands: Iterable[str] | None = None,
               destinations: Iterable[str] | None = None,
-              replace: bool = False, now: float | None = None) -> dict[str, Any]:
+              replace: bool = False, now: float | None = None, strict: bool = True) -> dict[str, Any]:
     """Bind a key to the commands that may receive it and the hosts it may reach.
 
     Additive by default. A guard is written one line at a time — `--to` today,
     another host next week — and a call that quietly dropped what came before
     would turn every addition into a silent narrowing that only shows up when
     something stops working.
+
+    Each new destination goes through `passbook_grant.destination_entry`, the one
+    reader of the forms a destination may take (a host, `.domain`, a host and a
+    path, a method in front): its host is lowercased and its path keeps its case.
+    A bad one raises ValueError with what is wrong. `strict=False` is for a guard
+    that arrives whole from elsewhere (another of the owner's machines, a join):
+    an entry this version cannot read is kept as it was written, lowercased as
+    entries always were, rather than stopping the whole guard. Such an entry
+    names no host a request has, so it admits nothing.
     """
+    from passbook_grant import destination_entry
+
+    def entry(text: str) -> str:
+        try:
+            return destination_entry(text)
+        except ValueError:
+            if strict:
+                raise
+            return str(text).strip().lower().lstrip("*")
     name = str(key).strip()
     if not name:
         raise ValueError("which key?")
@@ -1269,7 +1290,7 @@ def set_guard(key: str, policy: MutableMapping[str, Any], *,
         existing = [] if replace else list(rule.get("destinations") or [])
         rule["destinations"] = sorted({
             *existing,
-            *(str(d).strip().lower().lstrip("*") for d in destinations if str(d).strip())})
+            *(entry(str(d)) for d in destinations if str(d).strip())})
 
     if guards.get(name) != rule:
         _note_guard_change(name, policy, now)

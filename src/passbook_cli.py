@@ -7485,6 +7485,84 @@ def cmd_link_invite(args: argparse.Namespace) -> int:
     return _wait_for_join(made["id"])
 
 
+# ── `passbook agent`: give any agent your keys to use, never to see (passbook_agents.py) ──
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    """One entry for both sides of an agent pairing. PassBook's side: invite, invite-status, approve, decline,
+    cancel, list, end. The agent's side: pair, wait, use, status, keys, unpair, mcp."""
+    import passbook_agents as pa
+    import passbook_agent_client as client
+    import passbook_broker as broker
+    import passbook_link as link
+    action = getattr(args, "agent_command", None) or "list"
+    if action == "mcp":
+        return client.serve_mcp()
+    try:
+        if action == "invite":
+            wanted = "all" if args.keys.strip().lower() == "all" else [k for k in args.keys.split(",") if k.strip()]
+            answer = pa.invite(keys=wanted, relay=args.relay or "")
+        elif action == "invite-status":
+            answer = pa.invite_status(args.invite_id)
+        elif action == "approve":
+            password = sys.stdin.readline().rstrip("\n") if args.password_stdin else ""
+            answer = broker._ask({"op": "agent_approve", "inviteId": args.invite_id, "number": args.number,
+                                  "password": password}, root=passbook.root(), timeout=60) or {
+                "ok": False, "code": "broker-unavailable",
+                "error": "PassBook's background service is not running. Open PassBook and try again."}
+        elif action == "check":
+            answer = pa.check(args.invite_id, args.number)
+        elif action in ("decline", "cancel"):
+            answer = pa.decline(args.invite_id)
+        elif action == "list":
+            answer = {"ok": True, "agents": pa.agents()}
+        elif action == "end":
+            answer = pa.end(args.did)
+        elif action == "pair":
+            answer = client.pair(args.code, name=args.name or "")
+        elif action == "wait":
+            answer = client.wait(args.seconds)
+        elif action == "use":
+            raw = sys.stdin.read(200_001)
+            request = json.loads(raw) if raw.strip() and len(raw) <= 200_000 else None
+            if not isinstance(request, dict):
+                return _fail('Give the request as JSON on stdin: {"method":"GET","url":"https://…",'
+                             '"headers":{"Authorization":"Bearer {{KEY_NAME}}"},"reason":"…"}')
+            answer = client.use(request, wait_seconds=args.wait_seconds)
+        elif action == "status":
+            answer = client.status(args.request_id, wait_seconds=args.wait_seconds)
+        elif action == "keys":
+            answer = client.keys()
+        elif action == "unpair":
+            answer = client.unpair()
+        else:
+            return _fail(f"unknown agent command: {action}")
+    except pa.AgentError as error:
+        answer = {"ok": False, "code": error.code, "error": str(error)}
+    except link.LinkError as error:
+        answer = {"ok": False, "error": str(error)}
+    if getattr(args, "json", False) or action in ("use", "status", "keys", "invite-status", "approve", "check"):
+        print(json.dumps(answer, indent=2, ensure_ascii=False))
+    elif not answer.get("ok") and answer.get("state") not in ("pending", "waiting-for-owner"):
+        print(answer.get("error") or "That did not work.", file=sys.stderr)
+    elif action == "invite":
+        print(answer["message"])
+    elif action == "pair":
+        print(f"Paired with {answer['ownerLabel']}, waiting for its owner.\n\nTell the user: {answer['say']}\n\n"
+              "Then run `passbook agent wait` to see when they allow it.")
+    elif action == "wait":
+        print({"connected": f"Connected to {answer.get('ownerLabel')}. Use keys with `passbook agent use`.",
+               }.get(answer.get("state"), answer.get("say") or answer.get("error") or answer.get("state")))
+    elif action == "list":
+        for row in answer["agents"]:
+            print(f"{row['name']}  {row['did']}  paired {row['pairedAt']}  last used {row['lastUsed'] or 'never'}")
+        if not answer["agents"]:
+            print("No agents paired. Open PassBook and choose Give an agent access.")
+    else:
+        print(json.dumps(answer, indent=2, ensure_ascii=False))
+    return 0 if answer.get("ok") or answer.get("state") in ("pending", "waiting-for-owner") else 1
+
+
 def _wait_for_join(invite_id: str, *, quiet: bool = False) -> int:
     import passbook_join
     deadline = time.monotonic() + 15 * 60
@@ -8107,8 +8185,17 @@ def cmd_guard(args: argparse.Namespace) -> int:
                      f"passbook guard {args.key} --to api.example.com   (may be sent there)\n"
                      f"passbook guard {args.key} --into 'wrangler *'    (may be injected into that)")
 
-    rule = module.set_guard(args.key, policy, commands=args.into or None,
-                            destinations=args.to or None, replace=args.replace)
+    try:
+        rule = module.set_guard(args.key, policy, commands=args.into or None,
+                                destinations=args.to or None, replace=args.replace)
+    except ValueError as error:
+        # passbook_grant.destination_entry: the one reader of what --to may say, and what is wrong with this one.
+        return _fail(str(error),
+                     f"A destination is a host, a domain, or a host and a path, with an optional method:\n"
+                     f"   passbook guard {args.key} --to api.example.com\n"
+                     f"   passbook guard {args.key} --to .example.com\n"
+                     f"   passbook guard {args.key} --to api.example.com/v1/chat/completions\n"
+                     f"   passbook guard {args.key} --to 'POST api.example.com/v1/files/*/content'")
     module.write_policy(policy)
     print(f"{args.key} is guarded.")
     if rule.get("commands"):
@@ -8780,9 +8867,13 @@ def cmd_approve(args: argparse.Namespace) -> int:
         for item in waiting:
             print(f"{item['id']}  {item['app']:<28} {', '.join(item['keys'])}")
             if item.get("kind") == "send":
-                # A yes here keeps the host for these keys, as `passbook guard KEY --to HOST` would.
+                # A yes here keeps the host (or, for a key allowed one endpoint at a time, the endpoint) for
+                # these keys, as `passbook guard KEY --to ...` would; a risky request's yes is for it alone.
                 unnamed = [key for key, word in (item.get("matches") or {}).items() if not word]
-                print(f"          to send to {item.get('host')}, from now on"
+                where = (f"{item.get('method')} {item.get('host')}{item.get('path') or '/'}, this once: it "
+                         f"{item['risky']}" if item.get("risky")
+                         else f"{item.get('keeps') or item.get('host')}, from now on")
+                print(f"          to send to {where}"
                       + (f"; nothing in {', '.join(unnamed)} names this site" if unnamed else ""))
             if item.get("command"):
                 # Guarded keys asked for in a command their guard does not name: the span chosen covers this command.
@@ -10701,6 +10792,40 @@ def build_parser() -> argparse.ArgumentParser:
     seal.add_argument("--status", action="store_true", help="report without changing anything")
     seal.set_defaults(func=cmd_seal)
 
+    agent = subs.add_parser("agent", help="give any agent your keys to use, never to see")
+    agent.set_defaults(json=False, func=cmd_agent)
+    agent_subs = agent.add_subparsers(dest="agent_command")
+    def _agent(name, help_text, *arguments):
+        sub = agent_subs.add_parser(name, help=help_text)
+        sub.add_argument("--json", action="store_true")
+        for flags, options in arguments:
+            sub.add_argument(*flags, **options)
+        sub.set_defaults(func=cmd_agent)
+        return sub
+    invite_id = (("invite_id",), {"help": "the pairing's id"})
+    _agent("invite", "start a pairing: prints the message to give your agent",
+           (("--keys",), {"default": "all", "help": "all, or KEY1,KEY2"}), (("--relay",), {"default": ""}))
+    _agent("invite-status", "where a pairing is (moves it on)", invite_id)
+    _agent("approve", "accept a paired agent; PassBook's window runs this after Touch ID", invite_id,
+           (("--number",), {"type": int, "required": True}), (("--password-stdin",), {"action": "store_true"}))
+    _agent("check", "is this the number the agent shows? a wrong one ends the pairing", invite_id,
+           (("--number",), {"type": int, "required": True}))
+    _agent("decline", "refuse a pairing", invite_id)
+    _agent("cancel", "stop a pairing before it connects", invite_id)
+    _agent("list", "the agents paired with this PassBook")
+    _agent("end", "end an agent's access", (("did",), {"help": "the agent's did:key"}))
+    _agent("pair", "agent side: pair with a PassBook using the code from its message",
+           (("code",), {}), (("--name",), {"default": ""}))
+    _agent("wait", "agent side: wait until the owner allows the pairing",
+           (("--seconds",), {"type": float, "default": 120}))
+    _agent("use", "agent side: one HTTPS request, JSON on stdin, the key filled in by PassBook",
+           (("--wait-seconds",), {"type": float, "default": 170}))
+    _agent("status", "agent side: the answer to a request that was waiting", (("request_id",), {}),
+           (("--wait-seconds",), {"type": float, "default": 30}))
+    _agent("keys", "agent side: names of the keys this agent may use")
+    _agent("unpair", "agent side: end this agent's access")
+    _agent("mcp", "agent side: the same as MCP tools over stdio")
+
     link = subs.add_parser("link", help="lend named keys to another machine")
     link.add_argument("--json", action="store_true", help="machine-readable identity and grants")
     link.set_defaults(func=cmd_link)
@@ -10884,8 +11009,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     guard_cmd = subs.add_parser("guard", help="bind a key to where it may go; it is never printed")
     guard_cmd.add_argument("key", nargs="?", default="", metavar="KEY")
-    guard_cmd.add_argument("--to", action="append", default=[], metavar="HOST",
-                           help="a host this key may be sent to; .example.com covers subdomains")
+    guard_cmd.add_argument("--to", action="append", default=[], metavar="DESTINATION",
+                           help="where this key may be sent: api.example.com; .example.com for subdomains; "
+                                "api.example.com/v1/chat for that path and under it (* is one segment); "
+                                "'POST api.example.com/v1/chat' for that method only")
     guard_cmd.add_argument("--into", action="append", default=[], metavar="PATTERN",
                            help="a command this key may be injected into, e.g. 'wrangler *'")
     guard_cmd.add_argument("--replace", action="store_true",
@@ -11110,7 +11237,7 @@ def main(argv: list[str] | None = None) -> int:
     # thing to have writing into agent config files. A daemon quietly editing
     # ~/.claude/CLAUDE.md minutes after the terminal closed is exactly the
     # behaviour that makes people uninstall something.
-    _SILENT = {"brief", "broker", "mcp", "integration", "connect", "disconnect", "hook"}
+    _SILENT = {"brief", "broker", "mcp", "integration", "connect", "disconnect", "hook", "agent"}
     if not os.environ.get("PASSBOOK_NO_BRIEF") and not (argv and argv[0] in _SILENT):
         brief = _brief()
         if brief is not None:

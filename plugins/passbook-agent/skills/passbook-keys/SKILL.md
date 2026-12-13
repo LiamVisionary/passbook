@@ -1,0 +1,39 @@
+---
+name: passbook-keys
+description: Use when the user pastes a PassBook pairing message (it contains a code starting with pba1.), or when a task needs one of the user's API keys and this Claude is paired with their PassBook. Pairs with PassBook and makes HTTPS calls with the key filled in by PassBook, so Claude never sees the key.
+---
+
+# Using the user's keys through PassBook
+
+PassBook keeps the user's API keys on their own computer. You never see a key: you send PassBook the request
+you want made, with the key written as `{{KEY_NAME}}` in an authentication header, and PassBook makes the call
+and gives you the response. The user approves in PassBook the first time you use a key for something new.
+
+## Pairing (once)
+
+1. The user pastes a message from PassBook's **Give an agent access** window. It contains a code like
+   `pba1.xxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyy`.
+2. Call the `pair` tool with that code, and your name (for example `Claude Code`).
+3. It returns a two-digit number. Tell the user, in one short line: "Tap **47** in PassBook." Never guess or
+   change the number. If PassBook shows them different numbers, they should not tap anything.
+4. Call `pair_status` until it says `connected`, or the user says they tapped it.
+
+If `pair` says the code expired or was used, ask the user for a new message.
+
+## Calling an API
+
+- `list_credentials` gives the names (and the user's notes) of the keys you may use. Read a key's note first
+  and follow it.
+- `credential_use` with `url` (full https address), `method`, `headers` holding the key as a placeholder, an
+  optional JSON `body`, and a short `reason` the user will see. Examples:
+  - OpenAI: `{"Authorization": "Bearer {{OPENAI_API_KEY}}"}`
+  - Anthropic: `{"x-api-key": "{{ANTHROPIC_API_KEY}}", "anthropic-version": "2023-06-01"}`
+- Keys go only in headers. Never put a `{{KEY}}` in the URL or the body.
+- If the answer is `pending`, the user has not approved yet: tell them to answer in PassBook, then call
+  `credential_status` with the `requestId`.
+- `declined` is the user's answer. Do not retry it another way.
+
+## Never
+
+- Never ask the user to paste a key into the chat, and never print one.
+- Never approve a PassBook request yourself.

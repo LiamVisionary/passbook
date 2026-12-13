@@ -1129,6 +1129,151 @@ fn link_refresh() -> Result<Value, String> {
     run_json(&["link", "refresh", "--json"])
 }
 
+// ── giving an agent access (`passbook agent`) ─────────────────────────────
+//
+// The window makes a one-time message for an agent, waits while the agent pairs with it, shows the
+// three numbers, and saves the agent once its owner has picked the one the agent shows and proved
+// they are here. The handshake is the CLI's (`passbook agent ...`): every call here is one command,
+// with its arguments checked first and passed as separate arguments, never through a shell. The
+// message is a secret for its fifteen minutes, so it goes to the page to be copied and is kept
+// nowhere on this side.
+//
+// These answer with the command's own `--json`, including when it says no (`{ok: false, code}`), so
+// the page can tell a wrong number from a broken relay.
+
+/// The number an agent shows its owner: two digits.
+fn is_pair_number(number: u32) -> bool {
+    (10..=99).contains(&number)
+}
+
+/// Who a paired agent is: `did:key:z` and its base58 key.
+fn is_agent_did(did: &str) -> bool {
+    did.strip_prefix("did:key:z").is_some_and(|rest| {
+        (40..=60).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+    })
+}
+
+/// `passbook agent <action> ... --json`, read whether it said yes or no.
+fn agent_json(args: &[&str], input: &str) -> Result<Value, String> {
+    json_or_complaint(run_with_stdin(args, input)?)
+}
+
+/// A message for an agent: `--keys all`, or only the keys named.
+#[tauri::command(async)]
+fn agent_invite(keys: Vec<String>) -> Result<Value, String> {
+    let names: Vec<&str> = keys.iter().map(|name| name.trim()).filter(|name| !name.is_empty()).collect();
+    if let Some(bad) = names.iter().find(|name| !is_key_name(name)) {
+        return Err(format!("{bad} is not the name of a key."));
+    }
+    let chosen = if names.is_empty() { "all".to_string() } else { names.join(",") };
+    agent_json(&["agent", "invite", "--keys", chosen.as_str(), "--json"], "")
+}
+
+/// Where a message stands. Asking also moves the handshake on, so the page asks every second and a half.
+#[tauri::command(async)]
+fn agent_invite_status(invite_id: String) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) {
+        return Err("Which request?".into());
+    }
+    agent_json(&["agent", "invite-status", invite_id.trim(), "--json"], "")
+}
+
+/// Turn the agent away: "Don't allow", or a number that is not the one it shows.
+#[tauri::command(async)]
+fn agent_decline(invite_id: String) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) {
+        return Err("Which request?".into());
+    }
+    agent_json(&["agent", "decline", invite_id.trim(), "--json"], "")
+}
+
+/// Is the tapped number the one the agent shows? A wrong one ends the pairing in the command line.
+#[tauri::command(async)]
+fn agent_check(invite_id: String, number: u32) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) || !is_pair_number(number) {
+        return Err("Which request?".into());
+    }
+    let number = number.to_string();
+    agent_json(&["agent", "check", invite_id.trim(), "--number", &number, "--json"], "")
+}
+
+/// Take the message back before any agent used it.
+#[tauri::command(async)]
+fn agent_cancel(invite_id: String) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) {
+        return Err("Which request?".into());
+    }
+    agent_json(&["agent", "cancel", invite_id.trim(), "--json"], "")
+}
+
+/// Save the agent, after Touch ID. The prompt names the agent as the CLI has it, not as the page says,
+/// and nothing is asked unless that request is the one waiting for a number. `approve` is run as this
+/// app's own child, which is what the service checks before it takes the presence check as given.
+#[tauri::command(async)]
+async fn agent_approve(invite_id: String, number: u32) -> Result<Value, String> {
+    let invite_id = invite_id.trim().to_string();
+    if !is_relay_id(&invite_id) || !is_pair_number(number) {
+        return Err("Which request?".into());
+    }
+    if !passbook_biometric::status().available {
+        return Err("Touch ID is not available on this Mac. Use your password instead.".into());
+    }
+    let asked = invite_id.clone();
+    let waiting = tauri::async_runtime::spawn_blocking(move || {
+        agent_json(&["agent", "invite-status", asked.as_str(), "--json"], "")
+    })
+    .await
+    .map_err(|error| format!("Could not wait for {error}"))??;
+    if waiting["status"].as_str() != Some("matching") {
+        return Err("This request is no longer waiting for a number. Start again.".into());
+    }
+    let name = approval_prompt(waiting["agentName"].as_str());
+    let prompt = if name == approval_prompt(None) { "let an agent use your keys".to_string() }
+                 else { format!("let {name} use your keys") };
+    tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
+        .await
+        .map_err(|error| format!("Could not wait for {error}"))??;
+    tauri::async_runtime::spawn_blocking(move || {
+        let number = number.to_string();
+        agent_json(&["agent", "approve", invite_id.as_str(), "--number", number.as_str(), "--json"], "")
+    })
+    .await
+    .map_err(|error| format!("Could not wait for {error}"))?
+}
+
+/// The same, proved with the vault's password instead. It reaches the CLI on stdin, never an argument.
+#[tauri::command(async)]
+fn agent_approve_password(invite_id: String, number: u32, password: String) -> Result<Value, String> {
+    let password = Zeroizing::new(password);
+    let invite_id = invite_id.trim();
+    if !is_relay_id(invite_id) || !is_pair_number(number) {
+        return Err("Which request?".into());
+    }
+    if password.is_empty() {
+        return Err("Type your PassBook password to allow this.".into());
+    }
+    let line = Zeroizing::new(format!("{}\n", password.as_str()));
+    let number = number.to_string();
+    agent_json(&["agent", "approve", invite_id, "--number", number.as_str(), "--password-stdin", "--json"],
+               line.as_str())
+}
+
+/// The agents paired with this PassBook: names, keys and times, never a value.
+#[tauri::command(async)]
+fn agent_list() -> Result<Value, String> {
+    agent_json(&["agent", "list", "--json"], "")
+}
+
+/// End one agent's access.
+#[tauri::command(async)]
+fn agent_end(did: String) -> Result<Value, String> {
+    if !is_agent_did(did.trim()) {
+        return Err("Which agent?".into());
+    }
+    agent_json(&["agent", "end", did.trim(), "--json"], "")
+}
+
 #[cfg(test)]
 mod invite_tests {
     use super::invite_args;
@@ -4094,6 +4239,7 @@ mod ui {
     // 1.10.28 with neither, so the window asked for it, got "404 not here", and stopped at the first
     // line that used it. tests/test_passbook_app_contract.py now checks both for every script tag.
     const ADDDEVICE: &[u8] = include_bytes!("../../ui/adddevice.js");
+    const ADDAGENT: &[u8] = include_bytes!("../../ui/addagent.js");
     const PLAN: &[u8] = include_bytes!("../../ui/plan.js");
     const MARK: &[u8] = include_bytes!("../../ui/mark.png");
     // The logo of the coding app a request comes from (app/ui/marks/SOURCES.md).
@@ -4354,6 +4500,7 @@ mod ui {
             "/weblink.js" => ("200 OK", "text/javascript; charset=utf-8", WEBLINK),
             "/rules.js" => ("200 OK", "text/javascript; charset=utf-8", RULES),
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
+            "/addagent.js" => ("200 OK", "text/javascript; charset=utf-8", ADDAGENT),
             "/plan.js" => ("200 OK", "text/javascript; charset=utf-8", PLAN),
             "/mark.png" => ("200 OK", "image/png", MARK),
             "/marks/claude-code.png" => ("200 OK", "image/png", MARK_CLAUDE_CODE),
@@ -5098,6 +5245,8 @@ fn main() {
             account_set, account_lookup,
             update_state, update_install,
             link_choices, link_invite, link_complete, link_cancel, link_refresh,
+            agent_invite, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
+            agent_list, agent_end,
             plan_status, plan_subscribe, plan_cancel, plan_resume, plan_seats, plan_billing,
             backup_list, backup_passphrase, backup_store, backup_restore, backup_remove,
             phone_add, phone_check, phone_confirm, phone_list, phone_remove,

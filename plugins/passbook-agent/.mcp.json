@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "passbook-agent": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/LiamVisionary/passbook", "passbook", "agent", "mcp"]
+    }
+  }
+}

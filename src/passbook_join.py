@@ -599,7 +599,7 @@ def _apply_caveats(names: Iterable[str], caveats: Mapping[str, Any]) -> None:
     for name in names:
         if caveats.get("hosts") or caveats.get("commands"):
             access.set_guard(name, policy, commands=caveats.get("commands") or None,
-                             destinations=caveats.get("hosts") or None, replace=True)
+                             destinations=caveats.get("hosts") or None, replace=True, strict=False)
         elif use_only:
             # Shared "to use": a guard with nothing in it. The key goes to commands this machine's
             # broker starts and is never printed or revealed here. That keeps it off this person's

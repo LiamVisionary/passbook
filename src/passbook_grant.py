@@ -109,15 +109,20 @@ __all__ = [
     "MIN_REDACTABLE",
     "REDACTION",
     "commands_for",
+    "destination_entry",
+    "destination_template",
     "destinations_for",
     "guarded",
     "host_allowed",
     "identity_allowed",
     "command_allowed",
     "name_matches_host",
+    "path_limited",
+    "path_template",
     "proxy",
     "redact",
     "redactions_for",
+    "risky_endpoint",
     "spawn",
     "stream",
     "Scrubber",
@@ -462,10 +467,266 @@ def commands_for(key: str, policy: Mapping[str, Any]) -> list[str]:
 
 
 def destinations_for(key: str, policy: Mapping[str, Any]) -> list[str]:
+    """A key's destinations as written: the host lowercased, a method uppercased, a path exactly as it was.
+
+    An entry is lowercased only where case means nothing. A path's case is the server's to decide
+    (`/v1/Files` and `/v1/files` can be different things), so lowercasing it, as every entry was before
+    paths existed, would quietly make a rule mean something its owner did not write.
+    """
     rule = _guards(policy).get(key)
     if not isinstance(rule, Mapping):
         return []
-    return [str(host).lower() for host in (rule.get("destinations") or []) if str(host).strip()]
+    return [_tidy(str(entry)) for entry in (rule.get("destinations") or []) if str(entry).strip()]
+
+
+# ── destinations: a host, a domain, or a host and a path ───────────────────
+#
+# A destination entry is one of:
+#
+#   api.example.com                          that host, any path, any method
+#   .example.com                             that domain and every host under it
+#   api.example.com/v1/chat/completions      that host, under that path
+#   POST api.example.com/v1/files/*/content  that method only; `*` is one whole segment
+#
+# A path is a prefix on segment boundaries: `/v1/chat` admits `/v1/chat` and `/v1/chat/x`, never
+# `/v1/chatter`. Entries written before paths existed are bare hosts and domains, and they match exactly
+# as they always did. A machine running an older PassBook reads a path entry as a host name that no
+# request has, so it asks rather than allows, which is the safe way to be wrong.
+
+METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+_HOST_NAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+# RFC 3986 `pchar`, less `*`, which here stands for one whole segment and nothing else.
+_SEGMENT = re.compile(r"[A-Za-z0-9\-._~%!$&'()+,;=:@]+")
+_LIKE = "like  POST api.example.com/v1/chat/completions"
+
+
+def destination_entry(text: Any) -> str:
+    """One destination, normalised, or ValueError saying in plain words what is wrong with it.
+
+    The one reader of what an owner writes after `passbook guard KEY --to`, and of what PassBook writes
+    when the owner says yes on the request card (`access.set_guard`). A leading `https://` is dropped,
+    because that is how a URL is usually copied; anything that would make the entry mean more or less
+    than it seems to is refused rather than tidied, because a rule somebody thinks says one thing and
+    that matches another is worse than an error: plain http, a query, a fragment, a port other than
+    443, a user name, an IP address.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("That destination is empty. Write a host, like api.example.com.")
+    method, rest = "", raw
+    words = raw.split()
+    if len(words) == 2:
+        if words[0].upper() not in METHODS:
+            raise ValueError(f"{words[0]!r} is not a method PassBook knows. Use one of "
+                             f"{', '.join(METHODS)}, {_LIKE}")
+        method, rest = words[0].upper(), words[1]
+    elif len(words) > 2:
+        raise ValueError(f"{raw!r} has too many parts. Write one destination: an optional method, "
+                         f"then the host and path, {_LIKE}")
+    lowered = rest.lower()
+    if lowered.startswith("http://"):
+        raise ValueError(f"{raw!r} is plain http. PassBook sends keys over https only; "
+                         "write the host without http://.")
+    if lowered.startswith("https://"):
+        rest = rest[len("https://"):]
+    elif "://" in rest:
+        raise ValueError(f"{raw!r} is not an https address. Write the host, like api.example.com.")
+    if "?" in rest or "#" in rest:
+        raise ValueError(f"{raw!r} has a query or a fragment. A destination is a host and a path, "
+                         "without ?… or #….")
+    hostpart, slash, path = rest.partition("/")
+    if "@" in hostpart:
+        raise ValueError(f"{raw!r} has a user name in it. Write the host alone.")
+    if hostpart.startswith("[") or hostpart.count(":") > 1:
+        raise ValueError(f"{raw!r} is an IP address. A certificate is checked against a name, "
+                         "so name the host.")
+    if ":" in hostpart:
+        hostpart, _, port = hostpart.partition(":")
+        if port != "443":
+            raise ValueError(f"{raw!r} names port {port or '(none)'}. Only https's own port, 443, "
+                             "is allowed; leave the port off.")
+    host = hostpart.lower().lstrip("*")
+    name = host[1:] if host.startswith(".") else host
+    if not name or len(name) > 253 or not _HOST_NAME.fullmatch(name):
+        raise ValueError(f"{raw!r} does not name a host. Write one like api.example.com, "
+                         "or .example.com for a domain and everything under it.")
+    if re.fullmatch(r"[0-9.]+", name):
+        raise ValueError(f"{raw!r} is an IP address. A certificate is checked against a name, "
+                         "so name the host.")
+    if host.startswith(".") and "." not in name:
+        raise ValueError(f"{raw!r} would cover every host under a top-level domain. "
+                         "Name the domain, like .example.com.")
+    segments = path.split("/") if slash else []
+    while segments and segments[-1] == "":
+        segments.pop()
+    for segment in segments:
+        if segment == "*":
+            continue
+        if segment == "":
+            raise ValueError(f"{raw!r} has an empty path segment (//). Write the path once, "
+                             "like /v1/chat/completions.")
+        if segment in (".", ".."):
+            raise ValueError(f"{raw!r} has a . or .. in its path. Write the path as the server "
+                             "sees it, like /v1/files.")
+        if "*" in segment:
+            raise ValueError(f"{raw!r} has a * inside a segment. A * stands for one whole segment, "
+                             "like /v1/files/*/content.")
+        if not _SEGMENT.fullmatch(segment):
+            raise ValueError(f"{raw!r} has {segment!r} in its path, which PassBook cannot match. "
+                             "Write the path as it appears in the address, percent-encoded.")
+    return (f"{method} " if method else "") + host + ("/" + "/".join(segments) if segments else "")
+
+
+def _tidy(entry: str) -> str:
+    """A stored entry as `destinations_for` gives it: what an entry written before paths read as (all
+    lowercase), and a newer one with its path's case kept. Never validates: a stored entry that is not a
+    form PassBook writes is read as the host it names, which no request has, and so never matches."""
+    text = entry.strip()
+    words = text.split()
+    if len(words) == 2 and words[0].upper() in METHODS:
+        host, slash, path = words[1].partition("/")
+        return f"{words[0].upper()} {host.lower()}{slash}{path}"
+    host, slash, path = text.partition("/")
+    return f"{host.lower()}{slash}{path}"
+
+
+def _entry_parts(entry: str) -> tuple[str, str, list[str]]:
+    """(method, host, path segments) of a stored entry. "" is any method; no segments, the whole host."""
+    words = entry.split()
+    method, rest = "", entry
+    if len(words) == 2 and words[0].upper() in METHODS:
+        method, rest = words[0].upper(), words[1]
+    host, slash, path = rest.partition("/")
+    # Trailing empties are not trimmed: an entry PassBook did not write is never read as wider than it was.
+    return method, host.lower(), (path.split("/") if slash else [])
+
+
+def _request_segments(path: str) -> list[str] | None:
+    """A request path's segments, decoded, or None when it cannot be held to a path rule.
+
+    A `..` (or a `%2e%2e`, or a `%2F` inside a segment) is how `/v1/chat/../../admin/keys` gets past a
+    rule for `/v1/chat`: the server resolves what a plain prefix check would not. No such path matches a
+    path rule; a host-only rule is not affected.
+    """
+    if not path:
+        return []
+    segments = [urllib.parse.unquote(segment) for segment in path.split("/")[1:]]
+    if any(segment in (".", "..") or "/" in segment or "\\" in segment for segment in segments):
+        return None
+    return segments
+
+
+def _host_within(allowed: str, host: str) -> bool:
+    # A leading dot means "this domain and anything under it"; anything else is the exact host.
+    # Subdomain wildcards are the common real need and `*.example.com` would collide with command globs.
+    if allowed.startswith("."):
+        return host == allowed[1:] or host.endswith(allowed)
+    return host == allowed
+
+
+def _admits(entry: str, host: str, method: str | None, segments: list[str] | None) -> bool:
+    want_method, want_host, want = _entry_parts(entry)
+    if not _host_within(want_host, host):
+        return False
+    if want_method and want_method != method:
+        return False  # an unknown method never proves to be the one a rule names
+    if not want:
+        return True
+    if segments is None or len(segments) < len(want):
+        return False
+    for rule, got in zip(want, segments):
+        if not got or not rule:
+            return False
+        if rule != "*" and urllib.parse.unquote(rule) != got:
+            return False
+    return True
+
+
+def path_limited(key: str, host: str, policy: Mapping[str, Any]) -> bool:
+    """Does this key have an entry for this host that names a path or a method?
+
+    Then its owner has been deciding this host one endpoint at a time, and a yes on the request card is
+    saved the same way (passbook_broker `_send_allowed`) rather than as the whole host.
+    """
+    for entry in destinations_for(key, policy):
+        method, want_host, segments = _entry_parts(entry)
+        if (method or segments) and _host_within(want_host, str(host).lower()):
+            return True
+    return False
+
+
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _id_like(segment: str) -> bool:
+    """A segment that names one thing rather than a kind of thing: a UUID, a number, or six or more
+    characters with a digit in them (`file-abc123`, `cus_9Xk2`). `v1` and `chat` are kept."""
+    return bool(_UUID.fullmatch(segment) or re.fullmatch(r"[0-9]+", segment)
+                or (len(segment) >= 6 and re.search(r"[0-9]", segment))
+                or "{{" in segment or "*" in segment)
+
+
+def path_template(path: str) -> str:
+    """A path with the segments that name one thing replaced by `*`: `/v1/files/file-abc123/content`
+    is `/v1/files/*/content`. "" for no path. A trailing slash is dropped."""
+    segments = str(path or "").split("/")[1:] if str(path or "").startswith("/") else str(path or "").split("/")
+    while segments and segments[-1] == "":
+        segments.pop()
+    return "/" + "/".join("*" if _id_like(segment) else segment for segment in segments) if segments else ""
+
+
+def destination_template(url: str) -> str:
+    """A URL as a rule for the same endpoint: scheme, host, path template, and the query's names with
+    every value `*`. "" when the URL cannot be read, and a caller then matches it exactly.
+
+    What a managed grant for more than one use is kept against (passbook_managed_use `_covering_grant`), so
+    a yes to reading /v1/files/file-abc123 covers /v1/files/file-def456 and not /v1/files.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not host or not parsed.scheme:
+        return ""
+    where = host + (f":{port}" if port and port != 443 else "")
+    names = sorted(f"{urllib.parse.quote(name, safe='')}=*"
+                   for name, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    return (f"{parsed.scheme.lower()}://{where}{path_template(parsed.path)}"
+            + (f"?{'&'.join(names)}" if names else ""))
+
+
+# Path segments that, in a request that changes something, usually mean it makes or changes a credential,
+# moves money, or changes who has access. A deliberately broad heuristic, matched against whole segments
+# without regard to case: its mistakes only cost an extra question on the request card (a request it
+# names is asked about every time, and a yes to it is never kept), so it errs wide. Reads (GET, HEAD)
+# are never risky.
+RISKY_SEGMENTS: dict[str, str] = {
+    **dict.fromkeys(("api_keys", "api-keys", "apikeys", "admin_api_keys", "admin-api-keys", "keys",
+                     "tokens", "access_tokens", "access-tokens", "credentials"),
+                    "creates or changes API keys"),
+    **dict.fromkeys(("secrets", "webhooks", "hooks"), "changes webhooks or secrets"),
+    **dict.fromkeys(("members", "invites", "invitations", "users", "collaborators",
+                     "service_accounts", "service-accounts"), "changes members or access"),
+    **dict.fromkeys(("billing", "payment_methods", "payment-methods", "payouts", "transfers"),
+                    "moves money"),
+}
+
+
+def risky_endpoint(method: str | None, url: str) -> str:
+    """A short plain reason this request is worth asking about every time, or "" when it is not."""
+    if str(method or "").upper() in ("GET", "HEAD"):
+        return ""
+    try:
+        path = urllib.parse.urlsplit(str(url)).path
+    except ValueError:
+        return ""
+    for segment in path.split("/"):
+        reason = RISKY_SEGMENTS.get(urllib.parse.unquote(segment).lower())
+        if reason:
+            return reason
+    return ""
 
 
 def _matches(pattern: str, text: str) -> bool:
@@ -512,8 +773,8 @@ def command_allowed(key: str, command: Sequence[str], policy: Mapping[str, Any])
                    f"{len(patterns)} allowed pattern(s)"}
 
 
-def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any]:
-    """May this key be sent to this URL's host?
+def host_allowed(key: str, url: str, policy: Mapping[str, Any], method: str | None = None) -> dict[str, Any]:
+    """May this key be sent to this URL's host (and, where its entry names one, path and method)?
 
     Unlike commands, an unguarded key is refused here. A proxy sends the value
     *out*, to a host the caller named, and redaction cannot help with that — so
@@ -527,6 +788,10 @@ def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any
     owner to type. Liam, 2026-12-05, after an agent stopped at this refusal:
     "I don't want these blockers." A URL that names no host is not askable:
     there is nothing for anyone to say yes to.
+
+    An entry that names a path or a method (`POST api.example.com/v1/chat`) admits only requests under that
+    path, with that method; `method` is the request's, and a rule naming a method never admits a request
+    whose method was not given. Entries that name only a host or a domain match as they always have.
     """
     hosts = destinations_for(key, policy)
     try:
@@ -540,15 +805,19 @@ def host_allowed(key: str, url: str, policy: Mapping[str, Any]) -> dict[str, Any
         return {"allowed": False, "askable": True, "host": host,
                 "why": f"{key} has not been allowed to go to {host} (or anywhere yet); "
                        f"its owner can allow it in PassBook, or:  passbook guard {key} --to {host}"}
+    verb = str(method).upper() if method else None
+    segments = _request_segments(parsed.path)
     for allowed in hosts:
-        # A leading dot means "this domain and anything under it"; anything else
-        # is the exact host. Subdomain wildcards are the common real need and
-        # `*.example.com` would collide with the command globs above.
-        if allowed.startswith("."):
-            if host == allowed[1:] or host.endswith(allowed):
-                return {"allowed": True, "why": f"within {allowed}"}
-        elif host == allowed:
-            return {"allowed": True, "why": f"is {allowed}"}
+        if not _admits(allowed, host, verb, segments):
+            continue
+        if " " in allowed or "/" in allowed:
+            return {"allowed": True, "why": f"matches {allowed}"}
+        return {"allowed": True, "why": f"within {allowed}" if allowed.startswith(".") else f"is {allowed}"}
+    narrower = [entry for entry in hosts if _host_within(_entry_parts(entry)[1], host)]
+    if narrower:
+        return {"allowed": False, "askable": True, "host": host,
+                "why": f"{key} may go to {host} only as {', '.join(narrower)}; "
+                       f"{verb or 'this request'} {parsed.path or '/'} is not one of them"}
     return {"allowed": False, "askable": True, "host": host,
             "why": f"{key} may not be sent to {host}; allowed: {', '.join(hosts)}"}
 

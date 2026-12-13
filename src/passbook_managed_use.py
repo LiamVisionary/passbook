@@ -65,8 +65,13 @@ def _values(root: Path, workspace: str, keys: list[str], broker: Any) -> dict[st
     return values
 
 
-def _policy_denials(root: Path, binding: Mapping[str, Any], body: Mapping[str, Any], keys: list[str], broker: Any) -> list[str]:
+def _policy_denials(root: Path, binding: Mapping[str, Any], body: Mapping[str, Any], keys: list[str], broker: Any,
+                    *, host_answered: bool = False) -> list[str]:
+    """The keys this operation may not use. `host_answered`: its owner let this one request through to its
+    host on the request card (a risky `passbook use` request, whose yes is never saved to a guard)."""
     policy = broker.read_policy(root)
+    parameters = body.get("parameters")
+    method = str(parameters.get("method") or "GET") if isinstance(parameters, Mapping) else "GET"
     denied = []
     for key in keys:
         # An owner-created managed grant may answer ask, but cannot override an
@@ -76,13 +81,13 @@ def _policy_denials(root: Path, binding: Mapping[str, Any], body: Mapping[str, A
         if verdict["outcome"] == "refuse":
             denied.append(key)
         destination = str(body.get("destination") or "")
-        if destination and grant_tools.destinations_for(key, policy):
-            if not grant_tools.host_allowed(key, destination, policy)["allowed"]:
+        if destination and not host_answered and grant_tools.destinations_for(key, policy):
+            if not grant_tools.host_allowed(key, destination, policy, method=method)["allowed"]:
                 denied.append(key)
     return sorted(set(denied))
 
 
-def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_window: bool = False) -> dict[str, Any]:
     agent = text(body.get("agentId"), limit=128, required=True)
     keys = keys_of(body.get("keys"))
     operation = text(body.get("operation"), limit=100, required=True)
@@ -112,7 +117,18 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
     if "body" in parameters:
         params["body"] = parameters["body"]
     signing = parameters.get("signing")
-    if signing is not None:
+    if "connector" in parameters:
+        from passbook_managed_http import WORKER_AUTH, WORKER_PUT, worker_target
+        target = worker_target(destination)
+        if (not owner_window or parameters != WORKER_PUT or not target
+                or body.get("account") != target[0] or body.get("operation") != "Install Worker secret"
+                or keys != sorted([target[1], WORKER_AUTH])):
+            raise ManagedError("This request does not match the approved Worker secret destination.")
+        params = {**WORKER_PUT, "url": destination}
+        operation = f"Install {target[1]} on {target[0]}"
+        reason = ("Deploy this secret immediately on Cloudflare. Agent #547 may launch on Base "
+                  "after its next successful check. A confirmed launch cannot be undone.")
+    elif signing is not None:
         from passbook_managed_http import ADVENT_DESTINATION, ADVENT_KEY
         payload = params.get("body")
         if (signing != "hiveverse-advent" or destination != ADVENT_DESTINATION
@@ -137,7 +153,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
     placeholders = grant_tools.placeholders(encoded)
     if not set(placeholders).issubset(set(keys)):
         raise ManagedError("The operation asks for a key that was not listed.")
-    if not placeholders and signing is None:
+    if not placeholders and signing is None and "connector" not in params:
         # A convenient safe default for the ordinary single bearer-key case.
         # Multi-key/auth schemes must supply their exact header templates.
         if len(keys) != 1 or any(key.lower() == "authorization" for key in headers):
@@ -147,7 +163,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
     # connectors substitute only explicitly named authentication headers.
     if grant_tools.placeholders(canonical(params.get("body"))):
         raise ManagedError("Keys can only be supplied through this connection's authentication headers.")
-    if signing is None and set(grant_tools.placeholders(*params["headers"].values())) != set(keys):
+    if signing is None and "connector" not in params and set(grant_tools.placeholders(*params["headers"].values())) != set(keys):
         raise ManagedError("Every requested key must be used by this connection.")
     task = text(body.get("taskId"), limit=200)
     project = text(body.get("project"), limit=128)
@@ -160,18 +176,37 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str,
                   "operation": op, "destination": destination, "account": account}
     fingerprint = hashlib.sha256(canonical({**permission, "parameters": params}).encode()).hexdigest()
     digest = hashlib.sha256(canonical({**permission, "taskId": task, "parameters": params}).encode()).hexdigest()
+    # A request that changes something at a path that usually means keys, money, members, webhooks or secrets:
+    # the plain reason, shown with the request, and only a once grant answers it (`_covering_grant`,
+    # passbook_integrations `_challenge`). Set only when there is one, so every other request is the same
+    # record it always was (a `passbook use` request in flight compares its whole operation).
+    risky = grant_tools.risky_endpoint(method, destination)
     return {**permission, "installationId": binding["installationId"], "parameters": params,
             "taskId": task, "idempotencyKey": idem, "fingerprint": fingerprint, "digest": digest,
             "agentName": text(body.get("agentName") or agent, limit=100),
             "workspaceName": binding["name"], "deviceName": text(body.get("deviceName"), limit=100),
-            "reason": reason}
+            "reason": reason, **({"risky": risky} if risky else {})}
 
 
 def _covering_grant(tx: Transaction, request: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The grant that already answers this request, or None.
+
+    A grant for more than one use made since path rules carries `destinationRule`, the template of the URL it
+    was given for (passbook_grant `destination_template`), and covers any request with the same template:
+    a yes to reading /v1/files/file-abc123 covers /v1/files/file-def456. A grant without one (every grant made
+    before, and every once grant) covers only its exact destination. A risky request is covered only by a
+    once grant made for it.
+    """
     for grant in tx.all("grant"):
         if grant.get("revokedAt") or (grant.get("expiresMs") and grant["expiresMs"] <= now_ms()):
             continue
-        if any(grant.get(key) != request.get(key) for key in ("installationId", "agentId", "workspace", "operation", "destination", "account", "project")):
+        if any(grant.get(key) != request.get(key) for key in ("installationId", "agentId", "workspace", "operation", "account", "project")):
+            continue
+        rule = grant.get("destinationRule")
+        if (grant_tools.destination_template(request.get("destination") or "") != rule if rule
+                else grant.get("destination") != request.get("destination")):
+            continue
+        if request.get("risky") and grant["scope"] != "once":
             continue
         if grant["scope"] != "all-keys" and not set(request["keys"]).issubset(grant["keys"]):
             continue

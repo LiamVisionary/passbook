@@ -25,6 +25,25 @@ CLIENT = "PassBook"
 EDGE_REFUSAL = re.compile(r"^\s*error code: (10(?:0[6-9]|1\d|20))\s*$")
 
 
+# Owner-reviewed deployment to two named endpoints only. Pin the full URL (including
+# account and Worker) without putting the account identifier in the source.
+WORKER_ENDPOINT_SHA256 = "12803363f20d10e369b10e6a2009dcdfc8f382c19cf511aa8d25e25f18cd2ce0"
+MARKET_ENDPOINT_SHA256 = "a5019d9925c88718073813eae02b89f1047831148c3265b5032f8ac6c97b1757"
+WORKER_AUTH = "CLOUDFLARE_GATEWAY_TRAIN_TOKEN"
+WORKER_PUT = {"method": "PUT", "connector": "cloudflare-worker-secret"}
+
+
+def worker_target(url: str) -> tuple[str, str] | None:
+    match = re.fullmatch(r"https://api[.]cloudflare[.]com/client/v4/accounts/[a-f0-9]{32}/workers/scripts/([a-z-]+)/secrets", url)
+    if not match:
+        return None
+    target = {
+        WORKER_ENDPOINT_SHA256: ("hivemindos-platform-api", "HIVEPUNKZ_INTERNAL_SERVICE_TOKEN"),
+        MARKET_ENDPOINT_SHA256: ("hivepunkz-agents", "COINGECKO_API_KEY"),
+    }.get(hashlib.sha256(url.encode()).hexdigest())
+    return target if target and match[1] == target[0] else None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -40,7 +59,21 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
         headers[key] = passbook_grant._fill(template, values)[0]
     payload = parameters.get("body")
     response_secrets = dict(values)
-    if parameters.get("signing") == "hiveverse-advent":
+    worker_put = "connector" in parameters
+    if worker_put:
+        # No template substitution. Build every field here after owner approval.
+        target = worker_target(url)
+        if not target:
+            return {"ok": False, "error": "Unknown Worker destination."}
+        secret_name = target[1]
+        if (parameters != {**WORKER_PUT, "url": url}
+                or set(values) != {secret_name, WORKER_AUTH}
+                or not all(isinstance(v, str) and v.strip() for v in values.values())
+                or any(ord(c) < 32 or ord(c) > 126 for c in values[WORKER_AUTH])):
+            return {"ok": False, "error": "Invalid Worker secret operation."}
+        headers = {"Authorization": "Bearer " + values[WORKER_AUTH]}
+        payload = {"name": secret_name, "type": "secret_text", "text": values[secret_name]}
+    elif parameters.get("signing") == "hiveverse-advent":
         if (url != ADVENT_DESTINATION or parameters.get("method") != "POST" or headers
                 or set(values) != {ADVENT_KEY} or not isinstance(payload, dict)):
             return {"ok": False, "error": "This Advent request does not match the approved operation."}
@@ -81,6 +114,16 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
         if 300 <= status < 400:
             return {"ok": False, "status": status,
                     "error": "This service requested a different destination. Review the connection before continuing."}
+        if worker_put:
+            # A secret installation returns a status only, including on failure.
+            try:
+                ack = json.loads(raw) if status in (200, 201) else {}
+            except (ValueError, RecursionError):
+                ack = {}
+            result = ack.get("result") if isinstance(ack, dict) else None
+            return {"ok": isinstance(result, dict) and ack.get("success") is True
+                    and result.get("name") == secret_name and result.get("type") == "secret_text",
+                    "status": status}
         def scrub(content: Any) -> str:
             cleaned = passbook_grant.redact(str(content), response_secrets)
             # The process-output scrubber skips short values to keep ordinary

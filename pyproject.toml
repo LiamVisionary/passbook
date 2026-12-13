@@ -65,6 +65,7 @@ passbook-hook = "passbook_cli:main"
 passbook-install = "passbook_cli:main"
 passbook-integration = "passbook_cli:main"
 passbook-join = "passbook_cli:main"
+passbook-agent = "passbook_cli:main"
 passbook-plan = "passbook_cli:main"
 passbook-backup = "passbook_cli:main"
 passbook-phone = "passbook_cli:main"
@@ -167,6 +168,8 @@ py-modules = [
     "passbook_identity",
     "passbook_integrations",
     "passbook_join",
+    "passbook_agents",
+    "passbook_agent_client",
     "passbook_keystore",
     "passbook_lineage",
     "passbook_guardsync",

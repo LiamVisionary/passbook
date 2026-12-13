@@ -83,7 +83,9 @@ class Connector:
 
     def post(self, message) -> tuple[int, str, dict]:
         request = urllib.request.Request(self.url, data=json.dumps(message).encode(), method="POST", headers={
-            "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+            # A chat app names itself; Cloudflare turns away Python's default agent (error 1010) on the live relay.
+            "User-Agent": "Claude-User (PassBook connector test)"})
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.status, response.read().decode(), dict(response.headers)

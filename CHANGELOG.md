@@ -4,6 +4,17 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.78] — 2026-12-14
+
+### One card for one request
+
+- When an agent asked to use a key at a site the key had not gone to before, PassBook asked twice in a row: first
+  whether the agent may use the key and for how long, then, on a second card, whether the key may go to that
+  site. The first card now asks both. It names the site, says what Allow does there, and carries the same
+  warnings (a request that changes API keys or money is let through once and asked again next time; a key whose
+  name does not name the site is flagged). One Allow answers both, and the site is kept for the key.
+- A request whose key you already allowed for a while, going to a new site, still asks about the site alone.
+
 ## [1.10.77] — 2026-12-14
 
 ### Paired agents: told the truth about your vault

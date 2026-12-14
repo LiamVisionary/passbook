@@ -5698,8 +5698,34 @@ def status(*, root: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _drop_stderr() -> None:
+    """Point this process's error output at nothing.
+
+    `start` hands a started service a pipe for its error output, to report a failure to start, and stops reading it
+    the moment the service answers. Every later write to it raised BrokenPipeError in whatever was writing: on
+    2026-12-14 that was a paired agent's request, answered with a bare "could not complete this request"."""
+    try:
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+    try:
+        quiet = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(quiet, 2)
+    except OSError:
+        pass
+    finally:
+        os.close(quiet)
+
+
 if __name__ == "__main__":
     if SERVE_FLAG in sys.argv:
         named = next((arg[len(ROOT_FLAG) + 1:] for arg in sys.argv
                       if arg.startswith(f"{ROOT_FLAG}=")), "")
-        serve(root=Path(named) if named else None)
+        started = threading.Event()
+        # Once it answers, nobody reads the pipe `start` gave it: leave it before anything writes there.
+        threading.Thread(target=lambda: started.wait() and _drop_stderr(), daemon=True,
+                         name="passbook-quiet").start()
+        serve(root=Path(named) if named else None, ready=started)

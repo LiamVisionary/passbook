@@ -369,3 +369,44 @@ def test_a_fault_in_passbook_says_where_and_never_its_message(world):
     line = log.read_text(encoding="utf-8")
     assert "paired Claude Duet" in line and "KeyError at passbook_agents.py:" in line and "sk-not" not in line
     assert oct(log.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_locked_vault_asks_for_sign_in_from_the_service_without_writing_to_its_dead_error_pipe(monkeypatch):
+    """Seen 2026-12-14 10:42: BrokenPipeError at passbook_managed_cli.py:159. The service's error output is a pipe
+    nobody reads once it has started, and the locked-vault path printed there."""
+    import io
+    import passbook_managed_cli as managed_cli
+    import passbook_signin_ask
+    read, write = os.pipe()
+    os.close(read)
+    dead = io.TextIOWrapper(io.FileIO(write, "w"), line_buffering=True)
+    monkeypatch.setattr(sys, "stderr", dead)
+    asked = []
+    monkeypatch.setattr(passbook_signin_ask, "ask", lambda **kwargs: asked.append(kwargs) or
+                        {"ok": False, "error": "Its owner did not sign in yet."})
+    sent = []
+
+    def transport(envelope):
+        sent.append(envelope["action"])
+        if envelope["action"] == "authorize-begin":
+            return {"ok": True, "request": {"id": "a" * 32, "code": "ABCD"}, "review": "signin", "workspace": "main"}
+        return {"ok": True}
+
+    answer = managed_cli.authorize_use({"keys": ["FAL_KEY"], "reason": "a test picture"}, 5,
+                                       transport=transport, own_name=False)
+    assert answer == {"ok": False, "state": "locked", "error": "Its owner did not sign in yet."}
+    assert asked and asked[0]["workspace"] == "main" and sent == ["authorize-begin", "authorize-cancel"]
+
+
+def test_the_service_leaves_the_error_pipe_its_starter_stops_reading():
+    script = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(REPO / 'src')!r})\n"
+        "import passbook_broker\n"
+        "read, write = os.pipe(); os.dup2(write, 2); os.close(write); os.close(read)\n"
+        "passbook_broker._drop_stderr()\n"
+        "print('after the starter stopped reading', file=sys.stderr, flush=True)\n"
+        "print('ok')\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PASSBOOK_NO_BRIEF": "1"})
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr

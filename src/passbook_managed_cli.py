@@ -124,6 +124,16 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
     runtime = access.agent_runtime() if own_name else ""
     if runtime:
         operation = {**operation, "agentName": runtime}
+    def tell(message: str) -> None:
+        # Words for a person at a terminal. PassBook's own service (a transport) has none: its error output is a
+        # pipe nobody reads once it has started, and writing there raised BrokenPipeError mid-request (2026-12-14).
+        if transport is not None:
+            return
+        try:
+            print(message, file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
     def send(action: str, body: dict[str, Any]) -> dict[str, Any]:
         carry = transport or exchange
         answer = carry(envelope(action, body, key, ident))
@@ -156,7 +166,7 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
     if answer.get("review") == "signin":
         # The vault is locked: its owner signs in, in PassBook (Touch ID or the password), and then is asked.
         from passbook_signin_ask import ask as ask_signin
-        print("PassBook is locked. Asking its owner to sign in, in PassBook.", file=sys.stderr, flush=True)
+        tell("PassBook is locked. Asking its owner to sign in, in PassBook.")
         opened = ask_signin(workspace=str(answer.get("workspace") or ""),
                             reason=str(operation.get("reason") or operation.get("operation") or "use a key")[:200],
                             wait=max(1.0, deadline - time.monotonic()))
@@ -169,15 +179,14 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
             return {"ok": False, "state": "locked",
                     "error": str(opened.get("error") or "PassBook is locked. Its owner signs in, then ask again.")}
     if answer.get("review") == "requests":
-        if transport is None:
-            print(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
-                  "They answer in PassBook, in HivemindOS or on their phone.", file=sys.stderr, flush=True)
+        tell(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
+             "They answer in PassBook, in HivemindOS or on their phone.")
     else:
         if not open_link(f"passbook://authorize?requestId={request_id}"):
             send("authorize-cancel", body)
             return {"ok": False, "error": "PassBook could not open its approval window."}
-        print(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. "
-              f"Request code: {request['code']}", file=sys.stderr, flush=True)
+        tell(f"Approve the request from {request.get('asker') or 'this app'} in PassBook. "
+             f"Request code: {request['code']}")
     started = time.monotonic()
     while time.monotonic() < deadline:
         answer = send("authorize-status", body)

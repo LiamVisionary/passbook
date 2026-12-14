@@ -5766,8 +5766,10 @@ Use the copy button to put it on the clipboard."
    *  in full, what a yes does, and, when nothing in a key's name names the site, a plain warning: that is
    *  what a key being stolen looks like. Liam, 2026-12-05: a refusal that only his yes could lift should
    *  be a question here, not a command to type. */
-  function requestSend(p) {
-    if (p.kind !== "send") return "";
+  function requestSend(card) {
+    // A `passbook use` card carries its host question too (`sends`), so its one yes answers both.
+    const p = card.kind === "send" ? card : card.sends ? { ...card, ...card.sends, kind: "send" } : null;
+    if (!p) return "";
     const keys = p.keys || [];
     const strange = Object.entries(p.matches || {}).filter(([, word]) => !word).map(([key]) => key);
     const them = keys.length === 1 ? "it" : "them";
@@ -5792,7 +5794,7 @@ Use the copy button to put it on the clipboard."
     const verb = { add: "wants to add", modify: "wants to change", delete: "wants to remove",
                    send: "wants to send" }[p.kind] || "wants to use";
     const what = (keys.length === 1 ? "this key" : `${keys.length} keys`)
-      + (p.kind === "send" ? ` to ${p.host || "a website"}` : "");
+      + (p.kind === "send" ? ` to ${p.host || "a website"}` : p.sends ? ` and send ${keys.length === 1 ? "it" : "them"} to ${p.sends.host || "a website"}` : "");
     const open = Boolean(keysOpen[p.id]);
     const shown = keys.slice(0, KEYS_SHOWN);
     const rest = keys.length - shown.length;

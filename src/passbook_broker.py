@@ -649,7 +649,8 @@ def _queue(app: str, keys: list[str], reason: str,
            account: str = "", face: Mapping[str, str] | None = None,
            host: str = "", matches: Mapping[str, str] | None = None,
            once_only: bool = False, command: str = "", operation: bool = False,
-           send: Mapping[str, str] | None = None) -> tuple[str, threading.Event]:
+           send: Mapping[str, str] | None = None,
+           also_send: dict[str, Any] | None = None) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
@@ -674,6 +675,8 @@ def _queue(app: str, keys: list[str], reason: str,
                 _ASKERS[party] = time.time()
             if operation:
                 same["operation"] = True
+            if also_send is not None:
+                same["_also_send"], same["sends"] = also_send, _sends_shown(also_send)
             joined = (same["id"], same["event"])
         else:
             joined = None
@@ -717,6 +720,9 @@ def _queue(app: str, keys: list[str], reason: str,
             # Asked by a program PassBook cannot name: a yes is for this use, and no span is offered or taken.
             "_once": bool(once_only),
             **({"operation": True} if operation else {}),
+            # A `passbook use` card whose keys would go to a host they have not been allowed yet: its yes answers
+            # that too (`_review_operation`), so the owner is asked once, not twice in a row.
+            **({"_also_send": also_send, "sends": _sends_shown(also_send)} if also_send is not None else {}),
             "_party": party,
             # The span the owner picked in the agent's chat, for which Touch ID was asked at once; "" when none.
             "touch_id": wish.get("span", ""),
@@ -1130,6 +1136,10 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
     if approve and item["kind"] == "send":
         # Saved before the waiting request is woken, so the proxy it is holding finds the host allowed.
         _send_allowed(item, approved_by)
+    also = item.get("_also_send")
+    if approve and isinstance(also, dict):
+        # The one card for a `passbook use` request also asked whether its keys may go to this host.
+        also["answered"] = _send_allowed({**item, **also, "kind": "send"}, approved_by)
     if late and approve and not remember and item["kind"] == "read":
         _record("approve", item["keys"], app=item["app"], granted=True,
                 reason=f"allowed after {item.get('asker') or item['app']} stopped waiting: its next try, once, "
@@ -2835,7 +2845,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  agent: str = "", waiting=None, account: str = "",
                  face: Mapping[str, str] | None = None,
                  command_sha: str = "", operation: bool = False,
-                 once_only: bool = False) -> tuple[list[str], list[tuple[str, str]]]:
+                 once_only: bool = False,
+                 also_send: dict[str, Any] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -2902,7 +2913,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
                                    root=root, caller=caller, agent=agent, account=account, face=face,
-                                   once_only=once_only, operation=operation)
+                                   once_only=once_only, operation=operation, also_send=also_send)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -3604,16 +3615,19 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
                    if access.decide_key("codex", key, policy, root=root, workspace=workspace,
                                         project="")["outcome"] == "refuse"]
         allowed: list[str] = []
+        method = str((operation.get("parameters") or {}).get("method") or "GET").upper()
+        also_send = _send_question(keys, url, method, policy)
         if not refused:
             allowed, refused = _decide_many(keys, app=app, policy=policy, root=root, workspace=workspace,
                                             project="", reason=reason, caller=caller, agent=agent,
-                                            operation=True, once_only=not agent)
+                                            operation=True, once_only=not agent, also_send=also_send)
         once: set[str] = set()
         if not refused:
-            method = str((operation.get("parameters") or {}).get("method") or "GET").upper()
+            answered = (also_send or {}).get("keys", []) if (also_send or {}).get("answered") else []
             allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                              project="", root=root, caller=caller, agent=agent,
-                                             policy=read_policy(root), method=method, once=once)
+                                             policy=read_policy(root), method=method, once=once,
+                                             answered=answered)
         if not refused and set(allowed) == set(keys):
             outcome, detail = "approve", ""
             if once:
@@ -3661,11 +3675,51 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
                     workspace=workspace, root=root)
 
 
+def _send_question(keys: Iterable[str], url: str, method: str, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What `_decide_hosts` would ask about a `passbook use` request, so its first card can ask it too.
+
+    Seen 2026-12-14: a paired agent's request put up the card for the key (with how long), and the moment that was
+    allowed, a second card asking whether the key may go to the host. One request, one card: the first one's yes
+    answers both (`_queue` `also_send`, `approve`). None when no key would be asked about its host."""
+    import passbook_grant
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+        site, path = (parsed.hostname or "").lower(), parsed.path
+    except ValueError:
+        return None
+    if not site or not url.lower().startswith("https://"):
+        return None
+    risk = passbook_grant.risky_endpoint(method, url)
+    unbound, host = [], ""
+    for key in keys:
+        verdict = passbook_grant.host_allowed(key, url, policy, method=method)
+        if (verdict["allowed"] and not risk) or not (verdict["allowed"] or verdict.get("askable")):
+            continue
+        unbound.append(key)
+        host = host or str(verdict.get("host") or site)
+    if not unbound:
+        return None
+    scoped = [key for key in unbound if passbook_grant.path_limited(key, host, policy)]
+    keeps = "" if risk else _kept_entry(scoped[0] if scoped else unbound[0],
+                                        {"host": host, "method": method, "path": path}, policy)
+    return {"keys": sorted(unbound), "host": host, "method": method, "path": path, "risky": risk,
+            "keeps": keeps, "matches": {key: str(passbook_grant.name_matches_host(key, host) or "")
+                                        for key in sorted(unbound)},
+            "answered": False}
+
+
+def _sends_shown(also_send: Mapping[str, Any]) -> dict[str, Any]:
+    """The host question on a `passbook use` card, as the card draws it (the window's `requestSend`)."""
+    return {name: also_send[name] for name in ("keys", "host", "method", "path", "risky", "keeps", "matches")}
+
+
 def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, *, app: str, reason: str,
                   workspace: str, project: str, root: Path | None, caller: Mapping[str, Any] | None,
                   agent: str, account: str = "", face: Mapping[str, str] | None = None,
                   policy: Mapping[str, Any], method: str | None = None,
-                  once: set[str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+                  once: set[str] | None = None,
+                  answered: Iterable[str] = ()) -> tuple[list[str], list[tuple[str, str]]]:
     """Which of the keys already allowed may go to this URL's host. Returns (allowed, refused).
 
     One decision for a proxied request and a `passbook use` operation (`_proxy`, `_review_operation`): a key
@@ -3688,11 +3742,17 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
         site, path = "", ""
     verb = str(method).upper() if method else ""
     risk = passbook_grant.risky_endpoint(method, url) if site else ""
+    answered = set(answered)
     keeping, unbound, host, said = [], [], "", {}
     for key in allowed:
         verdict = passbook_grant.host_allowed(key, url, policy, method=method)
         if verdict["allowed"] and not risk:
             keeping.append(key)
+        elif key in answered and (verdict["allowed"] or verdict.get("askable")):
+            # Its owner already said yes to this host for this very request, on its one card.
+            keeping.append(key)
+            if risk and once is not None:
+                once.add(key)
         elif verdict["allowed"] or verdict.get("askable"):
             unbound.append(key)
             host = str(verdict.get("host") or site)

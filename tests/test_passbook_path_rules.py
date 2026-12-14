@@ -398,14 +398,15 @@ def test_a_risky_passbook_use_runs_once_on_a_yes_and_leaves_the_guard_as_it_was(
     policy = access.read_policy(asked.root)
     access.set_guard("API_KEY", policy, destinations=["other.example"])
     access.write_policy(policy, asked.root)
-    result, shown = asked.use([("read", True, ""), ("send", True, "")], request=operation(**RISKY))
+    result, shown = asked.use([("read", True, ""), ("send", True, "")], request=operation(**RISKY), wait=3)
     assert result["ok"] and result["result"]["status"] == 200, result
-    assert [card["kind"] for card in shown] == ["read", "send"]
-    assert shown[1]["risky"] == "creates or changes API keys" and shown[1]["keeps"] == ""
+    # One card (2026-12-14): the request card carries the host question, with why it is asked every time.
+    assert [card["kind"] for card in shown] == ["read"]
+    assert shown[0]["sends"]["risky"] == "creates or changes API keys" and shown[0]["sends"]["keeps"] == ""
     assert grant.destinations_for("API_KEY", access.read_policy(asked.root)) == ["other.example"]
     assert len(asked.calls) == 1
     assert service._ONCE_SENDS == {}, "the one-time yes was spent by the use it was for"
 
-    again, shown = asked.use([("read", True, ""), ("send", False, "")], request=operation(**RISKY))
-    assert not again["ok"] and [card["kind"] for card in shown] == ["read", "send"]
+    again, shown = asked.use([("read", False, "")], request=operation(**RISKY), wait=3)
+    assert not again["ok"] and [card["kind"] for card in shown] == ["read"]
     assert len(asked.calls) == 1

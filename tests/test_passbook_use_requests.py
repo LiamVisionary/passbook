@@ -86,16 +86,18 @@ def asked(root, monkeypatch, calls):
 
 
 def test_a_week_given_on_the_card_covers_the_next_request_without_asking(asked):
-    result, shown = asked.use([("read", True, "7d"), ("send", True, "")])
+    # Two answers offered: only the first card may appear. Before 2026-12-14 a key that had never gone to this
+    # site put up a second card, for the site alone, the moment the first was allowed.
+    result, shown = asked.use([("read", True, "7d"), ("send", True, "")], wait=3)
     assert result["ok"] and result["result"]["status"] == 200, result
     # The request card, not the password window: who asked, which key, what for, and every span.
     assert asked.windows == []
-    card, site = shown
+    [card] = shown
     assert card["agent"] == "codex" and card["asker"] == "Codex" and card["keys"] == ["API_KEY"]
     assert card["workspace"] == "main" and card["reason"].startswith(f"GET Read account at {HOST}")
     assert [choice["for"] for choice in card["choices"]] == [choice["for"] for choice in access.GRANT_CHOICES]
-    # The key had never gone to this site: that is its own question, once, and the yes is kept.
-    assert site["host"] == HOST and site["keys"] == ["API_KEY"]
+    # The key had never gone to this site: the same yes allowed that, and it is kept.
+    assert HOST in access.read_policy(asked.root)["guards"]["API_KEY"]["destinations"]
     [grant] = access.sessions(root=asked.root)
     assert grant["agent"] == "codex" and grant["keys"] == ["API_KEY"] and grant["workspace"] == "main"
 
@@ -310,3 +312,14 @@ def test_a_program_asking_in_a_loop_cannot_fill_the_store_with_answered_requests
         refused, _shown = asked.use([], request=operation(keys=["NOT_HERE"]))
         assert refused["code"] == "missing-key"
     assert asked.use([], request=operation(keys=["NOT_HERE"]))[0]["code"] == "authorization-busy"
+
+
+def test_a_risky_request_is_asked_about_once_on_one_card_and_nothing_is_kept(asked):
+    """A request that changes API keys is asked about every time; still one card a time, not two in a row."""
+    risky = operation(destination=f"https://{HOST}/v1/api-keys", parameters={"method": "POST"},
+                      operation="Make a key")
+    first, shown = asked.use([("read", True, ""), ("send", True, "")], request=risky, wait=3)
+    assert first["ok"] and len(shown) == 1 and shown[0]["kind"] == "read", (first, shown)
+    assert "API_KEY" not in access.read_policy(asked.root).get("guards", {}), "a risky yes is never kept"
+    again, shown = asked.use([("read", True, ""), ("send", True, "")], request=risky, wait=3)
+    assert again["ok"] and len(shown) == 1 and len(asked.calls) == 2, (again, shown)

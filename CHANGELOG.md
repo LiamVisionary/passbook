@@ -4,6 +4,17 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.79] — 2026-12-14
+
+### A key can go in a request's body, asked about on the request card
+
+- An agent moving a key to Cloudflare was turned away: Cloudflare takes a secret's value in the request body, and
+  PassBook refused any key outside an authentication header, without asking you. Now a key can go in a header or
+  the body (never the address). PassBook fills it in itself, so a JSON body stays valid whatever the value holds,
+  and removes it from the reply; the agent never sees it.
+- It is asked about on the request card like any use. Writing a secret is asked about every time, and that yes is
+  not kept. A key the request did not name still cannot be slipped in.
+
 ## [1.10.78] — 2026-12-14
 
 ### One card for one request

@@ -63,6 +63,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+# One service, one copy of its state. Run as `python -m passbook_broker` this module is `__main__`, and every
+# `import passbook_broker` elsewhere in the service loaded a second copy with its own `_VAULT_STATE`, in which no
+# vault had ever been opened. A paired agent's request read that copy and was told PassBook was locked while the
+# vault stood open (2026-12-14). Registered before anything below can import it by name.
+if __name__ == "__main__":
+    sys.modules.setdefault("passbook_broker", sys.modules[__name__])
+
 import passbook
 import passbook_access as access
 

@@ -8134,6 +8134,20 @@ def cmd_reveal(args: argparse.Namespace) -> int:
         # credential that was never gone, usually pasting a new value over the
         # good one.
         if args.key in set(passbook.key_names()):
+            # Said as the service said it: a refusal is not a shut vault, and "sign in" to somebody signed in
+            # sent them round the lock screen for nothing (2026-12-14).
+            try:
+                import passbook_broker
+                said = passbook_broker._OWNER_SAID.get(args.key, "")
+            except Exception:  # noqa: BLE001 - no answer to report: the plain reading below stands
+                said = ""
+            if said == "managed-connection-required":
+                return _fail(f"{args.key} is here and the vault is open, but this workspace uses verified "
+                             "connections: PassBook does not hand its values to a program, this window's "
+                             "eye included.",
+                             "Use it through a connected app or a paired agent; the value never leaves PassBook.")
+            if said in ("declined", "no answer in time"):
+                return _fail(f"{args.key} was not shown: {said}.")
             return _fail(f"{args.key} is in this store, but encrypted and the vault is shut.",
                          "Sign in to read it:  passbook signin")
         return _fail(f"{args.key} is not set.", "See what is:  passbook-list")

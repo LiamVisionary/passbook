@@ -410,3 +410,48 @@ def test_the_service_leaves_the_error_pipe_its_starter_stops_reading():
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PASSBOOK_NO_BRIEF": "1"})
     assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr
+
+
+def test_inside_the_service_every_import_of_the_broker_is_the_running_one():
+    """Seen 2026-12-14 12:01: a paired agent was told PassBook was locked while the vault stood open. The service runs
+    as `python -m passbook_broker` (`__main__`); `import passbook_broker` in passbook_agents loaded a second copy whose
+    vault had never been opened, so every paired request was sent to sign in."""
+    script = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(REPO / 'src')!r})\n"
+        "sys.argv = ['passbook_broker']\n"
+        "running = runpy.run_module('passbook_broker', run_name='__main__', alter_sys=True)\n"
+        "running['_VAULT_STATE']['main'] = {'dek': bytearray(32), 'profile': 'p', 'expires': 0}\n"
+        "import passbook_broker, passbook_managed_cli\n"
+        "assert passbook_broker._VAULT_STATE is running['_VAULT_STATE']\n"
+        "assert passbook_managed_cli.broker._VAULT_STATE is running['_VAULT_STATE']\n"
+        "assert passbook_broker._held_dek('main')[0] is not None\n"
+        "print('one copy')\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PASSBOOK_NO_BRIEF": "1"})
+    assert done.returncode == 0 and done.stdout.strip() == "one copy", done.stderr[-2000:]
+
+
+def test_reveal_says_a_refusal_is_a_refusal_and_never_a_shut_vault(monkeypatch, capsys):
+    """Seen 2026-12-14 12:02: signed in by Touch ID, the eye on a key said "encrypted and the vault is shut". The
+    service had refused it: this workspace uses verified connections."""
+    import argparse
+    import passbook
+    import passbook_broker
+    import passbook_cli
+
+    def refused(key, **kwargs):
+        passbook_broker._OWNER_SAID[key] = "managed-connection-required"
+        return ""
+
+    monkeypatch.setattr(passbook, "reveal", refused)
+    monkeypatch.setattr(passbook, "key_names", lambda *a, **k: ["AGENT_ID_REGISTRAR_KEY"])
+    monkeypatch.setattr(passbook_cli, "_sealed_refusal", lambda keys: "")
+    monkeypatch.setattr(passbook_broker, "_OWNER_SAID", {})
+    code = passbook_cli.cmd_reveal(argparse.Namespace(key="AGENT_ID_REGISTRAR_KEY", confirm="AGENT_ID_REGISTRAR_KEY",
+                                                      reason="", app=""))
+    said = capsys.readouterr()
+    words = said.out + said.err
+    assert code != 0
+    assert "vault is shut" not in words and "passbook signin" not in words, words
+    assert "the vault is open" in words and "verified connections" in words, words

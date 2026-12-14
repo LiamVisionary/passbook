@@ -337,3 +337,14 @@ def test_a_paired_agents_request_is_its_owners_card_with_the_agents_name(asked, 
     [card] = shown
     assert card["agent"] == "paired Claude Duet" and card["asker"] == "Claude Duet (paired agent)"
     assert card["keys"] == ["API_KEY"] and asked.windows == [] and len(asked.calls) == 1
+
+
+def test_a_pairing_in_progress_is_never_worded_as_connected():
+    """Seen 2026-12-14: Claude got number 78 back from pair and told the user "Connected to PassBook."."""
+    waiting = client.lead_of({"ok": True, "state": "waiting-for-owner", "number": 78, "ownerLabel": "Liam's Mac"})
+    assert waiting.startswith("NOT CONNECTED YET.") and "tap 78" in waiting and "Liam's Mac" in waiting
+    assert client.lead_of({"ok": True, "state": "waiting-for-owner"}).startswith("NOT CONNECTED YET.")
+    assert client.lead_of({"ok": True, "state": "connected"}) == ""
+    reply = client.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {})
+    pair = next(tool for tool in reply["result"]["tools"] if tool["name"] == "pair")
+    assert "NOT connected yet" in pair["description"]

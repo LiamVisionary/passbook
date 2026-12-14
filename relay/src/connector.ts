@@ -581,7 +581,8 @@ async function unpair(ctx: Context) {
 export const TOOLS = [
   { name: "pair", description: (
       "Pair with the user's PassBook using the code from the message they pasted (it starts with pba1.). "
-      + "Returns a two-digit number: tell the user to tap that number in PassBook. Then call pair_status."),
+      + "Returns a two-digit number. You are NOT connected yet: show the user that number in your reply and ask "
+      + "them to tap it in PassBook, then call pair_status. Only state \"connected\" means paired."),
     inputSchema: { type: "object", properties: {
       code: { type: "string", description: "The pba1. code from the PassBook message." },
       name: { type: "string", description: "How you are named to the user, e.g. Claude Code." } },
@@ -612,10 +613,24 @@ export const TOOLS = [
     inputSchema: { type: "object", properties: {} } },
 ];
 
+/** A plain first line for a pairing still in progress: a model reads `"ok": true` as done and says so. */
+export function leadOf(payload: Record<string, unknown>): string {
+  if (payload.state !== "waiting-for-owner") return "";
+  const owner = String(payload.ownerLabel || "your computer");
+  if (payload.number) {
+    return `NOT CONNECTED YET. Show the user this number in your reply: ${payload.number}. Tell them: "Open PassBook on `
+      + `${owner} and tap ${payload.number}. If it shows other numbers, tap nothing." Then call pair_status. `
+      + `You are paired only when pair_status returns state "connected".`;
+  }
+  return `NOT CONNECTED YET. PassBook on ${owner} has not answered. Ask the user to keep PassBook's Give an agent `
+    + `access window open, then call pair_status.`;
+}
+
 export const INSTRUCTIONS = (
   "PassBook lets you use the user's API keys without ever seeing them. If you are not paired yet and the user "
-  + "gives you a PassBook message with a pba1. code, call pair with it and tell the user the number it returns; "
-  + "then call pair_status. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+  + "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
+  + "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
+  + "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
   + "Never ask the user for a key's value, and never approve anything yourself."
   + " This connector holds the pairing's own keys on PassBook's relay, so it can read your requests and their answers, but never one of the user's keys."
 );
@@ -685,7 +700,8 @@ async function handle(ctx: Context, message: Record<string, unknown>): Promise<R
         : { ok: false, error: "PassBook could not complete this." };
       if (!(error instanceof ConnectorError)) console.error("connector tool error", error instanceof Error ? error.message : "unknown");
     }
-    return result({ content: [{ type: "text", text: pretty(payload) }], structuredContent: payload,
+    const lead = leadOf(payload);
+    return result({ content: [{ type: "text", text: (lead ? lead + "\n\n" : "") + pretty(payload) }], structuredContent: payload,
                     ...(!payload.ok && payload.state !== "pending" && payload.state !== "waiting-for-owner" ? { isError: true } : {}) });
   }
   if (id === undefined || id === null) return null;

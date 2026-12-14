@@ -10,7 +10,7 @@ import {
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { INSTRUCTIONS, handleConnectorRoute, timing } from "../src/connector.ts";
+import { INSTRUCTIONS, handleConnectorRoute, leadOf, timing } from "../src/connector.ts";
 import { handleRelay } from "../src/index.ts";
 import { publicKeyOf } from "../src/proof.ts";
 import { Database, b64, fixture, machine, proof } from "./helpers.ts";
@@ -91,7 +91,15 @@ function world() {
     const answer = await rpc("tools/call", { name, arguments: args }, at);
     assert.equal(answer.status, 200);
     const result = answer.body.result;
-    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent, "the text is the same answer");
+    let text: string = result.content[0].text;
+    if (result.structuredContent.state === "waiting-for-owner") {
+      // A model reads `"ok": true` as done; the first thing it reads says it is not, with the number to show.
+      const [lead] = text.split("\n\n", 1);
+      assert.ok(lead.startsWith("NOT CONNECTED YET."), lead);
+      if (result.structuredContent.number) assert.ok(lead.includes(`tap ${result.structuredContent.number}`), lead);
+      text = text.slice(lead.length + 2);
+    }
+    assert.deepEqual(JSON.parse(text), result.structuredContent, "the text is the same answer");
     return { ...result.structuredContent, isError: !!result.isError } as Record<string, any>;
   };
   const as = (who: Owner) => async (method: string, path: string, body?: unknown) => {
@@ -310,4 +318,14 @@ test("a new connector clears out connectors left unused for 90 days", async () =
   assert.ok(!left.includes("old"), "the unused one is gone");
   assert.ok(left.includes("recent"), "a recently used one stays");
   assert.equal(left.length, 2, "and the new connector has its row");
+});
+
+
+test("a pairing in progress is never worded as connected", () => {
+  // Seen 2026-12-14: Claude got number 78 back from pair and told the user "Connected to PassBook.".
+  const waiting = leadOf({ ok: true, state: "waiting-for-owner", number: 78, ownerLabel: "Liam's Mac" });
+  assert.ok(waiting.startsWith("NOT CONNECTED YET.") && waiting.includes("tap 78") && waiting.includes("Liam's Mac"));
+  assert.ok(leadOf({ ok: true, state: "waiting-for-owner" }).startsWith("NOT CONNECTED YET."));
+  assert.equal(leadOf({ ok: true, state: "connected" }), "");
+  assert.ok(INSTRUCTIONS.includes("never tell the user you are connected"));
 });

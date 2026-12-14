@@ -322,7 +322,8 @@ def unpair(*, opener=None) -> dict[str, Any]:
 TOOLS = [
     {"name": "pair", "description": (
         "Pair with the user's PassBook using the code from the message they pasted (it starts with pba1.). "
-        "Returns a two-digit number: tell the user to tap that number in PassBook. Then call pair_status."),
+        "Returns a two-digit number. You are NOT connected yet: show the user that number in your reply and ask "
+        "them to tap it in PassBook, then call pair_status. Only state \"connected\" means paired."),
      "inputSchema": {"type": "object", "properties": {
          "code": {"type": "string", "description": "The pba1. code from the PassBook message."},
          "name": {"type": "string", "description": "How you are named to the user, e.g. Claude Code."}},
@@ -354,10 +355,25 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
 ]
 
+def lead_of(payload: Mapping[str, Any]) -> str:
+    """A plain first line for a pairing still in progress: a model reads `"ok": true` as done and says so."""
+    if payload.get("state") != "waiting-for-owner":
+        return ""
+    owner = str(payload.get("ownerLabel") or "your computer")
+    number = payload.get("number")
+    if number:
+        return (f"NOT CONNECTED YET. Show the user this number in your reply: {number}. Tell them: \"Open PassBook on "
+                f"{owner} and tap {number}. If it shows other numbers, tap nothing.\" Then call pair_status. "
+                "You are paired only when pair_status returns state \"connected\".")
+    return (f"NOT CONNECTED YET. PassBook on {owner} has not answered. Ask the user to keep PassBook's Give an agent "
+            "access window open, then call pair_status.")
+
+
 INSTRUCTIONS = (
     "PassBook lets you use the user's API keys without ever seeing them. If you are not paired yet and the user "
-    "gives you a PassBook message with a pba1. code, call pair with it and tell the user the number it returns; "
-    "then call pair_status. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+    "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
+    "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
+    "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
     "Never ask the user for a key's value, and never approve anything yourself."
 )
 
@@ -414,7 +430,8 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
             payload = {"ok": False, "error": str(error), "code": error.code}
         except Exception:  # noqa: BLE001 - a tool error is data
             payload = {"ok": False, "error": "PassBook could not complete this."}
-        text = json.dumps(payload, indent=2, sort_keys=True)
+        lead = lead_of(payload)
+        text = (lead + "\n\n" if lead else "") + json.dumps(payload, indent=2, sort_keys=True)
         return result({"content": [{"type": "text", "text": text}], "structuredContent": payload,
                        **({"isError": True} if not payload.get("ok") and payload.get("state") != "pending"
                           and payload.get("state") != "waiting-for-owner" else {})})

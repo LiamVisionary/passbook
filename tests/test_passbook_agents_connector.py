@@ -100,7 +100,13 @@ class Connector:
 
     def tool(self, name: str, **arguments) -> dict:
         result = self.rpc("tools/call", {"name": name, "arguments": arguments})["result"]
-        assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+        text, said = result["content"][0]["text"], result["structuredContent"]
+        if said.get("state") == "waiting-for-owner":
+            # A model reads `"ok": true` as done; the first thing it reads says it is not, with the number to show.
+            lead, text = text.split("\n\n", 1)
+            assert lead.startswith("NOT CONNECTED YET.")
+            assert not said.get("number") or f"tap {said['number']}" in lead
+        assert json.loads(text) == said
         return {**result["structuredContent"], "isError": bool(result.get("isError"))}
 
 

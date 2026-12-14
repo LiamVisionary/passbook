@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.76] — 2026-12-14
+
+### Paired agents: a locked vault asks you to sign in, instead of failing
+
+- A paired agent's request that arrived while your vault was locked failed with "PassBook failed on its own side
+  (BrokenPipeError ...)" and never reached you. PassBook's background service tried to print "PassBook is locked" to
+  an error output nothing reads once the service has started. It now asks you to sign in, as any other request does.
+- The service no longer writes to that output at all once it is running, so no other step can fail the same way.
+
 ## [1.10.75] — 2026-12-14
 
 ### Advent doors: replace, shut or take down a post again on a Mac with verified connections

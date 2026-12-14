@@ -450,3 +450,46 @@ def test_authorization_decision_reports_busy_without_answering(root, monkeypatch
         patch.setattr(storage.Store, "transaction", busy)
         assert owner(client, "authorize-decide", rid, decision="deny")["code"] == "storage-busy"
     assert client.call("authorize-status", {"requestId": rid})["request"]["status"] == "pending"
+
+
+def test_every_door_tool_call_goes_through_the_advent_connection_named_for_what_it_does(root, calls):
+    """Liam, 2026-12-14: replacing a door's post stopped working once this Mac took verified connections, because the
+    Advent connection carried only `set` and `show`. Each door-tool call now goes through it, still to the one
+    destination, still signed over its exact body, and the ones that change what the Hive community sees are asked
+    about every time."""
+    from passbook_managed_http import ADVENT_DESTINATION, ADVENT_KEY
+    from test_passbook_integrations import operation
+
+    host = Installation(root)
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {ADVENT_KEY: "synthetic-advent-token"}})["ok"]
+
+    def begin(body):
+        # One open request a connection at a time: each call asks from a client of its own.
+        client = Installation(root)
+        request = operation(keys=[ADVENT_KEY], operation="Advent", destination=ADVENT_DESTINATION,
+                            parameters={"method": "POST", "signing": "hiveverse-advent", "body": body})
+        return client.call("authorize-begin", {"publicKey": client.public, "app": "codex", "operation": request})
+
+    expected = {
+        "post": ("Replace Advent Door 15's post", True),
+        "takedown": ("Take down Advent Door 15", True),
+        "clear": ("Shut Advent Door 15", True),
+    }
+    for verb, (name, risky) in expected.items():
+        begun = begin({"do": verb, "day": 15})
+        assert begun["ok"], (verb, begun)
+        inspect = owner(host, "authorize-inspect", begun["request"]["id"])
+        assert inspect["operation"]["operation"] == f"POST {name}"
+        assert "Door 15" in inspect["operation"]["reason"]
+        with storage.Store(root).transaction() as tx:
+            assert bool(tx.get("authorize", begun["request"]["id"])["operation"].get("risky")) is risky
+    for verb, name in (("votes", "Read Advent votes"), ("prizes", "Read Advent prize deliveries")):
+        begun = begin({"do": verb})
+        assert begun["ok"], (verb, begun)
+        assert owner(host, "authorize-inspect", begun["request"]["id"])["operation"]["operation"] == f"POST {name}"
+    for body in ({"do": "post"}, {"do": "post", "day": 25}, {"do": "post", "day": "15"},
+                 {"do": "post", "day": 15, "door": {"title": "x", "line": "y"}}, {"do": "votes", "day": 2},
+                 {"do": "delete", "day": 3}):
+        assert not begin(body)["ok"], body
+    assert not calls, "asking must never use the key"

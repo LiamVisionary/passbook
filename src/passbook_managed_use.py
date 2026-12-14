@@ -21,6 +21,25 @@ from passbook_integrations import (_password_key, _public_request, _ready, env_f
 KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
+
+# The Advent door tool's calls (HivemindOS tools/advent-door.mjs; the world's POST /advent/ops), each named on the
+# approval card as what it will do. Every one still waits for the owner, goes only to ADVENT_DESTINATION and is signed
+# over its own exact body. Liam, 2026-12-14, after `post` stopped working once this Mac took verified connections:
+# "fix passbook ... while maintaining its security."
+ADVENT_DOOR_CALLS = {
+    "post": ("Replace Advent Door {day}'s post",
+             "Deletes Door {day}'s post in the Hive community and sends the door as it now is, pinned."),
+    "clear": ("Shut Advent Door {day}", "Unsets Door {day}: it shuts and nothing more goes out for it."),
+    "takedown": ("Take down Advent Door {day}",
+                 "Deletes Door {day}'s post in the Hive community and shuts the door."),
+}
+ADVENT_READS = {
+    "show": ("Read Advent door status", "Check which Advent doors are open."),
+    "votes": ("Read Advent votes", "Check each idea's votes and why its count changed."),
+    "prizes": ("Read Advent prize deliveries", "Check whether Advent winners have their prizes."),
+}
+ADVENT_CALLS = {"set", *ADVENT_DOOR_CALLS, *ADVENT_READS}
+
 def keys_of(value: Any) -> list[str]:
     if not isinstance(value, list) or not 1 <= len(value) <= 64:
         raise ManagedError("Choose the keys needed for this operation.")
@@ -117,6 +136,8 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
     if "body" in parameters:
         params["body"] = parameters["body"]
     signing = parameters.get("signing")
+    # An Advent call that changes or deletes what the Hive community sees is asked about every time (`_covering_grant`).
+    advent_risk = ""
     if "connector" in parameters:
         from passbook_managed_http import WORKER_AUTH, WORKER_PUT, worker_target
         target = worker_target(destination)
@@ -133,20 +154,30 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
         payload = params.get("body")
         if (signing != "hiveverse-advent" or destination != ADVENT_DESTINATION
                 or keys != [ADVENT_KEY] or method != "POST" or headers
-                or not isinstance(payload, dict) or payload.get("do") not in {"show", "set"}
+                or not isinstance(payload, dict) or payload.get("do") not in ADVENT_CALLS
                 or len(canonical(payload).encode()) > 1900
                 or grant_tools.placeholders(canonical(payload))):
             raise ManagedError("This signing operation does not match the Advent connection.")
         params["signing"] = signing
-        if payload["do"] == "set":
+        verb = payload["do"]
+        if verb == "set":
             day, door = payload.get("day"), payload.get("door")
             if type(day) is not int or not 1 <= day <= 24 or not isinstance(door, dict):
                 raise ManagedError("Choose the Advent door to open.")
             title = text(door.get("title"), limit=60, required=True)
             reason = text(door.get("line"), limit=240, required=True)
             operation = f"Open Advent Door {day} · {title}"
+        elif verb in ADVENT_DOOR_CALLS:
+            # A call on one door carries that door and nothing else, so the card says exactly what it does.
+            day = payload.get("day")
+            if set(payload) != {"do", "day"} or type(day) is not int or not 1 <= day <= 24:
+                raise ManagedError("Choose the Advent door.")
+            operation, reason = (part.format(day=day) for part in ADVENT_DOOR_CALLS[verb])
+            advent_risk = f"It changes what the Hive community sees for Advent Door {day}."
         else:
-            operation, reason = "Read Advent door status", "Check which Advent doors are open."
+            if set(payload) != {"do"} and verb != "show":
+                raise ManagedError("This signing operation does not match the Advent connection.")
+            operation, reason = ADVENT_READS[verb]
     else:
         reason = text(body.get("reason"), limit=500)
     encoded = canonical(params)
@@ -180,7 +211,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
     # the plain reason, shown with the request, and only a once grant answers it (`_covering_grant`,
     # passbook_integrations `_challenge`). Set only when there is one, so every other request is the same
     # record it always was (a `passbook use` request in flight compares its whole operation).
-    risky = grant_tools.risky_endpoint(method, destination)
+    risky = grant_tools.risky_endpoint(method, destination) or advent_risk
     return {**permission, "installationId": binding["installationId"], "parameters": params,
             "taskId": task, "idempotencyKey": idem, "fingerprint": fingerprint, "digest": digest,
             "agentName": text(body.get("agentName") or agent, limit=100),

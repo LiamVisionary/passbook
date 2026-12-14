@@ -348,3 +348,24 @@ def test_a_pairing_in_progress_is_never_worded_as_connected():
     reply = client.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {})
     pair = next(tool for tool in reply["result"]["tools"] if tool["name"] == "pair")
     assert "NOT connected yet" in pair["description"]
+
+
+def test_a_fault_in_passbook_says_where_and_never_its_message(world):
+    """Seen 2026-12-14: three requests came back "PassBook could not complete this request." and nothing said why."""
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+
+    def use(operation, wait, *, vouched, root):
+        raise KeyError("sk-not-for-the-agent")
+
+    answer = _send_and_answer({"method": "POST", "url": "https://api.openai.com/v1/images/generations",
+                               "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"}, "reason": "a test picture"},
+                              use=use)
+    assert answer["ok"] is False and answer["code"] == "passbook-error", answer
+    assert "KeyError at passbook_agents.py:" in answer["error"] and "test_passbook_agents.py" not in answer["error"]
+    assert "sk-not-for-the-agent" not in answer["error"]
+    log = pa.state_path().with_name(pa.FAILURE_LOG)
+    line = log.read_text(encoding="utf-8")
+    assert "paired Claude Duet" in line and "KeyError at passbook_agents.py:" in line and "sk-not" not in line
+    assert oct(log.stat().st_mode & 0o777) == "0o600"

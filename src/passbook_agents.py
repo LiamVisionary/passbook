@@ -48,6 +48,7 @@ import os
 import re
 import threading
 import time
+import traceback
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -679,6 +680,37 @@ def collect(*, root: Path | None = None, opener=None, use=None, run_async: bool 
     return taken
 
 
+FAILURE_LOG = "passbook-agents.log"
+FAILURE_LOG_BYTES = 256_000
+
+
+def _where(error: BaseException) -> str:
+    """What failed and on which lines of PassBook, innermost last. Never the error's message: it can carry data."""
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__)
+              if Path(frame.filename).name.startswith("passbook")]
+    path = " < ".join(f"{Path(frame.filename).name}:{frame.lineno}" for frame in reversed(frames[-4:]))
+    return type(error).__name__ + (f" at {path}" if path else "")
+
+
+def failure_answer(error: BaseException, agent: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
+    """A request PassBook itself failed on: the agent is told it was PassBook, and where, and nothing ran.
+    Seen 2026-12-14: three paired requests came back "PassBook could not complete this request." and nothing
+    on either side said why. The same line goes to a log only this computer's owner reads."""
+    where = _where(error)
+    try:
+        log = state_path(root).with_name(FAILURE_LOG)
+        if log.exists() and log.stat().st_size > FAILURE_LOG_BYTES:
+            log.write_text("", encoding="utf-8")
+        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as sink:
+            sink.write(f"{_stamp(_now())}  {paired_name(agent)}  {where}\n")
+    except OSError:
+        pass
+    return {"ok": False, "code": "passbook-error",
+            "error": f"PassBook failed on its own side ({where}), so nothing was sent. This is a fault in PassBook, "
+                     "not in the request or the key: tell its owner, who can see it in " + FAILURE_LOG + "."}
+
+
 def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, Any], relay: str, *,
                 root: Path | None, opener=None, use=None) -> None:
     try:
@@ -696,8 +728,8 @@ def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, A
     else:
         try:
             result = answer_request(agent, payload, root=root, use=use)
-        except Exception:  # noqa: BLE001 - the agent is told no, never left waiting on a crash
-            result = {"ok": False, "error": "PassBook could not complete this request."}
+        except Exception as error:  # noqa: BLE001 - the agent is told no, never left waiting on a crash
+            result = failure_answer(error, agent, root)
     sealed = seal_box({"kind": "result", "rid": rid, **result}, sign_private=me["_sign_private"], from_did=me["did"],
                       to_did=agent["did"], to_seal=agent["seal"], rid=rid)
     try:

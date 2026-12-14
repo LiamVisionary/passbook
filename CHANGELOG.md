@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.75] — 2026-12-14
+
 ### Advent doors: replace, shut or take down a post again on a Mac with verified connections
 
 - The HiveVerse Advent connection now carries every call of the door tool: replace a door's post, shut a door, take
@@ -12,6 +14,13 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 - Nothing about its safety changes: every call waits for your yes on its own card, goes only to the world's door
   address and is signed over its exact body. A call on one door must name that door and nothing else. Replacing,
   shutting and taking down are asked about every time; no earlier yes covers them.
+
+### Paired agents: an honest "not connected yet", and a failure that says where
+
+- While a pairing still waits for its number to be tapped, the agent is told plainly it is not connected yet and
+  shown the number to give you; only a finished pairing reads as connected.
+- When PassBook itself fails on a paired agent's request, the answer says so, with where it failed (never the data),
+  and the same line goes to PassBook's agents log, instead of a bare "could not complete this request".
 
 ## [1.10.74] — 2026-12-14
 

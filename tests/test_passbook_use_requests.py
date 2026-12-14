@@ -323,3 +323,18 @@ def test_a_risky_request_is_asked_about_once_on_one_card_and_nothing_is_kept(ask
     assert "API_KEY" not in access.read_policy(asked.root).get("guards", {}), "a risky yes is never kept"
     again, shown = asked.use([("read", True, ""), ("send", True, "")], request=risky, wait=3)
     assert again["ok"] and len(shown) == 1 and len(asked.calls) == 2, (again, shown)
+
+
+def test_a_key_in_the_body_is_asked_about_on_one_card_every_time(asked):
+    """Liam, 2026-12-14: an agent moving a key to Cloudflare was refused, because a key could only go in a header.
+    Now it is a question on the request card, and writing a secret is asked about every time."""
+    secret = operation(destination=f"https://{HOST}/accounts/a/workers/scripts/w/secrets", operation="Move a key",
+                       parameters={"method": "PUT", "body": {"name": "MOVED", "type": "secret_text",
+                                                             "text": "{{API_KEY}}"}})
+    result, shown = asked.use([("read", True, ""), ("send", True, "")], request=secret, wait=3)
+    assert result["ok"], result
+    [card] = shown
+    assert card["sends"]["risky"] == "changes webhooks or secrets" and card["sends"]["host"] == HOST
+    parameters, values = asked.calls[-1]
+    assert parameters["body"]["text"] == "{{API_KEY}}" and set(values) == {"API_KEY"}
+    assert "API_KEY" not in access.read_policy(asked.root).get("guards", {}), "a yes to writing a secret is not kept"

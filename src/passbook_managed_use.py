@@ -190,11 +190,17 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
         if len(keys) != 1 or any(key.lower() == "authorization" for key in headers):
             raise ManagedError("Choose how this connection uses the selected keys.")
         params["headers"] = {**headers, "Authorization": "Bearer {{" + keys[0] + "}}"}
-    # Never put credentials into a URL or arbitrary request body; managed
-    # connectors substitute only explicitly named authentication headers.
-    if grant_tools.placeholders(canonical(params.get("body"))):
-        raise ManagedError("Keys can only be supplied through this connection's authentication headers.")
-    if signing is None and "connector" not in params and set(grant_tools.placeholders(*params["headers"].values())) != set(keys):
+    if signing is None and "connector" not in params:
+        from passbook_managed_http import worker_target
+        if worker_target(destination):
+            # These Worker secrets have a connection of their own, with its own one-time review: a hand-built
+            # request to the same address does not get to go around it now that a key may go in a body.
+            raise ManagedError("This Worker secret is installed through its own connection.")
+    # A key may go in a header or in the body, never in the URL (checked above). Until 2026-12-14 a key in the body
+    # was refused outright, so creating a secret at a service could not be asked for at all; now it is asked about on
+    # the request card like any other use, and PassBook fills it in (passbook_managed_http `_filled`).
+    if signing is None and "connector" not in params and set(
+            grant_tools.placeholders(*params["headers"].values(), canonical(params.get("body")))) != set(keys):
         raise ManagedError("Every requested key must be used by this connection.")
     task = text(body.get("taskId"), limit=200)
     project = text(body.get("project"), limit=128)

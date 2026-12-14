@@ -44,6 +44,18 @@ def worker_target(url: str) -> tuple[str, str] | None:
     return target if target and match[1] == target[0] else None
 
 
+def _filled(content: Any, values: Mapping[str, str]) -> Any:
+    """A request body with each `{{KEY}}` filled in, inside the strings it was written in: a JSON body stays valid
+    JSON whatever the value holds, because the value is escaped when the body is written out, not spliced into it."""
+    if isinstance(content, str):
+        return passbook_grant._fill(content, values)[0]
+    if isinstance(content, list):
+        return [_filled(item, values) for item in content]
+    if isinstance(content, dict):
+        return {key: _filled(item, values) for key, item in content.items()}
+    return content
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -58,6 +70,10 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
     for key, template in parameters.get("headers", {}).items():
         headers[key] = passbook_grant._fill(template, values)[0]
     payload = parameters.get("body")
+    if payload is not None and "connector" not in parameters and parameters.get("signing") is None:
+        # A key may go in the body too (creating a secret at a service, say): asked about on the request card like
+        # any other use, and scrubbed from the reply like any other (2026-12-14).
+        payload = _filled(payload, values)
     response_secrets = dict(values)
     worker_put = "connector" in parameters
     if worker_put:

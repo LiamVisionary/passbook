@@ -572,7 +572,8 @@ def test_managed_grant_cannot_override_an_explicit_credential_restriction(connec
     {"parameters": {"method": "CONNECT"}},
     {"parameters": {"headers": {"Host": "different.example"}}},
     {"parameters": {"headers": {"Authorization": "Bearer {{SECOND_KEY}}"}}},
-    {"parameters": {"body": "{{API_KEY}}"}},
+    # A key may go in the body since 2026-12-14 (asked about on the card); a key the request did not list may not.
+    {"parameters": {"body": "{{SECOND_KEY}}"}},
 ])
 def test_connection_operation_cannot_change_destination_or_smuggle_unnamed_credentials(connected, change):
     answer = connected.call("request", operation(**change))
@@ -602,3 +603,27 @@ def test_real_https_redacts_short_credential_echoes_in_body_and_headers(tls_prov
     assert answer["ok"]
     assert value not in answer["body"]
     assert all(value not in header for header in answer["headers"].values())
+
+
+def test_a_key_in_the_body_is_filled_in_as_json_and_never_comes_back(monkeypatch):
+    """Creating a secret at a service puts its value in the body (Cloudflare's secrets API, 2026-12-14). The value is
+    filled into the string it was written in, so a value holding quotes or a backslash still makes valid JSON, and a
+    reply that echoes it back is scrubbed."""
+    import io
+    import urllib.request
+    tricky = 'synthetic "quoted" \\ value-0123456789'
+    sent = []
+
+    def send(req, timeout):
+        sent.append(json.loads(req.data))
+        answer = io.BytesIO(json.dumps({"success": True, "echo": tricky}).encode())
+        answer.code, answer.headers = 200, {}
+        return answer
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: type("Mock", (), {"open": staticmethod(send)})())
+    answer = managed_http.proxy({"url": "https://api.example/accounts/a/workers/scripts/w/secrets", "method": "PUT",
+                                 "headers": {"Authorization": "Bearer {{TOKEN}}"},
+                                 "body": {"name": "MOVED", "type": "secret_text", "text": "{{API_KEY}}"}},
+                                {"API_KEY": tricky, "TOKEN": "synthetic-token-0123456789"})
+    assert sent == [{"name": "MOVED", "type": "secret_text", "text": tricky}]
+    assert answer["ok"] and tricky not in json.dumps(answer) and "synthetic-token" not in json.dumps(answer)

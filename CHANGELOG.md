@@ -4,6 +4,18 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.77] — 2026-12-14
+
+### Paired agents: told the truth about your vault
+
+- A paired agent's request was told "PassBook is locked" while your vault stood open, so it never reached you.
+  PassBook's background service kept a second copy of its own state, in which no vault had ever been opened, and
+  the paired-agent requests read that copy. There is now one copy: a request comes to you on the request card
+  whenever your vault is open.
+- On a Mac with verified connections, the eye on a key said "encrypted and the vault is shut. Sign in" to someone
+  already signed in. It now says what happened: the vault is open, and this workspace does not hand values to
+  programs, the window's eye included.
+
 ## [1.10.76] — 2026-12-14
 
 ### Paired agents: a locked vault asks you to sign in, instead of failing

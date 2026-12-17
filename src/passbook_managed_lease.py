@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded owner-approved peer refreshes, using existing installation proofs.
+"""Revocable owner-approved peer refreshes, using existing installation proofs.
 
 Leases contain public identities, scopes and ciphertext fingerprints only.
 Transport locators describe a host; they never authorize an export or import.
@@ -37,9 +37,19 @@ def _fingerprint(value: Any) -> str:
     return "".join(text(value, limit=128, required=True).split()).replace("-", "").upper()
 
 
+def _active(row: Mapping[str, Any]) -> bool:
+    """A missing or malformed expiry never creates a permanent permission."""
+    if row.get("revokedAt") or "expiresMs" not in row:
+        return False
+    expires = row["expiresMs"]
+    if row.get("untilRevoked") is True:
+        return expires is None
+    return type(expires) is int and expires > now_ms()
+
+
 def _get(tx: Transaction, binding: Mapping[str, Any], lease_id: Any, direction: str) -> dict[str, Any]:
     row = tx.get("peer-lease", _id(binding, direction, text(lease_id, limit=64, required=True)))
-    if not row or row.get("revokedAt") or row["expiresMs"] <= now_ms():
+    if not row or not _active(row):
         raise ManagedError("This device permission expired or was revoked. Review the connection again.", "peer-lease-unavailable")
     return row
 
@@ -77,12 +87,15 @@ def _authorize(body, root, tx, binding, broker):
     if not secrets.compare_digest(_fingerprint(paired["fingerprint"]), _fingerprint(body.get("confirmFingerprint"))):
         raise ManagedError("The receiving device could not be verified.", "peer-verification-failed")
     own = link.describe_identity(root=root)
+    permanent = body.get("untilRevoked") is True
     lease_id = identifier()
     row = {"id": lease_id, "direction": "send", "installationId": binding["installationId"],
            "workspace": binding["workspace"], "keys": keys, "allowFutureKeys": body.get("allowFutureKeys") is True,
-           "expiresMs": now_ms() + LEASE_MS, "senderDid": own["did"], "senderFingerprint": own["fingerprint"],
+           "expiresMs": None if permanent else now_ms() + LEASE_MS, "senderDid": own["did"], "senderFingerprint": own["fingerprint"],
            "receiverDid": paired["did"], "receiverFingerprint": paired["fingerprint"],
            "receiverInstallationId": receiver_id, "receiverPublicKey": public}
+    if permanent:
+        row["untilRevoked"] = True
     row["recordId"] = _id(binding, "send", lease_id)
     tx.put("peer-lease", row["recordId"], row)
     return {"ok": True, "lease": _public(row)}
@@ -97,10 +110,13 @@ def _trust(body, root, tx, binding, broker):
     lease_id = text(incoming.get("id"), limit=64, required=True)
     keys = _names(incoming.get("keys"))
     expires = incoming.get("expiresMs")
+    permanent = incoming.get("untilRevoked") is True
+    if permanent != (body.get("untilRevoked") is True):
+        raise ManagedError("Confirm the same device permission duration on both devices.", "consent-required")
     if (incoming.get("receiverInstallationId") != binding["installationId"]
             or incoming.get("receiverDid") != own["did"]
             or _fingerprint(incoming.get("receiverFingerprint")) != _fingerprint(own["fingerprint"])
-            or isinstance(expires, bool) or not isinstance(expires, int) or not now_ms() < expires <= now_ms() + LEASE_MS):
+            or not _active(incoming) or (not permanent and expires > now_ms() + LEASE_MS)):
         raise ManagedError("This device permission does not match this receiver.", "peer-verification-failed")
     future = incoming.get("allowFutureKeys") is True
     if future and body.get("allowFutureKeys") is not True:
@@ -120,7 +136,7 @@ def _trust(body, root, tx, binding, broker):
         and row.get("senderDid") == sender_did and row.get("sourceWorkspace") == source_workspace
         and _fingerprint(row.get("senderFingerprint")) == _fingerprint(fingerprint)]
     versions = {}
-    for previous in sorted(previous_rows, key=lambda row: (row.get("lastImportedAt", 0), row["expiresMs"])):
+    for previous in sorted(previous_rows, key=lambda row: (row.get("lastImportedAt", 0), row["expiresMs"] or 0)):
         versions.update({key: value for key, value in previous.get("installedVersions", {}).items() if key in keys})
     current = _raw(root, binding["workspace"])
     for previous in previous_rows:
@@ -159,6 +175,8 @@ def _trust(body, root, tx, binding, broker):
            "senderFingerprint": fingerprint, "receiverDid": own["did"], "receiverFingerprint": own["fingerprint"],
            "receiverInstallationId": binding["installationId"], "transport": transport,
            "installedVersions": {key: value for key, value in versions.items() if key in keys}, "lastImportedAt": now_ms()}
+    if permanent:
+        row["untilRevoked"] = True
     row["recordId"] = _id(binding, "receive", lease_id)
     previous = tx.get("peer-lease", row["recordId"])
     if previous and previous.get("revokedAt"):
@@ -225,13 +243,13 @@ def acceptance(tx: Transaction, binding: Mapping[str, Any], lease_id: Any, issue
 
 
 def handle(action, body, root, tx, binding, broker):
-    fields = {"peer-authorize": {"password", "pairingToken", "confirmFingerprint", "receiverInstallationId", "receiverPublicKey", "keys", "allowFutureKeys"},
-              "peer-trust": {"password", "lease", "allowFutureKeys", "idempotencyKeys", "recoveryId", "transport"},
+    fields = {"peer-authorize": {"password", "untilRevoked", "pairingToken", "confirmFingerprint", "receiverInstallationId", "receiverPublicKey", "keys", "allowFutureKeys"},
+              "peer-trust": {"password", "untilRevoked", "lease", "allowFutureKeys", "idempotencyKeys", "recoveryId", "transport"},
               "peer-refresh": {"proof"}, "peer-leases": set(), "peer-revoke": {"leaseId"}}
     if action not in fields or set(body) - fields[action]:
         raise ManagedError("This device permission request is invalid.")
     if action == "peer-leases":
-        return {"ok": True, "leases": [{**_public(row), "active": not binding.get("paused") and not row.get("revokedAt") and row["expiresMs"] > now_ms()}
+        return {"ok": True, "leases": [{**_public(row), "active": not binding.get("paused") and _active(row)}
                 for row in tx.all("peer-lease") if row["installationId"] == binding["installationId"] and row["workspace"] == binding["workspace"]]}
     if action == "peer-revoke":
         for direction in ("send", "receive"):

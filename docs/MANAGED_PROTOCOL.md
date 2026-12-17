@@ -216,8 +216,11 @@ returning a safe completion receipt. An ordinary replay remains refused.
 Ongoing imports are separate from a one-time snapshot. `peer-authorize` requires
 the source password once and pins the source installation/workspace, receiving
 installation public key, receiving device DID/fingerprint, and approved names.
-The returned lease lasts **30 days**; it does not renew itself. Review the device
-permission again after expiry. An exact scope may contain up to 2,048 names;
+The default permission expires in **30 days**. For ongoing sync between trusted
+devices, both peer-authorize and peer-trust must explicitly set untilRevoked
+to true. The resulting permission includes untilRevoked=true and expiresMs=null.
+Existing permissions retain their original expiry. Either side can revoke access.
+Proofs, snapshots, key scope and local edit protections still apply. An exact scope may contain up to 2,048 names;
 individual transfer batches still contain at most 64. `allowFutureKeys: true`
 requires separate explicit consent on both the source and receiver.
 

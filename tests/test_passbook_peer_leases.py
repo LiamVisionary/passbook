@@ -31,7 +31,7 @@ def proof(receiver, lease, keys):
                 storage.signed_bytes("peer-refresh-proof", receiver.ident, at, nonce, raw)))}
 
 
-def enroll(owner, receiver, *, future=False, retry="enrollment:0", keys=None):
+def enroll(owner, receiver, *, future=False, permanent=False, retry="enrollment:0", keys=None):
     keys = keys or ["API_KEY"]
     initial = lend(owner, receiver, keys)
     receipt = receive(receiver, initial, idempotencyKey=retry)
@@ -39,10 +39,10 @@ def enroll(owner, receiver, *, future=False, retry="enrollment:0", keys=None):
     pair = call(receiver, "peer-pair")
     granted = call(owner, "peer-authorize", {"password": PASSWORD, "pairingToken": pair["token"],
                    "confirmFingerprint": pair["fingerprint"], "receiverInstallationId": pair["installationId"],
-                   "receiverPublicKey": pair["publicKey"], "keys": keys, "allowFutureKeys": future})
+                   "receiverPublicKey": pair["publicKey"], "keys": keys, "allowFutureKeys": future, "untilRevoked": permanent})
     assert granted["ok"], granted
     trusted = call(receiver, "peer-trust", {"password": PASSWORD, "lease": granted["lease"], "allowFutureKeys": future,
-                   "idempotencyKeys": [retry], "transport": {"kind": "hivemind-link", "peerId": "synthetic-host", "name": "Synthetic source"}})
+                   "untilRevoked": permanent, "idempotencyKeys": [retry], "transport": {"kind": "hivemind-link", "peerId": "synthetic-host", "name": "Synthetic source"}})
     assert trusted["ok"], trusted
     return granted["lease"]
 
@@ -235,3 +235,28 @@ def test_revoked_trust_retry_cannot_resurrect_or_replace_current_permission(devi
     assert call(receiver, "peer-trust", retry)["ok"]
     relevant = [row for row in call(receiver, "peer-leases")["leases"] if row["direction"] == "receive" and row["active"]]
     assert [row["id"] for row in relevant] == [renewed["id"]]
+
+
+def test_until_revoked_rotation_and_stop_after_a_year(devices, monkeypatch):
+    owner, receiver = devices
+    owner.add({"API_KEY": VALUE})
+    permission = enroll(owner, receiver, permanent=True)
+    assert permission["expiresMs"] is None
+    assert call(receiver, "peer-trust", {"password": PASSWORD, "lease": permission,
+                "idempotencyKeys": ["enrollment:0"]})["code"] == "consent-required"
+    later = storage.now_ms() + 365 * 86400000
+    monkeypatch.setattr(leases, "now_ms", lambda: later)
+    for device in devices:
+        assert call(device, "peer-leases")["leases"][0]["active"]
+    assert call(owner, "service-write", {"values": {"API_KEY": "synthetic-after-a-year", "OTHER": "private"}})["ok"]
+    assert refresh(owner, receiver, permission)["updated"] == ["API_KEY"]
+    assert receiver.values()["API_KEY"] == "synthetic-after-a-year"
+    assert call(owner, "peer-refresh", {"proof": proof(receiver, permission, ["OTHER"])})["code"] == "policy-denied"
+    assert call(owner, "peer-revoke", {"leaseId": permission["id"]})["ok"]
+    assert call(owner, "peer-refresh", {"proof": proof(receiver, permission, [])})["code"] == "peer-lease-unavailable"
+
+
+def test_missing_expiry_is_not_consent():
+    for row in ({}, {"expiresMs": None}, {"untilRevoked": True},
+                {"untilRevoked": True, "expiresMs": None, "revokedAt": 1}):
+        assert not leases._active(row)

@@ -139,7 +139,10 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
     signing = parameters.get("signing")
     # Operations requiring a one-time review carry the reason on the card.
     operation_risk = ""
-    if "connector" in parameters:
+    import passbook_base_rpc
+    if parameters.get("connector") == passbook_base_rpc.CONNECTOR:
+        params, operation, reason = passbook_base_rpc.review(body, keys, owner_window)
+    elif "connector" in parameters:
         from passbook_managed_http import WORKER_AUTH, WORKER_PUT, worker_target
         target = worker_target(destination)
         if (not owner_window or parameters != WORKER_PUT or not target
@@ -477,7 +480,13 @@ def execute(plan: Mapping[str, Any], root: Path) -> dict[str, Any]:
     # leave for the provider. If the ledger cannot be written, do not send.
     record(root, plan["binding"], "use", sorted(plan["values"]),
            request_id=plan["requestId"], agent_id=plan["agentId"])
-    result = proxy(plan["parameters"], plan["values"])
+    import passbook_base_rpc
+    if plan["parameters"].get("connector") == passbook_base_rpc.CONNECTOR:
+        if plan.get("table") != "authorize" or plan["binding"]["workspace"] != "main":
+            raise ManagedError("This operation needs the owner's signed review.")
+        result = passbook_base_rpc.sync(plan["parameters"], plan["values"], access.read_policy(root))
+    else:
+        result = proxy(plan["parameters"], plan["values"])
     table = plan.get("table", "request")
     authorization = table == "authorize"
     for retried in (False, True):

@@ -4524,7 +4524,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": True, "pid": os.getpid(), "spec_version": SPEC_VERSION,
                 "managed_integrations": 1, "web_links": 1, "capture": 1, "prompt_tickets": 1,
                 # `passbook use` is asked about on the request card (`review_operation`).
-                "operation_requests": 1,
+                "operation_requests": 1, "cloudflare_base_rpc": 1,
                 "version": _RUNNING_VERSION}
     if operation == "background_scan":
         try:

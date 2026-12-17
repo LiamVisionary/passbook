@@ -181,6 +181,7 @@ py-modules = [
     "passbook_managed_authorize",
     "passbook_managed_client",
     "passbook_managed_http",
+    "passbook_base_rpc",
     "passbook_managed_lease",
     "passbook_managed_peer",
     "passbook_managed_recovery",

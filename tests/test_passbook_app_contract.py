@@ -2200,12 +2200,12 @@ def test_one_time_approval_offers_touch_id_only_for_open_workspaces_and_keeps_pa
       const shown = container.innerHTML.includes("Approve once with Touch ID");
       const password = container.innerHTML.includes('id="authorize-password"');
       controls["#authorize-request"].onsubmit({preventDefault() {}});
-      return [shown, password, decision.touchId, decision.password === "", decision.operationDigest];
+      return [shown, password, decision.touchId, decision.password === "", decision.operationDigest, decision.background];
     }
     Promise.all([submit(true,true,false), submit(true,true,true), submit(true,false,false),
       submit(false,true,false), submit(true,undefined,false)]).then(rows => console.log(JSON.stringify(rows)));
     """)
-    assert result == [[True, False, True, True, "reviewed"]] + [[False, True, False, False, "reviewed"]] * 4
+    assert result == [[True, False, True, True, "reviewed", False]] + [[False, True, False, False, "reviewed", False]] * 4
 
 
 # Giving an agent access: app/ui/addagent.js over eight thin commands on `passbook agent`.

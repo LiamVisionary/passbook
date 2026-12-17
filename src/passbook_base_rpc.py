@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Owner-reviewed Base RPC rotation. Only PassBook handles the three secret values."""
+"""Owner-reviewed Base RPC rotation. Only PassBook handles credential values."""
 import hashlib
 import json
 import re
@@ -13,6 +13,7 @@ DESTINATION = "https://api.cloudflare.com/client/v4/accounts"
 BUNDLE = "BASE_KEYED_RPC_URLS"
 ACCOUNT = "CLOUDFLARE_ACCOUNT_ID"
 TOKEN = "CLOUDFLARE_API_TOKEN"
+STORE_TOKEN = "CLOUDFLARE_INFRA_ADMIN_API_KEY"
 KEYS = sorted([BUNDLE, ACCOUNT, TOKEN])
 MARKER = BUNDLE + "_SHA256"
 WORKERS = {
@@ -32,18 +33,24 @@ def selection(params):
     return ids
 
 
+def required_keys(ids):
+    return sorted([*KEYS, STORE_TOKEN]) if "gateway" in ids else KEYS
+
+
 def review(body, keys, owner_window):
     from passbook_managed_store import ManagedError
     try:
         ids = selection(body["parameters"])
     except ValueError:
         raise ManagedError("Invalid Base RPC Worker selection.") from None
-    if (not owner_window or keys != KEYS or body.get("destination") != DESTINATION
+    if (not owner_window or keys != required_keys(ids) or body.get("destination") != DESTINATION
             or body.get("account") != "HivemindOS" or body.get("operation") != "Sync Base RPC"):
         raise ManagedError("Base RPC needs the exact Cloudflare connection and owner review.")
     names = ", ".join(WORKERS[i] for i in ids)
+    storage = (" Use the infrastructure key only to create the gateway's versioned Base RPC secret and stage its Secrets Store binding if needed."
+               if "gateway" in ids else "")
     return ({**body["parameters"], "url": DESTINATION}, "Sync Base RPC for " + names,
-            "Check " + names + ". Stage and deploy only changed Base RPC bindings to 100% of traffic.")
+            "Check " + names + "." + storage + " Stage and deploy only changed Base RPC bindings to 100% of traffic.")
 
 
 class Refused(Exception):
@@ -52,6 +59,26 @@ class Refused(Exception):
 
 class Pending(Exception):
     pass
+
+
+class ProviderError(Refused):
+    """Expose only fixed operation names and bounded protocol numbers."""
+    def __init__(self, path, method, status, reply):
+        super().__init__("cloudflare")
+        step = {"PATCH": "stage", "POST": "promote"}.get(method)
+        if "/secrets_store/" in path:
+            step = "store-create" if method == "POST" else "store-list"
+        elif not step:
+            step = ("accounts" if not path else "traffic" if path.endswith("/deployments")
+                    else "latest" if path.endswith("/versions?per_page=1") else "version")
+        self.detail = {"step": step}
+        if type(status) is int and 100 <= status <= 599:
+            self.detail["status"] = status
+        errors = reply.get("errors") if isinstance(reply, dict) else None
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            code = errors[0].get("code")
+            if type(code) is int and 0 < code <= 9999999:
+                self.detail["number"] = code
 
 
 def _request(values, policy, deadline):
@@ -64,11 +91,16 @@ def _request(values, policy, deadline):
         if remaining <= 0:
             raise Refused("timeout")
         # Check each actual route too. A path or method restriction still holds inside a connector.
-        for key in [TOKEN] + ([ACCOUNT] if path else []) + ([BUNDLE] if method == "PATCH" else []):
+        store_write = method == "POST" and "/secrets_store/" in path
+        gateway_stage = method == "PATCH" and path.endswith(
+            "/workers/workers/" + WORKERS["gateway"] + "/versions/latest?deploy=false")
+        auth = STORE_TOKEN if store_write or gateway_stage else TOKEN
+        sends_bundle = store_write or (method == "PATCH" and not gateway_stage)
+        for key in [auth] + ([ACCOUNT] if path else []) + ([BUNDLE] if sends_bundle else []):
             if passbook_grant.destinations_for(key, policy) and not passbook_grant.host_allowed(
                     key, DESTINATION + path, policy, method=method)["allowed"]:
                 raise Refused("restricted-destination")
-        headers = {"Authorization": "Bearer " + values[TOKEN], "User-Agent": CLIENT}
+        headers = {"Authorization": "Bearer " + values[auth], "User-Agent": CLIENT}
         if body is not None:
             headers["Content-Type"] = ("application/merge-patch+json" if method == "PATCH"
                                        else "application/json")
@@ -76,15 +108,20 @@ def _request(values, policy, deadline):
                                          data=None if body is None else json.dumps(body).encode())
         try:
             with opener.open(request, timeout=min(remaining, 10)) as response:
+                status = getattr(response, "status", None)
                 reply = json.load(response)
         except urllib.error.HTTPError as exc:
-            if method == "GET" and exc.code == 404:
-                with exc:
-                    if any(e.get("code") == 10071 for e in json.load(exc).get("errors", [])):
-                        raise Pending from None
-            raise Refused("cloudflare") from None
+            with exc:
+                try:
+                    reply = json.loads(exc.read(65536))
+                except ValueError:
+                    reply = {}
+            error = ProviderError(path, method, exc.code, reply)
+            if method == "GET" and exc.code == 404 and error.detail.get("number") == 10071:
+                raise Pending from None
+            raise error from None
         if reply.get("success") is not True:
-            raise Refused("cloudflare")
+            raise ProviderError(path, method, status, reply)
         return reply["result"]
     return api
 
@@ -153,14 +190,52 @@ class Worker:
             raise Refused("switch-unverified")
 
 
+def desired_bindings(ident, before, bundle, digest):
+    if ident != "gateway":
+        return {BUNDLE: {"type": "secret_text", "text": bundle},
+                MARKER: {"type": "plain_text", "text": digest}}
+    # At 128 text bindings even the marker cannot fit. The immutable secret's
+    # name identifies the bundle. Old versions retain their original binding.
+    stores = {b.get("store_id") for b in before["resources"]["bindings"]
+              if b["type"] == "secrets_store_secret" and b.get("store_id")}
+    if len(stores) != 1 or not re.fullmatch("[0-9a-f]{32}", next(iter(stores))):
+        raise Refused("store-ambiguous")
+    return {BUNDLE: {"type": "secrets_store_secret", "store_id": stores.pop(),
+                     "secret_name": "PASSBOOK_BASE_RPC_" + digest}}
+
+
+def matches(version, desired):
+    actual = {b["name"]: b for b in version["resources"]["bindings"]}
+    return all(all(actual.get(name, {}).get(k) == v for k, v in fields.items()
+                   if not (k == "text" and fields["type"] == "secret_text"))
+               for name, fields in desired.items())
+
+
+def ensure_stored(api, account, binding, bundle):
+    # Never rotate a shared secret in place or delete an old version. A
+    # previous interrupted stage may already have created this exact entry.
+    path = "/" + account + "/secrets_store/stores/" + binding["store_id"] + "/secrets"
+    name = binding["secret_name"]
+    metadata = {"name": name, "scopes": ["workers"], "comment": "PassBook managed Base RPC for chat gateway"}
+    rows = [r for r in api(path + "?search=" + name) if r.get("name") == name]
+    if not rows:
+        rows = api(path, "POST", [{**metadata, "value": bundle}])
+        if isinstance(rows, dict):
+            rows = [rows]
+    if len(rows) != 1 or any(rows[0].get(k) != v for k, v in metadata.items()):
+        raise Refused("store-unverified")
+
+
 def sync(parameters, values, policy):
     completed = {}
+    ident = None
     try:
-        if parameters.get("url") != DESTINATION or sorted(values) != KEYS:
-            raise Refused("invalid-request")
         ids = selection({k: v for k, v in parameters.items() if k != "url"})
+        if parameters.get("url") != DESTINATION or sorted(values) != required_keys(ids):
+            raise Refused("invalid-request")
         account, bundle = values[ACCOUNT], values[BUNDLE]
-        if (not re.fullmatch("[a-f0-9]{32}", account) or not re.fullmatch("[!-~]+", values[TOKEN])
+        if (not re.fullmatch("[a-f0-9]{32}", account)
+                or any(not re.fullmatch("[!-~]+", values[k]) for k in (TOKEN, STORE_TOKEN) if k in values)
                 or not bundle.strip()):
             raise Refused("invalid-credentials")
         for item in re.split(r"[,\s]+", bundle.strip()):
@@ -173,29 +248,27 @@ def sync(parameters, values, policy):
         if chosen["id"] != account:
             raise Refused("account-mismatch")
         digest = hashlib.sha256(bundle.encode()).hexdigest()
-        patch = {"env": {BUNDLE: {"type": "secret_text", "text": bundle},
-                         MARKER: {"type": "plain_text", "text": digest}}}
-
-        def current(version):
-            bindings = version["resources"]["bindings"]
-            return (any(b["name"] == BUNDLE and b["type"] == "secret_text" for b in bindings)
-                    and any(b["name"] == MARKER and b["type"] == "plain_text"
-                            and b.get("text") == digest for b in bindings))
-
         changes = []
         for ident in ids:
             worker = Worker(api, account, WORKERS[ident])
             before = worker.version(worker.live())
-            if current(before):
+            desired = desired_bindings(ident, before, bundle, digest)
+            if matches(before, desired):
                 completed[ident] = "current"
             elif worker.latest() != before["id"]:
                 raise Refused("pending-upload")
             else:
-                changes.append((ident, worker, before))
-        for ident, worker, before in changes:
-            worker.rotate(before, patch, current)
+                changes.append((ident, worker, before, desired))
+        for ident, worker, before, desired in changes:
+            if desired[BUNDLE]["type"] == "secrets_store_secret":
+                ensure_stored(api, account, desired[BUNDLE], bundle)
+            worker.rotate(before, {"env": desired}, lambda v: matches(v, desired))
             completed[ident] = "updated"
         return {"ok": True, "workers": completed}
+    except ProviderError as exc:
+        if ident in WORKERS:
+            exc.detail["worker"] = ident
+        return {"ok": False, "code": "cloudflare", "workers": completed, "failure": exc.detail}
     except Refused as exc:
         code = str(exc)
     except Exception:

@@ -81,7 +81,11 @@ def open_link(url: str) -> bool:
     """Hand the link to the OS, which starts PassBook or brings it forward."""
     try:
         if sys.platform == "darwin":
-            return subprocess.run(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # An upgrade backup may still own passbook:// in Launch Services.
+            # Send sign-in and one-time reviews to the installed app together.
+            app = "/Applications/PassBook.app"
+            command = ["open", "-a", app, url] if os.path.isdir(app) else ["open", url]
+            return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   timeout=15).returncode == 0
         if os.name == "nt":
             os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606 — a passbook:// link, built above

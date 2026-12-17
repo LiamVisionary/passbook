@@ -174,7 +174,7 @@ window.createPassbookAuthorization = function ({ invoke, container, esc, repaint
       const others = (next.connected || []).length ? next.workspaces.filter((row) => !(next.connected || []).includes(row.id)) : [];
       choice = next.operation ? (next.workspace || "") : next.workspace || ((next.connected || []).length ? (others[0]?.id || "new")
         : next.workspaces.some((row) => row.id === "main" && !row.hasProfile) ? "main" : "new");
-      background = next.backgroundAvailable;
+      background = !next.operation && next.backgroundAvailable === true;
       repaint(); paint(true); container.querySelector("input")?.focus();
     } catch (caught) {
       // A failed lookup is not an authorization request. Preserve any current

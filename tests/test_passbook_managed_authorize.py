@@ -124,6 +124,7 @@ def test_codex_opens_owner_review_and_resumes_door_10_once(root, monkeypatch, ca
         seen.append(request_id)
         inspect = owner(host, "authorize-inspect", request_id)
         assert inspect["ok"] and inspect["request"]["name"] == "Codex"
+        assert inspect["backgroundAvailable"] is False
         assert inspect["operation"]["keys"] == [ADVENT_KEY]
         assert inspect["operation"]["operation"] == "POST Open Advent Door 10 · Camera & Buzz"
         assert inspect["operation"]["reason"] == request["parameters"]["body"]["door"]["line"]

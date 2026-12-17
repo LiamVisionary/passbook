@@ -316,7 +316,10 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
             workspaces = [item for item in _workspace_rows(root) if item["hasProfile"]]
             for item in workspaces:
                 item["unlocked"] = _open_key(root, item["id"], broker) is not None
+            # Older approval windows forward this field to a required native bool.
+            # A one-time operation never grants background access.
             return {"ok": True, "request": summary, "workspaces": workspaces,
+                    "backgroundAvailable": False,
                     "workspace": next((item["id"] for item in workspaces if item["id"] == "main"), None),
                     "operation": {key: operation[key] for key in ("keys", "operation", "destination", "reason")},
                     "operationDigest": _operation_digest(operation)}

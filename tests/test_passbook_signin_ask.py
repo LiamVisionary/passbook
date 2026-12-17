@@ -226,3 +226,17 @@ def test_vault_status_now_points_at_request_signin(machine, monkeypatch):
     monkeypatch.setattr(passbook_vault, "status", lambda **_: {"sealed": True, "detail": "sealed"})
     payload = _call("vault_status", {})
     assert payload["unlocked"] is False and "request_signin" in payload["advice"]
+
+
+def test_mac_opens_installed_passbook_even_if_backup_claims_scheme(monkeypatch):
+    import passbook_signin_ask as ask
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(ask.sys, "platform", "darwin")
+    monkeypatch.setattr(ask.subprocess, "run", lambda args, **kw: calls.append(args) or SimpleNamespace(returncode=0))
+    target = "/Applications/PassBook.app"
+    for installed in (True, False):
+        monkeypatch.setattr(ask.os.path, "isdir", lambda path: installed and path == target)
+        for link in ("passbook://authorize?requestId=example", "passbook://signin?by=example"):
+            assert ask.open_link(link)
+            assert calls.pop() == (["open", "-a", target, link] if installed else ["open", link])

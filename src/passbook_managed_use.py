@@ -135,9 +135,10 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
     params = {"url": destination, "method": method, "headers": headers}
     if "body" in parameters:
         params["body"] = parameters["body"]
+    from passbook_managed_http import LAB_SIGNING, lab_payload
     signing = parameters.get("signing")
-    # An Advent call that changes or deletes what the Hive community sees is asked about every time (`_covering_grant`).
-    advent_risk = ""
+    # Operations requiring a one-time review carry the reason on the card.
+    operation_risk = ""
     if "connector" in parameters:
         from passbook_managed_http import WORKER_AUTH, WORKER_PUT, worker_target
         target = worker_target(destination)
@@ -149,10 +150,22 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
         operation = f"Install {target[1]} on {target[0]}"
         reason = ("Deploy this secret immediately on Cloudflare. Agent #547 may launch on Base "
                   "after its next successful check. A confirmed launch cannot be undone.")
+    elif signing == LAB_SIGNING:
+        params["signing"] = signing
+        message = lab_payload(params, keys)
+        if not owner_window or message is None:
+            raise ManagedError("Use a local request with the exact Evidence Lab commit text.")
+        digest = hashlib.sha256(message).hexdigest()
+        paths = [line.split(" ")[0] for line in params["body"].split("\n")[2:]]
+        operation = "Sign a bee-self-test commit locally"
+        reason = f"SHA-256 {digest}. {len(paths)} file(s): " + ", ".join(paths)[:260]
+        operation_risk = "A signature approves this exact change."
     elif signing is not None:
         from passbook_managed_http import ADVENT_DESTINATION, ADVENT_KEY
         payload = params.get("body")
-        if (signing != "hiveverse-advent" or destination != ADVENT_DESTINATION
+        if signing != "hiveverse-advent":
+            raise ManagedError("PassBook does not support that signing method. No key was used.")
+        if (destination != ADVENT_DESTINATION
                 or keys != [ADVENT_KEY] or method != "POST" or headers
                 or not isinstance(payload, dict) or payload.get("do") not in ADVENT_CALLS
                 or len(canonical(payload).encode()) > 1900
@@ -173,7 +186,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
             if set(payload) != {"do", "day"} or type(day) is not int or not 1 <= day <= 24:
                 raise ManagedError("Choose the Advent door.")
             operation, reason = (part.format(day=day) for part in ADVENT_DOOR_CALLS[verb])
-            advent_risk = f"It changes what the Hive community sees for Advent Door {day}."
+            operation_risk = f"It changes what the Hive community sees for Advent Door {day}."
         else:
             if set(payload) != {"do"} and verb != "show":
                 raise ManagedError("This signing operation does not match the Advent connection.")
@@ -217,7 +230,7 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
     # the plain reason, shown with the request, and only a once grant answers it (`_covering_grant`,
     # passbook_integrations `_challenge`). Set only when there is one, so every other request is the same
     # record it always was (a `passbook use` request in flight compares its whole operation).
-    risky = grant_tools.risky_endpoint(method, destination) or advent_risk
+    risky = grant_tools.risky_endpoint(method, destination) or operation_risk
     return {**permission, "installationId": binding["installationId"], "parameters": params,
             "taskId": task, "idempotencyKey": idem, "fingerprint": fingerprint, "digest": digest,
             "agentName": text(body.get("agentName") or agent, limit=100),

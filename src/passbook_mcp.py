@@ -71,6 +71,16 @@ def _managed_client():
         return None
 
 
+def _local_use(arguments, _state):
+    """Use the same signed request and owner card as passbook use. Never inject keys into an agent."""
+    import passbook_managed_cli
+    operation = dict(arguments)
+    wait = max(1, min(180, int(operation.pop("waitSeconds", 180))))
+    if len(json.dumps(operation, allow_nan=False).encode()) > 48_000:
+        return {"ok": False, "error": "The key operation is too large."}
+    return passbook_managed_cli.authorize_use(operation, wait)
+
+
 def _managed_store(state):
     return (Path(state.get("root") or passbook.root()) / "passbook-managed.json").exists()
 
@@ -1123,7 +1133,13 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
         client = _managed_client()
         if client or _managed_store(state):
             safe = [tool for tool in TOOLS if tool["name"] not in {"get_credential", "get_oauth_token", "run_with_credentials", "proxy_request"}]
-            return _result(request_id, {"tools": safe + (client.TOOLS if client else [])})
+            if client:
+                return _result(request_id, {"tools": safe + client.TOOLS})
+            from passbook_managed_client import TOOLS as managed_tools
+            local = dict(next(tool for tool in managed_tools if tool["name"] == "credential_use"))
+            local["description"] = ("Ask the owner in PassBook to use named keys for this exact operation. "
+                                    "Enter an HTTPS request or supported local signature. Never request key values.")
+            return _result(request_id, {"tools": safe + [local]})
         return _result(request_id, {"tools": TOOLS})
 
     if method == "tools/call":
@@ -1133,6 +1149,8 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
             return _result(request_id, _content({"ok": False, "code": "managed-connection-required",
                 "error": "Use credential_use through your connected host app. This workspace does not give credentials to agent processes."}))
         handler = ({"credential_use": client.use, "credential_status": client.status}.get(name) if client else None) or HANDLERS.get(name)
+        if not client and name == "credential_use" and _managed_store(state):
+            handler = _local_use
         if handler is None:
             return _error(request_id, -32602, f"no such tool: {name}")
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}

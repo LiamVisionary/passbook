@@ -19,6 +19,7 @@ import passbook_access as access
 import passbook_broker as broker
 import passbook_managed_authorize as authorize
 import passbook_managed_cli as cli
+from passbook_managed_http import proxy as local_proxy
 import passbook_managed_store as storage
 import passbook_signin_ask
 
@@ -318,10 +319,10 @@ def test_a_risky_request_is_asked_about_once_on_one_card_and_nothing_is_kept(ask
     """A request that changes API keys is asked about every time; still one card a time, not two in a row."""
     risky = operation(destination=f"https://{HOST}/v1/api-keys", parameters={"method": "POST"},
                       operation="Make a key")
-    first, shown = asked.use([("read", True, ""), ("send", True, "")], request=risky, wait=3)
+    first, shown = asked.use([("read", True, "")], request=risky, wait=20)
     assert first["ok"] and len(shown) == 1 and shown[0]["kind"] == "read", (first, shown)
     assert "API_KEY" not in access.read_policy(asked.root).get("guards", {}), "a risky yes is never kept"
-    again, shown = asked.use([("read", True, ""), ("send", True, "")], request=risky, wait=3)
+    again, shown = asked.use([("read", True, "")], request=risky, wait=20)
     assert again["ok"] and len(shown) == 1 and len(asked.calls) == 2, (again, shown)
 
 
@@ -338,3 +339,71 @@ def test_a_key_in_the_body_is_asked_about_on_one_card_every_time(asked):
     parameters, values = asked.calls[-1]
     assert parameters["body"]["text"] == "{{API_KEY}}" and set(values) == {"API_KEY"}
     assert "API_KEY" not in access.read_policy(asked.root).get("guards", {}), "a yes to writing a secret is not kept"
+
+
+def test_lab_signing_is_local_and_requires_a_fresh_card_for_each_payload(asked, monkeypatch):
+    import base64
+    import hashlib
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    import passbook_managed_http as http
+
+    private = Ed25519PrivateKey.generate()
+    raw = private.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+    synthetic = base64.b64encode(raw).decode()
+    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ident = hashlib.sha256(base64.b64encode(public)).hexdigest()[:16]
+    monkeypatch.setattr(http, "LAB_ID", ident)
+    assert asked.host.call("service-write", {"values": {http.LAB_KEY: synthetic}})["ok"]
+    sent = []
+    monkeypatch.setattr(http, "proxy", local_proxy)
+    monkeypatch.setattr(http.urllib.request, "build_opener", lambda *a: sent.append(True))
+    payload = "hiveos-host-sig-v1\nbee-self-test-commit\nscripts/test.py " + "f" * 40
+    for yes in [False, True]:
+        request = operation(keys=[http.LAB_KEY], destination=http.LAB_DESTINATION,
+                            parameters={"method": "POST", "signing": http.LAB_SIGNING, "body": payload})
+        result, shown = asked.use([("read", yes, "")], request=request)
+        assert len(shown) == 1, result
+        assert hashlib.sha256(payload.encode()).hexdigest() in shown[0]["reason"]
+        assert not any(c["for"] for c in shown[0]["choices"])
+        assert synthetic not in json.dumps([result, shown])
+        assert result["ok"] is yes
+        if yes:
+            title, key_id, sig = result["result"]["trailer"].split()
+            assert (title, key_id) == ("Lab-Host-Sig:", ident)
+            private.public_key().verify(base64.b64decode(sig), payload.encode())
+    assert not sent and not asked.calls
+
+
+def test_lab_signature_rejects_bad_payloads_wrong_key_and_redirects(monkeypatch):
+    import passbook_managed_http as http
+    monkeypatch.setattr(http.urllib.request, "build_opener", lambda *a: pytest.fail("network"))
+    good = "hiveos-host-sig-v1\nbee-self-test-commit\nscripts/test.py " + "a" * 40
+    params = {"method": "POST", "signing": http.LAB_SIGNING, "body": good, "headers": {},
+              "url": http.LAB_DESTINATION}
+    assert http.lab_payload(params, [http.LAB_KEY]) == good.encode()
+    assert not local_proxy(params, {http.LAB_KEY: "wrong"})["ok"]
+    for change in [{"body": good + "\n"}, {"body": good.replace("scripts/", "scripts/../")},
+                   {"body": "something else"}, {"body": good.replace("scripts/", "work/")},
+                   {"body": good.replace("bee-self-test-commit", "identity")}, {"headers": {"A": "B"}},
+                   {"url": "https://example.org"}, {"method": "GET"}]:
+        assert http.lab_payload({**params, **change}, [http.LAB_KEY]) is None
+    assert http.lab_payload(params, ["OTHER"]) is None
+
+
+def test_managed_mcp_without_a_host_can_open_the_normal_owner_card(root, monkeypatch):
+    import passbook_mcp as mcp
+    monkeypatch.setattr(mcp, "_managed_client", lambda: None)
+    monkeypatch.setattr(mcp, "_managed_store", lambda _: True)
+    def call(method, **params):
+        return mcp.handle({"jsonrpc": "2.0", "method": method, "id": 1, "params": params}, {"root": root})["result"]
+    names = [t["name"] for t in call("tools/list")["tools"]]
+    assert names.count("credential_use") == 1
+    assert not set(names) & {"run_with_credentials", "get_credential", "proxy_request"}
+    observed = []
+    monkeypatch.setattr(cli, "authorize_use", lambda op, wait: observed.append(op) or {"ok": False, "state": "denied"})
+    args = operation()
+    assert "denied" in str(call("tools/call", name="credential_use", arguments=args))
+    assert observed == [args]

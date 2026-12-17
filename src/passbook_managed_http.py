@@ -2,6 +2,7 @@
 """Bound HTTPS operations. Never follow redirects carrying authentication."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -15,6 +16,52 @@ import urllib.request
 from typing import Any, Mapping
 
 import passbook_grant
+
+LAB_DESTINATION = "https://github.com/HivemindOS-Agents/bee-self-test"
+LAB_SIGNING = "bee-self-test-commit"
+LAB_KEY = "AUDIT_SIGNING_KEY"
+LAB_ID = "a74a5deda85b995e"
+
+
+def lab_payload(params: Mapping[str, Any], keys) -> bytes | None:
+    """Only the public host commit protocol. No outbound call, arbitrary data or other key."""
+    body = params.get("body")
+    if (set(keys) != {LAB_KEY} or not isinstance(body, str) or len(body) > 16000
+            or params != {"method": "POST", "url": LAB_DESTINATION, "headers": {},
+                          "signing": LAB_SIGNING, "body": body}):
+        return None
+    head, kind, *rows = body.split("\n") + [] if "\n" in body else ["", ""]
+    if head != "hiveos-host-sig-v1" or kind != LAB_SIGNING or not rows or rows != sorted(set(rows)):
+        return None
+    seen = set()
+    for row in rows:
+        path, _, blob = row.partition(" ")
+        if (not re.fullmatch(r"(?:(?:scripts|\.github)/[\w./-]+|lift/[\w.-]+/(?:tasks\.json|held-out\.json|held-out/[\w./-]+))", path, re.ASCII)
+                or set(path.split("/")) & {"", ".", ".."} or path in seen
+                or not re.fullmatch(r"[0-9a-f]{40}|-", blob)):
+            return None
+        seen.add(path)
+    return body.encode("ascii")
+
+
+def _lab_sign(parameters, values):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    message = lab_payload(parameters, values)
+    if message is None:
+        return {"ok": False, "error": "Invalid Evidence Lab commit."}
+    try:
+        key = serialization.load_der_private_key(base64.b64decode(values[LAB_KEY].strip(), validate=True), None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise ValueError()
+        public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        if hashlib.sha256(base64.b64encode(public)).hexdigest()[:16] != LAB_ID:
+            raise ValueError()
+        signature = base64.b64encode(key.sign(message)).decode("ascii")
+    except Exception:
+        return {"ok": False, "error": "The key does not match the published Evidence Lab signer."}
+    return {"ok": True, "trailer": f"Lab-Host-Sig: {LAB_ID} {signature}"}
+
 
 ADVENT_DESTINATION = "https://hivemindos-hiveverse.hivemindos.workers.dev/advent/ops"
 ADVENT_KEY = "HIVEMINDOS_TIP_BOT_TOKEN"
@@ -62,6 +109,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str, Any]:
+    if parameters.get("signing") == LAB_SIGNING:
+        return _lab_sign(parameters, values)
     url = str(parameters["url"])
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:

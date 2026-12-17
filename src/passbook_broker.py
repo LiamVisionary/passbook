@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -2844,7 +2845,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  chat: Mapping[str, Any] | None = None,
                  agent: str = "", waiting=None, account: str = "",
                  face: Mapping[str, str] | None = None,
-                 command_sha: str = "", operation: bool = False,
+                 command_sha: str = "", operation: bool = False, exact_action: str = "",
                  once_only: bool = False,
                  also_send: dict[str, Any] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
@@ -2866,6 +2867,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
             continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
+        if exact_action and verdict["outcome"] == "grant":
+            verdict = {"outcome": "ask"}
         if operation and verdict["outcome"] == "grant" and not verdict.get("session"):
             covered = access.session_covers(app, key, root=root, workspace=workspace, agent=agent)
             verdict = verdict if covered else {"outcome": "ask"}
@@ -2876,7 +2879,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
         else:
             asked.append(key)
     if asked:
-        by = _spend_late_pass(app, agent, asked, workspace, project)
+        by = _spend_late_pass(app, agent, asked, workspace, project, command=exact_action)
         if by:
             _record("approve", asked, app=app, granted=True,
                     reason=f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})"[:200],
@@ -2913,7 +2916,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     if asked:
         request_id, event = _queue(app, asked, reason, workspace=workspace, project=project,
                                    root=root, caller=caller, agent=agent, account=account, face=face,
-                                   once_only=once_only, operation=operation, also_send=also_send)
+                                   once_only=once_only, operation=operation, also_send=also_send, command=exact_action)
         _record("ask", asked, app=app, granted=False, reason=reason or "waiting on approval",
                 workspace=workspace, root=root)
         if waiting is not None:
@@ -3616,13 +3619,21 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
                                         project="")["outcome"] == "refuse"]
         allowed: list[str] = []
         method = str((operation.get("parameters") or {}).get("method") or "GET").upper()
-        also_send = _send_question(keys, url, method, policy)
+        from passbook_managed_http import LAB_SIGNING
+        local_sign = (operation.get("parameters") or {}).get("signing") == LAB_SIGNING
+        action = ""
+        if local_sign:
+            # Bind a late answer or a joined request to exactly these bytes.
+            action = "Evidence Lab SHA-256 " + hashlib.sha256(operation["parameters"]["body"].encode()).hexdigest()
+            reason = f"Sign bee-self-test locally. {said}"[:400]
+        also_send = None if local_sign else _send_question(keys, url, method, policy)
         if not refused:
             allowed, refused = _decide_many(keys, app=app, policy=policy, root=root, workspace=workspace,
                                             project="", reason=reason, caller=caller, agent=agent,
-                                            operation=True, once_only=not agent, also_send=also_send)
+                                            operation=True, once_only=local_sign or not agent,
+                                            exact_action=action, also_send=also_send)
         once: set[str] = set()
-        if not refused:
+        if not refused and not local_sign:
             answered = (also_send or {}).get("keys", []) if (also_send or {}).get("answered") else []
             allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                              project="", root=root, caller=caller, agent=agent,

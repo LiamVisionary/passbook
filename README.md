@@ -63,6 +63,10 @@ workspace connections, agent approvals, and credential-use tools. See the
 [remaining acceptance criteria](docs/MANAGED_INTEGRATIONS.md). Host applications
 must integrate this protocol to provide their setup and approval experience.
 
+A local MCP agent in a managed workspace can use `credential_use` without a separate host connection. PassBook shows the request on the normal approval card. An agent connected through a host keeps that host’s approval path. Explicit restrictions still apply. Neither path hands a key to the agent.
+
+For local Evidence Lab signatures, choose the `bee-self-test-commit` signing operation with the exact staged commit text. Check the file names and SHA-256 fingerprint before approving. Each approval signs one payload locally. No network request is made for signing.
+
 ---
 
 ## Install

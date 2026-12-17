@@ -4,6 +4,11 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Requests from local agents
+
+- A local agent using MCP can now send a request to PassBook even when it has no host app connection. You see the usual notification and approval choices. Existing restrictions still apply.
+- Evidence Lab can request a local signature for a bee-self-test change. Each approval shows the fingerprint and paths, covers one change and returns only its public signature. The private key stays in PassBook.
+
 ## [1.10.79] — 2026-12-14
 
 ### A key can go in a request's body, asked about on the request card

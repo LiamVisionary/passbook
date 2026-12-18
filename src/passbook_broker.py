@@ -499,13 +499,15 @@ def _settle_covered(grant: Mapping[str, Any] | None, *, root: Path | None, only:
     settled = {"granted": 0, "narrowed": 0, "cleared": 0}
     home = str(store_root(root))
     with _PENDING_LOCK:
-        # A guarded key's command question is about the command, so only a grant that names that command
-        # answers it: a grant to use the key elsewhere is not a yes to this command.
+        # A guarded key's command question: an agent's span answers it in any command (`_guard_commands`), and
+        # `decide_key` below checks the span is that agent's. A program that only names itself is answered by
+        # a grant that names the command.
         open_now = [dict(item) for item in _PENDING.values()
                     if item.get("kind") == "read" and not item.get("decision") and item.get("_root") == home
                     and (not only or item["id"] == only)
                     and (not item.get("command")
-                         or (grant and item["command"] in (grant.get("commands") or [])))]
+                         or (grant and (item["command"] in (grant.get("commands") or [])
+                                        or (grant.get("agent") and item.get("agent")))))]
     if not open_now:
         return settled
     grant = grant or {}
@@ -522,6 +524,13 @@ def _settle_covered(grant: Mapping[str, Any] | None, *, root: Path | None, only:
             # Covered by a grant the owner gave (`session`), not by a rule: a rule is not an answer to this.
             needs = [key for key, verdict in verdicts.items()
                      if verdict["outcome"] != "grant" or not verdict.get("session")]
+            if seen.get("command"):
+                # A guarded key's command question, answered as `_guard_commands` answers it.
+                needs = [key for key in seen["keys"]
+                         if not access.command_session_covers(seen["app"], key, seen["command"], root=root,
+                                                              workspace=seen["workspace"], agent=seen.get("agent") or "")
+                         and not (seen.get("agent") and access.session_covers(
+                             seen["app"], key, root=root, workspace=seen["workspace"], agent=seen["agent"]))]
             with _PENDING_LOCK:
                 item = _PENDING.get(seen["id"])
                 if item is None or item["decision"] or item["keys"] != seen["keys"]:
@@ -712,6 +721,11 @@ def _queue(app: str, keys: list[str], reason: str,
             "kind": kind,
             # The identity the service established for the request and its display name.
             "agent": agent, "asker": access.agent_label(agent) if agent else app,
+            # Who signed the agent that asked, when its signature was checked: the card says so, so a borrowed
+            # name ("Claude Code (not verified)") is the exception that stands out. Liam, 2026-12-18: "We need
+            # to try to find a way to verify apps properly so that we have a much better sense of like what we
+            # should allow or what we should not allow."
+            "signed_by": _signer_of(agent, caller),
             **({"scan_purpose": access.SCAN_PURPOSE} if agent == access.SCAN_AGENT else {}),
             # The account the agent says it is signed in to (its word), and what the
             # system reports about the asking process: its folder, the app it runs
@@ -1162,10 +1176,12 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             duration=remember, keys=item["keys"], app=item["app"], agent=item.get("agent") or "",
             reason=f"approved: {item['reason']}"[:200], approved_by=approved_by,
             workspace=item["workspace"], root=Path(item["_root"]),
-            commands=[item["command"]] if item.get("command") else ())
+            # An agent's span is for the agent and these keys, whatever command it runs next (`_guard_commands`).
+            # A program that only names itself is held to the command it was allowed.
+            commands=[item["command"]] if item.get("command") and not item.get("agent") else ())
         _record("unlock", item["keys"], app=item["app"], granted=True,
                 reason=f"{item.get('asker') or item['app']} may use these "
-                       + (f"in `{str(item['command'])[:80]}` " if item.get("command") else "")
+                       + (f"in `{str(item['command'])[:80]}` " if item.get("command") and not item.get("agent") else "")
                        + f"{access.describe_grant(unlock['duration_seconds'])} (answered by {approved_by})"[:200],
                 workspace=item["workspace"], root=Path(item["_root"]))
         settled = _settle_covered(unlock, root=Path(item["_root"]))
@@ -1239,8 +1255,12 @@ def _guard_commands(allowed: list[str], refused: list, command: Sequence[str], p
                     waiting: Callable[[list[str]], Any] | None = None) -> list[str]:
     """The second bound on a run: a guarded key goes only into a command its owner has allowed.
 
-    Allowed means its guard names the command, or the owner said yes to the key in this exact command
-    for a span that is still open. Otherwise the owner is asked, on PassBook's own key card: the same
+    Allowed means its guard names the command, or the owner gave this agent a span for the key that is still
+    open, or (for a program that only names itself) said yes to the key in this exact command for a span that is
+    still open. Liam, 2026-12-18, after a "1 week" for the Cloudflare keys asked again at the next command:
+    "It's about the key ... Claude Code now has 1 week where it doesn't have to bother me about my Cloudflare
+    tokens." The key still never comes back as a value, and its output is still scrubbed. Otherwise the owner
+    is asked, on PassBook's own key card: the same
     card as any key, with Allow once, an hour, a day, and the longer spans behind Touch ID or a passkey,
     and the command written on it. Liam, 2026-12-11, after a guarded Cloudflare key was withheld from a
     script with nobody asked: "u cant just prompt my passbook asking me to approve like all the other
@@ -1259,7 +1279,8 @@ def _guard_commands(allowed: list[str], refused: list, command: Sequence[str], p
             keeping.append(key)
         elif verdict.get("askable"):
             line = str(verdict.get("line") or "")
-            if access.command_session_covers(app, key, line, root=root, workspace=workspace, agent=agent):
+            if (access.command_session_covers(app, key, line, root=root, workspace=workspace, agent=agent)
+                    or (agent and access.session_covers(app, key, root=root, workspace=workspace, agent=agent))):
                 keeping.append(key)
             else:
                 unbound.append(key)
@@ -2498,12 +2519,66 @@ def _resolve_values(keys: Iterable[str], *, workspace: str = "", root: Path | No
 _MANAGED_OWNER_REFUSAL = "This key's owning workspace requires a verified connection."
 
 
+def _started_by(caller: Mapping[str, Any] | None, requirement: str) -> bool:
+    """Whether a process the system vouches for as `requirement` is above this caller. False wherever signatures
+    cannot be asked about. Asked of the running processes, never of anything the caller says about itself."""
+    pid = int((caller or {}).get("pid") or 0)
+    if not pid:
+        return False
+    try:
+        import passbook_lineage
+        import passbook_peer
+    except ImportError:
+        return False
+    if passbook_peer.satisfies(os.getpid(), passbook_peer.PASSBOOK_APP) is None:
+        return False
+    parents = passbook_lineage.table()
+    return any(passbook_peer.satisfies(process, requirement) is True
+               for process in passbook_lineage.chain(pid, parents)[1:])
+
+
+def _linked_owner(caller: Mapping[str, Any] | None, workspace: str, root: Path | None) -> str:
+    """Which of the owner's own signed apps this caller runs under, when that app needs no card: "" for none.
+
+    * **PassBook** itself: its own Balances read, for one. The bundled interpreter's signature is not enough,
+      since an agent can run that interpreter with any script; the native app is, as it starts only its own
+      fixed commands and runs no agents. Liam, 2026-12-18, of Balances asking him for 46 keys: "That looks
+      like a hacker could be asking for that."
+    * **HivemindOS**, while this workspace is connected to it: the owner linked that app once, and it already
+      reads these keys through the connection. What the signed app starts on its own is that app. The agents
+      it runs are named (`PASSBOOK_AGENT`, its passbook-agent-face.ts) and are asked like any agent. Liam,
+      2026-12-18: Hive infra "should be more like linked, same way kind of like how linked devices and linked
+      agents works".
+    """
+    try:
+        import passbook_peer
+    except ImportError:
+        return ""
+    if _started_by(caller, passbook_peer.PASSBOOK_APP):
+        return "PassBook"
+    if not _started_by(caller, passbook_peer.HIVEMINDOS_APP):
+        return ""
+    try:
+        import passbook_integrations
+        store = passbook_integrations.Store(store_root(root))
+        if not store.path.exists():
+            return ""
+        with store.transaction() as tx:
+            connected = any(row.get("app") == "hivemindos" and not row.get("paused") for row in tx.all("binding"))
+    except Exception:  # noqa: BLE001 - no record of a connection is no connection
+        return ""
+    return "HivemindOS" if connected else ""
+
+
 def _owner_only(verdict: Mapping[str, Any], app: str, key: str, *, root: Path | None,
-                workspace: str, agent: str) -> Mapping[str, Any]:
+                workspace: str, agent: str, caller: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """A key only its owner's own answer lets through: a `passbook use` operation, or a key of a store connected to
     an app. A rule written for commands ("always") is not that answer; a span the owner picked on the request card
-    (`access.session_covers`) is. A refusal the owner set stays a refusal."""
+    (`access.session_covers`) is. A refusal the owner set stays a refusal. The owner's own signed apps, PassBook
+    and a connected HivemindOS, are not asked (`_linked_owner`); an agent is, wherever it runs."""
     if verdict["outcome"] != "grant" or verdict.get("session"):
+        return verdict
+    if not agent and _linked_owner(caller, workspace, root):
         return verdict
     covered = access.session_covers(app, key, root=root, workspace=workspace, agent=agent)
     return verdict if covered else {"outcome": "ask"}
@@ -2926,6 +3001,10 @@ def _chat_answer(chat: Mapping[str, Any], *, app: str, asked: list[str], workspa
     return "approve"
 
 
+# Why a key a run did not name was left out of it (`_decide_many`, named=False). The command line reads it as that.
+UNNAMED_WHY = "it needs its owner's yes, and this run named no keys"
+
+
 def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  root: Path | None, workspace: str, project: str,
                  reason: str, caller: Mapping[str, Any] | None = None,
@@ -2934,7 +3013,8 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
                  face: Mapping[str, str] | None = None,
                  command_sha: str = "", operation: bool = False, exact_action: str = "",
                  once_only: bool = False,
-                 also_send: dict[str, Any] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+                 also_send: dict[str, Any] | None = None,
+                 named: bool = True) -> tuple[list[str], list[tuple[str, str]]]:
     """Run every key past the same decision point `request` uses.
 
     Shared so that spawning cannot become a way around a bound that a plain read
@@ -2948,6 +3028,11 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
 
     A key of a store connected to an app is held to the same answer here (`_owner_only`): it used to be refused
     outright, before its owner was ever asked (Liam, 2026-12-14 and 2026-12-18: a built-in refusal is to be an ask).
+
+    A run that names no keys (`named=False`, `passbook run` without `--only`) asks for nothing it would have to ask
+    about. It gets what needs no answer, and the rest is left out with `UNNAMED_WHY`, which tells it to ask for
+    them by name. The card for "everything" listed every key in the store, 659 of them for the collector, and
+    nobody can answer that card well. Liam, 2026-12-18: hive-env-run "is also asking me for all of my keys".
     """
     connected = set() if operation else _managed_owned_names(workspace, root)
     allowed, refused, asked = [], [], []
@@ -2957,13 +3042,16 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
         if exact_action and verdict["outcome"] == "grant":
             verdict = {"outcome": "ask"}
         if operation or key in connected:
-            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent)
+            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent, caller=caller)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
             refused.append((key, verdict["why"]))
         else:
             asked.append(key)
+    if asked and not named:
+        refused.extend((key, UNNAMED_WHY) for key in asked)
+        asked = []
     if asked:
         by = _spend_late_pass(app, agent, asked, workspace, project, command=exact_action)
         if by:
@@ -3106,6 +3194,21 @@ def _schedule_scan(payload: Mapping[str, Any], root: Path | None) -> dict[str, A
         if slot not in _SCAN_CHILDREN:
             _SCAN_CHILDREN[slot] = passbook_stale.launch_background(env, target, cwd=target)
     return {"ok": True}
+
+
+# Who publishes each agent PassBook checks by signature (passbook_peer.AGENT_SIGNERS), in words for a card.
+_AGENT_PUBLISHERS = {"claude-code": "Anthropic", "codex": "OpenAI"}
+
+
+def _signer_of(agent: str, caller: Mapping[str, Any] | None) -> str:
+    """Who signed `agent`, when the caller runs under that signed agent: "" when that was not checked or is not so."""
+    publisher = _AGENT_PUBLISHERS.get(access.agent_name(agent), "")
+    if not publisher:
+        return ""
+    try:
+        return publisher if _signed_agent_of(int((caller or {}).get("pid") or 0)) == access.agent_name(agent) else ""
+    except Exception:  # noqa: BLE001 - a check that cannot be made vouches for nothing
+        return ""
 
 
 def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -3321,7 +3424,7 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
         if key in connected:
-            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent)
+            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent, caller=caller)
         if verdict["outcome"] == "ask":
             asked.append(key)
     if not asked:
@@ -3534,7 +3637,7 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
             workspace=workspace, project=project, reason=reason, caller=caller,
             chat=payload.get("chat") if isinstance(payload.get("chat"), Mapping) else None,
             agent=_agent_of(payload), account=_account_of(payload), face=_face_of(payload),
-            command_sha=command_sha(command))
+            command_sha=command_sha(command), named=payload.get("named") is not False)
     except _NeedsAnswer as needed:
         return _card_answer(needed.card)
 
@@ -4076,6 +4179,7 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
         chat={"ticket": chat.get("ticket"), "session": chat.get("session"), "answer": chat.get("answer"),
               "remember": "", "command_sha": chat.get("command_sha")}
         if chat and (chat.get("ticket") or chat.get("session")) else None,
+        named=payload.get("named") is not False,
         # A run that has gone quiet reads as a hung command. Say what it is waiting
         # for, on stderr, so a person sees it and an agent can tell its owner.
         waiting=lambda keys: send({"t": "err", "d": (
@@ -4878,7 +4982,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=asking_workspace, project=asking_project, agent=agent)
         if key in connected:
-            verdict = _owner_only(verdict, app, key, root=root, workspace=asking_workspace, agent=agent)
+            verdict = _owner_only(verdict, app, key, root=root, workspace=asking_workspace, agent=agent, caller=caller)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
@@ -5539,8 +5643,11 @@ def chat_offer(keys: Iterable[str], *, app: str, reason: str = "", project: str 
 def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
                     cwd: str = "", reason: str = "", project: str = "", workspace: str = "",
                     out=None, err=None, root: Path | None = None,
-                    capture: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+                    capture: Mapping[str, Any] | None = None, named: bool = True) -> dict[str, Any] | None:
     """Have the broker run a command, writing its scrubbed output here as it comes.
+
+    `named=False` says the caller named no keys and `keys` is the whole store: what would need an answer is
+    left out rather than asked about (`_decide_many`).
 
     The client end of `_spawn_streaming`. Returns the final frame, or None when
     there is no broker to ask — None meaning "not available", never "refused",
@@ -5567,6 +5674,8 @@ def spawn_streaming(command: Sequence[str], keys: Iterable[str], *, app: str,
     }
     if capture is not None:
         payload["capture"] = dict(capture)
+    if not named:
+        payload["named"] = False
     carried = _carried_chat()
     if carried:
         payload["chat"] = carried

@@ -4,6 +4,23 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Your own apps are linked, not asked
+
+- PassBook's own Balances no longer asks for every service key. A read that the signed PassBook app started is its owner's own, and nothing else that uses its name is.
+- What the signed HivemindOS app starts reads its connected workspace with no card, the same way the app itself does. The agents it runs are still asked, as is anything outside it that uses the same name.
+
+### No more cards for "every key"
+
+- A `passbook run` that names no keys gets what needs no answer and leaves out the rest, with one line saying how to ask for them by name. The card that listed the whole store, and its red warning, no longer comes from a run like that. `hive-env-run` takes `--only` for the same reason.
+
+### Cards say who made the agent
+
+- A request from Claude Code or Codex says who signed it ("Signed by Anthropic"), checked by the system and not taken from the request. A program that only uses an agent's name says plainly that PassBook could not check it.
+
+### "1 week" means a week for that agent and that key
+
+- A span picked for a guarded key (Cloudflare's, for one) now lets that agent use the key in any command until the span ends. It used to cover only the one command line on the card, so the agent's next command asked again. Its other cards for the same key close with the same answer. A program that only names itself is still held to the command it was allowed, and the key still never comes back as a value.
+
 ## [1.10.86] — 2026-12-18
 
 ### A connected workspace asks instead of refusing

@@ -3072,14 +3072,22 @@ def _sealed_run(command: list[str], who: str, args: argparse.Namespace,
     # `os.execvpe` below: an exec would need the values in THIS process first.
     answer = passbook_broker.spawn_streaming(
         command, wanted, app=who, reason=reason or f"run {Path(command[0]).name}",
-        project=passbook.project(), **capture)
+        project=passbook.project(), named=bool(args.only), **capture)
     if answer is None:
         return _fail("The broker did not answer.", "Check it:  passbook broker start")
     if not answer.get("ok"):
         return _fail(answer.get("error", "could not run it"))
     begin = answer.get("begin") or {}
+    unnamed = sorted(key for key, why in (begin.get("why") or {}).items() if why == passbook_broker.UNNAMED_WHY)
     for key, why in (begin.get("why") or {}).items():
-        print(f"note: {key} was withheld — {why}", file=sys.stderr)
+        if why != passbook_broker.UNNAMED_WHY:
+            print(f"note: {key} was withheld — {why}", file=sys.stderr)
+    if unnamed:
+        # One line, not one per key: a run that named nothing would list the whole connected store.
+        shown = ", ".join(unnamed[:3]) + (f" and {len(unnamed) - 3} more" if len(unnamed) > 3 else "")
+        print(f"note: left out {shown}: {'it needs' if len(unnamed) == 1 else 'they need'} the owner's yes, and "
+              "this run named no keys. Ask for the ones this command uses by name, and its owner is asked:  "
+              f"passbook run --only {','.join(unnamed[:2])} -- <command>", file=sys.stderr)
     unscrubbed = sorted(name for name, ok in (begin.get("redacted") or {}).items() if not ok)
     if unscrubbed:
         # Saying so beats implying a completeness that is not there. A value
@@ -3345,7 +3353,7 @@ def _run_reason(args: argparse.Namespace, command: list[str]) -> tuple[str, str]
     return said, (f"{said} (run {program})" if said else f"run {program}")
 
 
-def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, str], set[str]]:
+def _owner_decides(keys: list[str], app: str, reason: str, *, named: bool = True) -> tuple[dict[str, str], set[str]]:
     """Ask the owner about the keys this run would otherwise simply be handed.
 
     Returns the keys to withhold, each with why, and the keys the broker allowed
@@ -3380,6 +3388,11 @@ def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, st
             continue
     if not need:
         return {}, set()
+    if not named:
+        # A run that named no keys asks nobody (passbook_broker._decide_many, the same rule for a sealed store).
+        import passbook_broker
+
+        return {key: passbook_broker.UNNAMED_WHY for key in need}, set()
     shown = ", ".join(need[:4]) + (f" and {len(need) - 4} more" if len(need) > 4 else "")
     print(f"PassBook: waiting for the owner to allow {shown}. "
           "They answer in PassBook or on their phone.", file=sys.stderr)
@@ -3557,7 +3570,8 @@ def _cmd_run(args: argparse.Namespace, command: list[str]) -> int:
     brokered = set(brokered or ())
     withheld, asked = _owner_decides(
         [name for name in passbook.key_names()
-         if child.get(name) and name not in brokered and not os.environ.get(name)], who, reason)
+         if child.get(name) and name not in brokered and not os.environ.get(name)], who, reason,
+        named=bool(args.only))
     # And a sealed one its owner was asked about and did not allow. It comes back
     # unopened, exactly like a key in a locked vault, and used to be reported as
     # one: "encrypted; sign in", to somebody who had just declined.

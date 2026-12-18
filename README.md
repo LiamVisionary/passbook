@@ -1502,9 +1502,12 @@ matches whole hosts, so it skips path entries and never widens them.
 only into the commands its guard names. When `passbook run` asks for one in
 any other command, PassBook asks on the same card as any key, with the command
 written out in full: Allow once, for an hour or a day, or for a week, a month
-or until you end it with Touch ID or a passkey. The span you pick covers that
-key in that exact command for that agent, and nothing else: a different
-command asks again, and a grant to use the key elsewhere is not a yes to it.
+or until you end it with Touch ID or a passkey. For an agent (Claude Code,
+Codex), the span you pick covers that key for that agent in any command until
+it ends, and its other cards for the key close with the same answer: "1 week"
+is a week of not being asked about that key. For a program that only names
+itself, it covers that key in that exact command, and a different command asks
+again.
 The guard itself is not changed (`passbook guard KEY --into CMD` still adds a
 command for good). Decline runs the command without the key. Nothing is asked
 when another key in the same run was refused, and, as with every guarded key,

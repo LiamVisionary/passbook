@@ -201,3 +201,51 @@ def test_the_guard_says_a_command_it_does_not_name_is_askable():
     verdict = passbook_grant.command_allowed("CF", ["node", "x.mjs"], policy)
     assert not verdict["allowed"] and verdict["askable"] and verdict["line"] == "node x.mjs"
     assert not passbook_grant.command_allowed("CF", [], policy).get("askable")
+
+
+# ── an agent's span is for the agent and the key ────────────────────────────
+#
+# Liam, 2026-12-18, after a "1 week" for the Cloudflare keys asked again at the agent's next command: "It's about
+# the key. Like, if he wants to use my Cloudflare token and I say 1 week, then that's it. Claude Code now has 1
+# week where it doesn't have to bother me about my Cloudflare tokens."
+
+def _as_agent(agent: str, command=COMMAND) -> dict:
+    return {**_payload(command), "agent": agent}
+
+
+def test_an_agents_span_for_a_guarded_key_covers_its_next_command_too(machine):
+    box, thread = _in_background(machine["root"], _as_agent("claude-code"))
+    answered = passbook_broker.resolve(_waiting()["id"], approve=True, remember="7d")
+    assert answered["ok"] and answered["remembered"]
+    thread.join(timeout=10)
+    assert box["answer"]["denied"] == []
+    grant = access.session_covers("agent", KEY, root=machine["root"], agent="claude-code")
+    assert grant and not grant.get("commands"), "saved for the agent and the key, not one command line"
+
+    other = ["node", "-e", "fetch('https://api.cloudflare.com/client/v4/accounts')"]
+    again = passbook_broker._handle(_as_agent("claude-code", other), root=machine["root"])
+    assert again["ok"] and again["denied"] == [] and not passbook_broker.pending(), "no second card"
+    assert machine["ran"][-1] == (other, {KEY: VALUE})
+    assert _commands(machine["root"]) == ["wrangler *"], "the guard itself is not changed"
+
+    box, thread = _in_background(machine["root"], _as_agent("codex", other))
+    assert _waiting()["agent"] == "codex", "another agent is asked for itself"
+    passbook_broker.resolve(_waiting()["id"], approve=False)
+    thread.join(timeout=10)
+    assert box["answer"]["denied"] == [KEY]
+
+
+def test_an_agents_span_answers_its_other_waiting_cards_for_the_same_key(machine):
+    first, one = _in_background(machine["root"], _as_agent("claude-code"))
+    card = _waiting()
+    second, two = _in_background(machine["root"], _as_agent("claude-code", ["node", "scripts/other.mjs"]))
+    deadline = time.monotonic() + 5
+    while len(passbook_broker.pending()) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(passbook_broker.pending()) == 2
+    answered = passbook_broker.resolve(card["id"], approve=True, remember="7d")
+    assert answered["settled"]["granted"] == 1, "one answer, not one per command"
+    one.join(timeout=10)
+    two.join(timeout=10)
+    assert first["answer"]["denied"] == [] and second["answer"]["denied"] == []
+    assert passbook_broker.pending() == []

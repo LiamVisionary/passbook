@@ -127,6 +127,22 @@ def test_a_borrowed_name_is_asked_under_a_name_of_its_own(machine):
     assert _as(600, agent="codex-mcp-client")["agent"] == access.unvouched("codex")
 
 
+def test_a_card_says_who_signed_the_agent_and_a_borrowed_name_is_signed_by_nobody(machine):
+    """Liam, 2026-12-18: "We need to try to find a way to verify apps properly"."""
+    assert broker._signer_of("claude-code", {"pid": 303}) == "Anthropic"
+    assert broker._signer_of("codex", {"pid": 401}) == "OpenAI"
+    assert broker._signer_of("claude-code", {"pid": 501}) == "", "a terminal that says claude-code"
+    assert broker._signer_of(access.unvouched("claude-code"), {"pid": 501}) == ""
+    assert broker._signer_of("hermes", {"pid": 303}) == "", "nobody checks a name with no signer"
+
+
+def test_what_passbook_itself_started_is_its_owners_and_nothing_else_is(machine):
+    assert broker._linked_owner({"pid": 102}, "main", None) == "PassBook"
+    assert broker._linked_owner({"pid": 100}, "main", None) == "", "the app is not above itself"
+    for pid in (303, 501, 600):
+        assert broker._linked_owner({"pid": pid}, "main", None) == ""
+
+
 @pytest.mark.parametrize("operation", ["request", "spawn", "proxy", "chat_offer"])
 def test_a_scan_approval_cannot_be_used_by_a_caller_naming_the_scan(machine, tmp_path, operation):
     access.open_session(duration="7d", keys=["ALPHA"], agent=access.SCAN_AGENT, root=tmp_path, workspace="main")

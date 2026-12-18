@@ -1207,6 +1207,7 @@
   #req .rfoot { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--ink3); }
   #req .rfoot button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--accent); cursor: default; padding: 0; }
   #req .rerr { margin: 0; font-size: 12.5px; color: var(--bad, #c0392b); }
+  #req .rspan-note { margin: -4px 0 0; font-size: 12.5px; color: var(--ink2); }
 
   /* A request, as both cards show it: who (and which account), why, which keys, and what
      the system says about where it comes from. */
@@ -1249,6 +1250,8 @@
               padding-top: 11px; border-top: 1px solid var(--line); }
   .rq-facts dt { color: var(--ink3); }
   .rq-facts dd { margin: 0; color: var(--ink2); overflow-wrap: anywhere; }
+  .rq-signed { display: inline-flex; align-items: center; gap: 5px; color: var(--good); font-weight: 600; }
+  .rq-signed svg { width: 13px; height: 13px; flex: none; }
   .rq-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
              border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
   .rq-warn b { font-weight: 650; }
@@ -2407,6 +2410,8 @@ Use the copy button to put it on the clipboard."
           ${choices.length ? `<div class="span"><span>Allow</span>
             <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
               `<button data-rspan="${esc(c.for)}" aria-pressed="${c.for === span}" ${focusReq.busy ? "disabled" : ""}>${esc(c.label)}</button>`).join("")}</div></div>` : ""}
+          ${shown.command && shown.agent && span && span !== "once"
+            ? `<p class="rspan-note">${esc(askerOf(shown) || "This agent")} can use ${keys.length === 1 ? "this key" : "these keys"} in any command until then.</p>` : ""}
           <div class="go">
             <button data-rno="1" ${focusReq.busy ? "disabled" : ""}>Don\u2019t allow</button>
             <button class="yes" data-rok="1" ${focusReq.busy || (wide && !wideAck[shown.id]) ? "disabled" : ""}>${focusReq.busy ? "\u2026" : esc(allowWords)}</button>
@@ -6122,6 +6127,8 @@ Use the copy button to put it on the clipboard."
   function requestFacts(p, { until = true } = {}) {
     const where = p.where || {};
     const facts = [];
+    // passbook_broker._signer_of: the system checked who signed the agent that asked.
+    if (p.signed_by) facts.push(["Verified", `<span class="rq-signed">${icon("shield")}Signed by ${esc(p.signed_by)}</span>`]);
     if (where.folder) facts.push(["Folder", `<span class="mono">${esc(where.folder)}</span>`]);
     if (where.app) facts.push(["Runs in", esc(where.app + (where.profile && where.profile !== where.app ? ` (${where.profile})` : ""))]);
     const command = splitReason(p.reason).command;
@@ -6132,6 +6139,10 @@ Use the copy button to put it on the clipboard."
     if (until && asked && p.wait && !p.stopped) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
     const warn = [];
     if (where.remote) warn.push("<b>It came in over SSH</b>, from another computer. Allow it only if you started that session.");
+    // access.unvouched: a program that names a signed agent and is not running inside it.
+    const borrowed = String(p.asker || "").match(/^(.*) \(not verified\)$/);
+    if (borrowed) warn.push(`<b>It says it is ${esc(borrowed[1])}, but it is not running inside ${esc(borrowed[1])}.</b> `
+      + "PassBook could not check who made it. Allow it only if you know what it is.");
     // How many keys it wants is said by `requestWide`, in red, where the answer is given.
     return `${facts.length ? `<dl class="rq-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
       ${warn.map((w) => `<div class="rq-warn">${icon("alert")}<div>${w}</div></div>`).join("")}`;

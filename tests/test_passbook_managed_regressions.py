@@ -213,6 +213,80 @@ def test_a_standing_rule_is_not_the_owners_answer_for_a_managed_key(root, inheri
     assert result["granted"] == {"LOCAL_ONLY": "synthetic-local-only"}
 
 
+def test_passbook_own_app_reads_a_managed_key_without_a_card_and_an_agent_is_still_asked(
+        root, inherited_managed_main, owner, monkeypatch):
+    """Liam, 2026-12-18: Balances asking him for 46 keys "looks like a hacker could be asking for that"."""
+    import passbook_lineage
+    import passbook_peer
+    app_pid, cli_pid = 4242, 4343
+    monkeypatch.setattr(passbook_lineage, "table", lambda: {cli_pid: app_pid, app_pid: 1})
+    monkeypatch.setattr(passbook_peer, "satisfies",
+                        lambda pid, requirement: pid == app_pid if requirement == passbook_peer.PASSBOOK_APP else False)
+    policy = access.read_policy(root)
+    policy["default"] = "allow"
+    access.write_policy(policy, root)
+    own = broker._handle({"op": "request", "workspace": "legacy", "app": "passbook-app",
+                          "reason": "read service balances", "keys": ["MANAGED_ONLY"]}, root, caller={"pid": cli_pid})
+    assert owner.asked == [] and own["granted"] == {"MANAGED_ONLY": "synthetic-managed-main"}
+    elsewhere = broker._handle({"op": "request", "workspace": "legacy", "app": "passbook-app",
+                                "keys": ["MANAGED_ONLY"]}, root, caller={"pid": 999})
+    assert owner.asked == [["MANAGED_ONLY"]] and not elsewhere["granted"], "the name alone proves nothing"
+    agent = broker._handle({"op": "request", "workspace": "legacy", "app": "passbook-app", "agent": "claude-code",
+                            "keys": ["MANAGED_ONLY"]}, root, caller={"pid": cli_pid})
+    assert owner.asked[-1] == ["MANAGED_ONLY"] and not agent["granted"], "an agent is asked wherever it runs"
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_what_the_signed_hivemindos_app_starts_is_linked_and_its_agents_are_still_asked(
+        root, inherited_managed_main, owner, monkeypatch, connected):
+    """Liam, 2026-12-18: Hive infra "should be more like linked, same way kind of like how linked devices and
+    linked agents works". The connected HivemindOS app is that link: what it starts reads without a card."""
+    import passbook_lineage
+    import passbook_peer
+    app_pid, job_pid = 5151, 5252
+    monkeypatch.setattr(passbook_lineage, "table", lambda: {job_pid: app_pid, app_pid: 1})
+    monkeypatch.setattr(passbook_peer, "satisfies",
+                        lambda pid, requirement: pid == app_pid if requirement == passbook_peer.HIVEMINDOS_APP else False)
+    if not connected:
+        with storage.Store(root).transaction() as tx:
+            for binding in tx.all("binding"):
+                binding["paused"] = True
+                storage.put_binding(tx, binding)
+    policy = access.read_policy(root)
+    policy["default"] = "allow"
+    access.write_policy(policy, root)
+    job = broker._handle({"op": "request", "workspace": "legacy", "app": "hive-brain",
+                          "reason": "memory recall", "keys": ["MANAGED_ONLY"]}, root, caller={"pid": job_pid})
+    if connected:
+        assert owner.asked == [] and job["granted"] == {"MANAGED_ONLY": "synthetic-managed-main"}
+    else:
+        assert owner.asked == [["MANAGED_ONLY"]] and not job["granted"], "a paused link links nothing"
+    owner.asked.clear()
+    agent = broker._handle({"op": "request", "workspace": "legacy", "app": "hive-brain", "agent": "scout",
+                            "keys": ["MANAGED_ONLY"]}, root, caller={"pid": job_pid})
+    assert owner.asked == [["MANAGED_ONLY"]] and not agent["granted"], "an agent the app runs is asked"
+    owner.asked.clear()
+    stranger = broker._handle({"op": "request", "workspace": "legacy", "app": "hive-brain",
+                               "keys": ["MANAGED_ONLY"]}, root, caller={"pid": 999})
+    assert owner.asked == [["MANAGED_ONLY"]] and not stranger["granted"], "the name hive-brain proves nothing"
+
+
+def test_a_run_that_names_no_keys_leaves_out_what_needs_an_answer_and_shows_no_card(
+        root, inherited_managed_main, owner):
+    """Liam, 2026-12-18: hive-env-run "is also asking me for all of my keys". A run with no --only asked for the
+    whole store on one card (659 keys for the collector). It now gets what needs no answer, and asks nobody."""
+    result = broker._handle({"op": "spawn", "workspace": "legacy", "app": "hive-env-run", "named": False,
+        "keys": ["MANAGED_ONLY", "LOCAL_ONLY"],
+        "command": [sys.executable, "-c", "import os; print(bool(os.environ.get('MANAGED_ONLY')), "
+                    "os.environ.get('LOCAL_ONLY') == 'synthetic-local-only')"]}, root)
+    assert owner.asked == []
+    assert result["ok"] and result["stdout"].strip() == "False True"
+    assert result["denied"] == ["MANAGED_ONLY"] and result["why"]["MANAGED_ONLY"] == broker.UNNAMED_WHY
+    named = broker._handle({"op": "spawn", "workspace": "legacy", "app": "hive-env-run",
+        "keys": ["MANAGED_ONLY"], "command": [sys.executable, "-c", "pass"]}, root)
+    assert owner.asked == [["MANAGED_ONLY"]] and named["denied"] == ["MANAGED_ONLY"], "named, it is asked"
+
+
 @pytest.mark.parametrize("says", ["deny", "approve"])
 def test_legacy_spawn_receives_an_inherited_managed_value_only_on_the_owners_yes(
         root, inherited_managed_main, owner, says):

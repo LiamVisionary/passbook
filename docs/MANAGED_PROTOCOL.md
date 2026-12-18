@@ -184,6 +184,14 @@ has disconnected. Running a command or a request with a key of a connected store
 request card like any other use. Only the owner's own answer, or a span picked
 there, lets it through, and a standing rule does not (since 1.10.86).
 
+Two callers are the owner's own and are not asked: a process the signed PassBook
+app started, and, while the store is connected to HivemindOS and not paused, a
+process the signed HivemindOS app started that is not an agent. Both are told by
+the system's code-signing check on a parent process, never by a name the caller
+sends. An agent is asked wherever it runs. A `passbook run` that names no keys
+asks nobody: what would need an answer is left out and the run is told to name
+the keys it uses.
+
 ## Device transfer
 
 `peer-pair`, `peer-grant`, and `peer-accept` provide an owner-approved encrypted

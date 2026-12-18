@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.88] — 2026-12-18
+
 ### The maker's logo beside "Signed by"
 
 - A card from Claude Code or Codex shows Anthropic's or OpenAI's logo beside "Signed by". It is the one Balances already keeps, fetched from the company's own site, never from a logo service. A card never waits for it: until PassBook has it, the name stands alone.

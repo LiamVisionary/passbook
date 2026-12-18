@@ -150,6 +150,30 @@
   .navfoot.exposed .navfoot-main svg { color: var(--warn); }
   .navfoot.exposed .navfoot-t { color: var(--warn); }
 
+  /* A release that is out: the card above Attention and Settings (navUpdate). */
+  .navupd {
+    display: flex; flex-direction: column; gap: 8px; width: 100%;
+    padding: 9px; border: 1px solid var(--line); border-color: color-mix(in srgb, var(--accent) 30%, transparent); border-radius: 10px;
+    background: var(--accent-soft); color: var(--ink1);
+  }
+  .navupd-top { display: flex; align-items: flex-start; gap: 4px; }
+  .navupd-main {
+    display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0;
+    text-align: left; border: 0; background: transparent; color: inherit; font: inherit; cursor: default; padding: 0;
+  }
+  .navupd-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  .navupd-tile {
+    width: 28px; height: 28px; flex: 0 0 28px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center; background: var(--accent); color: var(--accent-ink);
+  }
+  .navupd-tile svg { width: 15px; height: 15px; }
+  .navupd .col { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .navupd-t { font-size: 12px; font-weight: 600; }
+  .navupd-s { font-size: 11px; line-height: 1.35; color: var(--ink2); overflow-wrap: anywhere; }
+  .iconbtn.navupd-later { width: 22px; height: 22px; flex: 0 0 22px; margin: -3px -3px 0 0; }
+  .iconbtn.navupd-later svg { width: 12px; height: 12px; }
+  button.act.navupd-go { width: 100%; justify-content: center; margin: 0; font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
+
   /* ── content ─────────────────────────────────────────────────────────── */
   main { flex: 1; overflow-y: auto; padding: 0 28px 32px; scroll-padding: 12px 0 78px; }
   /* The space above the page is a block inside it, not padding on the scroller. A header that sticks to
@@ -1669,6 +1693,10 @@
   .navbottom { padding-top:14px; gap:6px }
   nav .navfoot { margin-top:6px; padding:9px 6px 9px 10px }
   .navfoot .navfoot-main, nav button.palhint { color:var(--ink2) }
+  /* The update card wears the selected row's blue: the rail's own --accent is a light blue meant for text,
+     and white on it was hard to read. */
+  nav .navupd { background:#245fcb2e; border-color:#8dc3ff3d }
+  nav .navupd-tile, nav button.act.primary.navupd-go { background:#245fcb; border-color:#245fcb; color:white }
   .navlist.attn { margin:0 }
   main { min-width:0; overflow-anchor:none; padding-inline:clamp(18px,3vw,46px) }
   main::before { height:34px }
@@ -2003,7 +2031,23 @@ Use the copy button to put it on the clipboard."
                        alertsShown: false, alerting: false, alertCfg: null, alertChats: null, alertBusy: "", alertNote: "", pasting: false };
   // The app, the command line it drives and the background service are three installs, so the Updates
   // page shows three versions (update.rs). `working` is what the button is doing right now.
-  let updatesView = { data: null, busy: false, working: "", error: "", checked: 0 };
+  // `later` is the version the sidebar card was put away for, until the app next opens.
+  let updatesView = { data: null, busy: false, working: "", error: "", checked: 0, later: "" };
+  /** What Install would bring up to date right now. The Updates page's button and the sidebar card both
+   *  read this, so they cannot disagree about whether there is something to install. */
+  const updateNeeds = () => {
+    const d = updatesView.data || {}, a = d.app || {}, c = d.cli || {};
+    return { app: !!(a.available && a.can_install), cli: !!(c.behind && c.can_update),
+             // A Linux package cannot replace itself: the card still says a release is out, and sends you to Updates.
+             byHand: !!(a.available && !a.can_install), latest: (a.available ? a.latest : c.latest) || "" };
+  };
+  const updateInstalling = () => ["install", "automatic", "restarting"].includes(updatesView.working);
+  /** Whether the sidebar card is up (navUpdate). While it is, the release is said there and not again in
+   *  Attention; put away with its ×, Attention keeps it until the app next opens. */
+  const updateCardShown = () => {
+    const need = updateNeeds();
+    return updateInstalling() || (!!(need.app || need.cli || need.byHand) && updatesView.later !== need.latest);
+  };
   /** Whether anything here is behind the newest release: the dot on Settings. */
   const updatesWaiting = () => {
     const d = updatesView.data;
@@ -2895,6 +2939,36 @@ Use the copy button to put it on the clipboard."
     </div>`;
   }
 
+  /** A release that is out, said where it is seen: in the sidebar, with the button that installs it.
+   *  Until 1.10.89 the only sign was a dot on Settings, and a release could wait days for somebody to open
+   *  Settings → Updates. The card stays while it installs and restarts, so the press visibly did something. */
+  function navUpdate() {
+    if (!updateCardShown()) return "";
+    const v = updatesView, need = updateNeeds(), working = v.working, installing = updateInstalling();
+    const version = working === "restarting" ? (v.restartingTo || need.latest) : need.latest;
+    const title = working === "restarting" ? "Restarting…" : installing ? "Installing…"
+      : need.app || need.byHand ? "Update available" : "Command line update";
+    const sub = working === "restarting" ? `Opening PassBook ${version}`
+      : installing ? "Downloading and checking"
+      : v.error ? "Didn’t install. Try again"
+      : v.data?.automatic && need.app ? `${version} · installs when idle` : `PassBook ${version}`;
+    const button = need.byHand ? `<button class="act navupd-go" data-page="updates">How to update</button>`
+      : `<button class="act primary navupd-go" data-nav-update ${installing || v.busy ? "disabled" : ""}>${
+          installing ? "Installing…" : need.app ? "Install and restart" : "Update"}</button>`;
+    return `<div class="navupd" data-tauri-drag-region="false" aria-live="polite">
+      <div class="navupd-top">
+        <button class="navupd-main" data-page="updates" title="What’s in ${esc(version)}">
+          <span class="navupd-tile">${icon("download")}</span>
+          <span class="col"><span class="navupd-t">${esc(title)}</span>
+            <span class="navupd-s">${esc(sub)}</span></span>
+        </button>
+        ${installing ? "" : `<button class="iconbtn navupd-later" data-nav-update-later title="Hide until PassBook next opens"
+          aria-label="Hide until PassBook next opens">${icon("cross")}</button>`}
+      </div>
+      ${button}
+    </div>`;
+  }
+
   function paintNav() {
     const pending = (state?.broker?.pending || []).length;
     const counts = navCounts();
@@ -2911,6 +2985,7 @@ Use the copy button to put it on the clipboard."
           ${counts[id] ? `<span class="navcount">${counts[id]}</span>` : ""}
         </button>`).join("")}</div>
       <div class="navbottom">
+        ${navUpdate()}
         ${attentionEntry(counts.attention)}
         <button class="palhint" data-palette="1" title="Find a key, a page or something to do">${icon("search", "tinyicon")}<span>Find anything</span><kbd>\u2318K</kbd></button>
         <div class="navlist">
@@ -2922,6 +2997,10 @@ Use the copy button to put it on the clipboard."
         ${navFoot()}
       </div>`;
     nav.querySelectorAll("[data-palette]").forEach((b) => b.onclick = () => palOpen());
+    nav.querySelectorAll("[data-nav-update]").forEach((b) => b.onclick = () => installUpdate(false));
+    nav.querySelectorAll("[data-nav-update-later]").forEach((b) => b.onclick = () => {
+      updatesView.later = updateNeeds().latest; paint();
+    });
     nav.querySelectorAll("[data-page]").forEach((b) =>
       b.onclick = () => {
         page = b.dataset.page; resetRows(); paint();
@@ -4758,7 +4837,7 @@ Use the copy button to put it on the clipboard."
     const v = updatesView, d = v.data;
     if (!d) return `${settingsBack("Updates")}<p class="lede">${v.error ? esc(v.error) : "Checking…"}</p>`;
     const a = d.app || {}, c = d.cli || {};
-    const needApp = !!(a.available && a.can_install), needCli = !!(c.behind && c.can_update);
+    const { app: needApp, cli: needCli } = updateNeeds();
     const working = v.working;
     const row = (glyph, tone, name, version, note, tag, extra = "") => `<div class="row">
       <span class="statustile ${tone}">${icon(glyph)}</span>
@@ -5239,7 +5318,8 @@ Use the copy button to put it on the clipboard."
     for (const low of balancesView.data?.summary?.low || []) items.push({ tone: "warn", glyph: "coins", title: `${low.name} is running low`,
       detail: low.why, topup: low.id, label: "Top up" });
     const u = updatesView.data;
-    if (u?.app?.available) items.push({ tone: "plain", glyph: "download", title: `PassBook ${u.app.latest} is out`, detail: `This is ${u.app.current}.`, go: ["updates", "Update"] });
+    if (updateCardShown()) { /* said by the card in the sidebar */ }
+    else if (u?.app?.available) items.push({ tone: "plain", glyph: "download", title: `PassBook ${u.app.latest} is out`, detail: `This is ${u.app.current}.`, go: ["updates", "Update"] });
     else if (u?.cli?.behind) items.push({ tone: "plain", glyph: "download", title: "The command line is behind the app", detail: `It is ${u.cli.installed}; ${u.cli.latest} is out.`, go: ["updates", "Update"] });
     if (u?.cli?.service_behind) items.push({ tone: "plain", glyph: "hub", title: "The background service is running an old version",
       detail: `Version ${u.cli.service} is still serving requests. PassBook switches when idle.`, go: ["updates", "Review"] });

@@ -5701,6 +5701,10 @@ def cmd_umbrella_delete(args: argparse.Namespace) -> int:
 # machine could say so: there was no version to print and no way to move.
 
 REPOSITORY = "https://github.com/LiamVisionary/passbook"
+# The file every installed app reads to learn of a release (scripts/update-manifest.py), at the address the
+# app's updater uses (app/src-tauri/tauri.conf.json). It is a download, not an API call, so it has no hourly
+# allowance to run out of.
+LATEST_MANIFEST = f"{REPOSITORY}/releases/latest/download/latest.json"
 RELEASES_API = "https://api.github.com/repos/LiamVisionary/passbook/releases/latest"
 
 
@@ -5734,13 +5738,32 @@ def latest_version(*, timeout: float = 10.0) -> tuple[str, str]:
 
     Anonymous: this is a public repository, and a self-update that needed a
     token would be one nobody could run.
+
+    It reads the release's `latest.json`, the file the app reads too, and asks
+    GitHub's API only for a release published without one. Until 1.10.89 it
+    asked the API first, which answers a machine without a sign-in 60 times an
+    hour: on 2026-12-18 a Mac running many agents was refused (403), and
+    `passbook update` said it "could not check" while the release was out.
     """
     import urllib.request
 
+    headers = {"User-Agent": "passbook-update"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(LATEST_MANIFEST, headers=headers),
+                                    timeout=timeout) as response:
+            manifest = json.loads(response.read().decode("utf-8"))
+            # `latest` redirects to the release's own address, which names its tag: .../download/v1.10.88/latest.json
+            parts = str(response.geturl() or "").rstrip("/").split("/")
+        version = str(manifest.get("version") or "").strip().lstrip("v")
+        if version:
+            tag = parts[-2] if len(parts) > 2 and parts[-3] == "download" and parts[-2].lstrip("v") == version \
+                else f"v{version}"
+            return version, tag
+    except Exception:  # noqa: BLE001 — offline, or a release without the file: try the API
+        pass
     try:
         request = urllib.request.Request(
-            RELEASES_API, headers={"Accept": "application/vnd.github+json",
-                                   "User-Agent": "passbook-update"})
+            RELEASES_API, headers={"Accept": "application/vnd.github+json", **headers})
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:  # noqa: BLE001 — offline is not an error worth a traceback

@@ -293,3 +293,58 @@ def test_update_json_says_which_version_the_background_service_is_still_running(
     assert cli.cmd_update(argparse.Namespace(json=True, check=False)) == 0
     said = json.loads(capsys.readouterr().out)
     assert said["service"] == "" and said["service_behind"] is False, "no service is not a stale one"
+
+
+class _Answer:
+    """A urlopen response: a body and the address it ended at after redirects."""
+    def __init__(self, body: bytes, url: str):
+        self.body, self.url = body, url
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def read(self):
+        return self.body
+    def geturl(self):
+        return self.url
+
+
+def _answers(monkeypatch, by_address):
+    asked = []
+    def urlopen(request, timeout=None):
+        address = request.full_url
+        asked.append(address)
+        answer = by_address.get(address)
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise OSError("no such address")
+        return answer
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    return asked
+
+
+def test_the_newest_version_comes_from_the_release_file_not_githubs_api(monkeypatch):
+    """GitHub's API answers a machine without a sign-in 60 times an hour. On 2026-12-18 it refused a Mac running
+    many agents (403) and `passbook update` said it could not check while 1.10.88 was out. The release's
+    latest.json, the file every app reads, is a download with no such allowance, so it is asked first."""
+    asked = _answers(monkeypatch, {cli.LATEST_MANIFEST: _Answer(
+        b'{"version": "1.10.88", "notes": "", "platforms": {}}',
+        f"{cli.REPOSITORY}/releases/download/v1.10.88/latest.json")})
+    assert cli.latest_version() == ("1.10.88", "v1.10.88")
+    assert asked == [cli.LATEST_MANIFEST]
+
+
+def test_a_refused_api_no_longer_hides_a_release(monkeypatch):
+    import urllib.error
+    _answers(monkeypatch, {
+        cli.LATEST_MANIFEST: _Answer(b'{"version": "1.10.88"}', cli.LATEST_MANIFEST),
+        cli.RELEASES_API: urllib.error.HTTPError(cli.RELEASES_API, 403, "rate limit exceeded", {}, None)})
+    assert cli.latest_version() == ("1.10.88", "v1.10.88")
+
+
+def test_a_release_without_the_file_is_still_found_through_the_api(monkeypatch):
+    """A release built without the signing key carries no latest.json (release.yml); the API still names it."""
+    asked = _answers(monkeypatch, {cli.RELEASES_API: _Answer(b'{"tag_name": "v1.10.90"}', cli.RELEASES_API)})
+    assert cli.latest_version() == ("1.10.90", "v1.10.90")
+    assert asked == [cli.LATEST_MANIFEST, cli.RELEASES_API]

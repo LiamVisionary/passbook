@@ -4,6 +4,14 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### An update you can see, in the sidebar
+
+- When a release is out, a card above Settings says so, with **Install and restart**. Until now the only sign was a small dot on Settings. With automatic updates on it says the release installs when PassBook is idle, and you can still install it now. The × puts it away until PassBook next opens, and Attention keeps it until then. A Linux package, which cannot replace itself, gets **How to update** instead.
+
+### `passbook update` no longer "could not check"
+
+- It reads the release's `latest.json`, the file the app's updater reads, and asks GitHub's API only for a release published without one. The API answers a computer without a GitHub sign-in 60 times an hour, and a Mac running many agents was refused while 1.10.88 was out.
+
 ## [1.10.88] — 2026-12-18
 
 ### The maker's logo beside "Signed by"

@@ -109,7 +109,9 @@ def test_managed_host_approval_and_idempotency(root, service, calls):
         assert "data:image" not in store.canonical(tx.all("request"))
 
 
-@pytest.mark.parametrize("body", ["x" * 48_001, "字" * 14_000, '"' * 24_000])
+# pytest puts each case ID in PYTEST_CURRENT_TEST, which is size-limited on Windows.
+@pytest.mark.parametrize("body", ["x" * 48_001, "字" * 14_000, '"' * 24_000],
+                         ids=["ascii", "multibyte", "escaped-quotes"])
 def test_old_broker_never_receives_large_envelope(monkeypatch, body):
     sent = []
     def old(payload, **options):

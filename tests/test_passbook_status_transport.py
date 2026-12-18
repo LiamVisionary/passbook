@@ -24,7 +24,12 @@ def test_vault_status_distinguishes_permission_denial(monkeypatch):
 
 def test_vault_cli_does_not_report_unknown_state_as_locked(monkeypatch, capsys):
     import passbook_vault
-    monkeypatch.setattr(passbook_vault, 'status', lambda: dict(supported=True, profiles=[], active='', sealed=1, legacy_v1=0, plaintext=0, fully_sealed=True, detail='Store encrypted.'))
+    def status(*, root, path):
+        assert root == path.parent
+        return dict(supported=True, profiles=[], active='', sealed=['DEMO'], legacy_v1=[], plaintext=[],
+                    readable_settings=[], unexpected_plaintext=[], readable_rules={},
+                    fully_sealed=True, detail='Store encrypted.')
+    monkeypatch.setattr(passbook_vault, 'status', status)
     monkeypatch.setattr(broker, 'vault_status', lambda: dict(ok=False, status='unavailable', running=None, unlocked=None, error='This process cannot access PassBook.'))
     monkeypatch.setattr(cli, '_keystore_note', lambda: '')
     monkeypatch.setattr(cli, '_stay_open_state', lambda: {})

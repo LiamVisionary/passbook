@@ -29,7 +29,17 @@ def test_an_agents_own_name_cannot_stop_request_cards_drawing():
 
 
 def test_copy_says_the_value_will_be_taken_off_the_clipboard():
-    assert "takes it off the clipboard again in a minute" in PAGE
+    assert "PassBook clears it in one minute." in PAGE
     source = (Path(__file__).resolve().parents[1] / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
     assert "const CLIPBOARD_SECONDS: u64 = 60;" in source
     assert "org.nspasteboard.ConcealedType" in source and "CURRENT_HOST_ONLY" in source
+
+
+def test_mac_copy_verifies_the_owner_before_requesting_the_value():
+    source = (Path(__file__).resolve().parents[1] / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    copy = source.split("fn copy_key(", 1)[1].split("let change = pasteboard::put", 1)[0]
+    assert "passbook_biometric::authenticate" in copy
+    assert copy.index("passbook_biometric::authenticate") < copy.index("owner_copy(name,")
+    assert "owner_ticket(" not in copy and "run_secret(" not in copy
+    channel = source.split("fn owner_copy(", 1)[1].split("fn copy_key(", 1)[0]
+    assert channel.index("--verify-copy-channel") < channel.index("writeln!(stream")

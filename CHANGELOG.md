@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.89] — 2026-12-19
+
 ### An update you can see, in the sidebar
 
 - When a release is out, a card above Settings says so, with **Install and restart**. Until now the only sign was a small dot on Settings. With automatic updates on it says the release installs when PassBook is idle, and you can still install it now. The × puts it away until PassBook next opens, and Attention keeps it until then. A Linux package, which cannot replace itself, gets **How to update** instead.

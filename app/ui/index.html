@@ -1252,6 +1252,7 @@
   .rq-facts dd { margin: 0; color: var(--ink2); overflow-wrap: anywhere; }
   .rq-signed { display: inline-flex; align-items: center; gap: 5px; color: var(--good); font-weight: 600; }
   .rq-signed svg { width: 13px; height: 13px; flex: none; }
+  .rq-signed-logo { width: 16px; height: 16px; border-radius: 4px; flex: none; margin-left: 1px; object-fit: contain; }
   .rq-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 9px 11px;
              border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
   .rq-warn b { font-weight: 650; }
@@ -6128,7 +6129,9 @@ Use the copy button to put it on the clipboard."
     const where = p.where || {};
     const facts = [];
     // passbook_broker._signer_of: the system checked who signed the agent that asked.
-    if (p.signed_by) facts.push(["Verified", `<span class="rq-signed">${icon("shield")}Signed by ${esc(p.signed_by)}</span>`]);
+    if (p.signed_by) facts.push(["Verified", `<span class="rq-signed">${icon("shield")}Signed by${
+      /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/.test(p.signed_logo || "")
+        ? `<img class="rq-signed-logo" src="${esc(p.signed_logo)}" alt="">` : ""} ${esc(p.signed_by)}</span>`]);
     if (where.folder) facts.push(["Folder", `<span class="mono">${esc(where.folder)}</span>`]);
     if (where.app) facts.push(["Runs in", esc(where.app + (where.profile && where.profile !== where.app ? ` (${where.profile})` : ""))]);
     const command = splitReason(p.reason).command;

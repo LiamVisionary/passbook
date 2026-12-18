@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any, Callable, Iterable, Mapping
 
 ICONS_FILE = "balances-icons.json"
@@ -156,6 +157,40 @@ def icons(root: Path, entries: Iterable[Mapping[str, Any]], *, now: Callable[[],
             pass
     return {entry["id"]: kept[entry["id"]]["data"] for entry in chosen
             if isinstance(kept.get(entry["id"]), dict) and kept[entry["id"]].get("data")}
+
+
+def kept_icon(root: Path, provider: str) -> str:
+    """The `data:` address kept for one provider, or "". Never fetches."""
+    had = _kept(root).get(provider)
+    return str(had.get("data") or "") if isinstance(had, dict) else ""
+
+
+_FETCHING: set[str] = set()
+_FETCHING_LOCK = Lock()
+
+
+def fetch_later(root: Path, entry: Mapping[str, Any]) -> None:
+    """Find one provider's logo in the background, at most once at a time, for whoever shows it next.
+
+    For a request card, which must never wait on a website. `icons` keeps it, and a miss is not asked again
+    for a day.
+    """
+    provider = str(entry.get("id") or "")
+    with _FETCHING_LOCK:
+        if not provider or provider in _FETCHING:
+            return
+        _FETCHING.add(provider)
+
+    def run() -> None:
+        try:
+            icons(root, [entry])
+        except Exception:  # noqa: BLE001 — a logo is decoration
+            pass
+        finally:
+            with _FETCHING_LOCK:
+                _FETCHING.discard(provider)
+
+    Thread(target=run, daemon=True, name="passbook-logo").start()
 
 
 def _quietly(find: Callable[[Mapping[str, Any]], str], entry: Mapping[str, Any]) -> str:

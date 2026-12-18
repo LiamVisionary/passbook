@@ -725,7 +725,8 @@ def _queue(app: str, keys: list[str], reason: str,
             # name ("Claude Code (not verified)") is the exception that stands out. Liam, 2026-12-18: "We need
             # to try to find a way to verify apps properly so that we have a much better sense of like what we
             # should allow or what we should not allow."
-            "signed_by": _signer_of(agent, caller),
+            "signed_by": (signed_by := _signer_of(agent, caller)),
+            "signed_logo": _publisher_logo(signed_by, root),
             **({"scan_purpose": access.SCAN_PURPOSE} if agent == access.SCAN_AGENT else {}),
             # The account the agent says it is signed in to (its word), and what the
             # system reports about the asking process: its folder, the app it runs
@@ -3198,6 +3199,32 @@ def _schedule_scan(payload: Mapping[str, Any], root: Path | None) -> dict[str, A
 
 # Who publishes each agent PassBook checks by signature (passbook_peer.AGENT_SIGNERS), in words for a card.
 _AGENT_PUBLISHERS = {"claude-code": "Anthropic", "codex": "OpenAI"}
+# The Balances provider whose logo is the publisher's own (passbook_logos: from the provider's own site).
+_PUBLISHER_LOGOS = {"Anthropic": "anthropic", "OpenAI": "openai-api"}
+
+
+def _publisher_logo(publisher: str, root: Path | None) -> str:
+    """The publisher's logo for its card, as a `data:` address, or "" until PassBook has one.
+
+    The one Balances keeps, so one fetch serves both. Never fetched while a request waits: a missing one is
+    looked for in the background, for the next card. Liam, 2026-12-18: "signed by Anthropic. It should be
+    cool if it also showed the logo."
+    """
+    provider = _PUBLISHER_LOGOS.get(publisher, "")
+    if not provider:
+        return ""
+    try:
+        import passbook_balances
+        import passbook_logos
+        home = store_root(root)
+        found = passbook_logos.kept_icon(home, provider)
+        if not found:
+            entry = next((item for item in passbook_balances.PROVIDERS if item["id"] == provider), None)
+            if entry is not None:
+                passbook_logos.fetch_later(home, entry)
+        return found
+    except Exception:  # noqa: BLE001 - a logo is decoration; the name is the fact
+        return ""
 
 
 def _signer_of(agent: str, caller: Mapping[str, Any] | None) -> str:

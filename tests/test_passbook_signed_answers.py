@@ -136,6 +136,24 @@ def test_a_card_says_who_signed_the_agent_and_a_borrowed_name_is_signed_by_nobod
     assert broker._signer_of("hermes", {"pid": 303}) == "", "nobody checks a name with no signer"
 
 
+def test_the_card_shows_the_publishers_logo_from_balances_and_never_waits_for_one(tmp_path, monkeypatch):
+    """Liam, 2026-12-18: "signed by Anthropic. It should be cool if it also showed the logo"."""
+    import passbook_logos
+    fetched: list[str] = []
+    started: list[str] = []
+    found = lambda entry: fetched.append(entry["id"]) or "data:image/png;base64,QQ=="  # noqa: E731
+    monkeypatch.setattr(passbook_logos, "_fetch", lambda *_: (_ for _ in ()).throw(AssertionError("no network")))
+    monkeypatch.setattr(passbook_logos, "fetch_later", lambda root, entry: started.append(entry["id"]))
+
+    assert broker._publisher_logo("Anthropic", tmp_path) == "", "none kept yet: the card shows the name alone"
+    assert started == ["anthropic"] and fetched == [], "looked for in the background, never while a request waits"
+    passbook_logos.icons(tmp_path, [{"id": "openai-api", "console_url": "https://platform.openai.com/"}], find=found)
+    assert fetched == ["openai-api"]
+    assert broker._publisher_logo("OpenAI", tmp_path) == "data:image/png;base64,QQ==", "the one Balances keeps"
+    assert started == ["anthropic"], "a kept logo is not looked for again"
+    assert broker._publisher_logo("", tmp_path) == "" and broker._publisher_logo("Hermes Inc", tmp_path) == ""
+
+
 def test_what_passbook_itself_started_is_its_owners_and_nothing_else_is(machine):
     assert broker._linked_owner({"pid": 102}, "main", None) == "PassBook"
     assert broker._linked_owner({"pid": 100}, "main", None) == "", "the app is not above itself"

@@ -112,7 +112,7 @@ def test_push_only_suggests_signin_when_locked(machine, monkeypatch, capsys):
         return real_ask(payload, **kwargs)
 
     monkeypatch.setattr(passbook_broker, "_ask", answer)
-    for reason, message in [("declined", "did not allow"), ("no answer in time", "30 minutes"),
+    for reason, message in [("declined", "did not allow"), ("no answer in time", "expired request leaves PassBook"),
                             ("", "open")]:
         assert cli._value_for_push("API_KEY", "passbook-push") == ("", 1)
         err = capsys.readouterr().err

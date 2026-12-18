@@ -79,6 +79,11 @@ def _local_use(arguments, _state):
     return passbook_managed_cli.authorize_use(operation, wait)
 
 
+# The tools that hand a key's value to the agent itself. A store connected to an app never does that. Running a
+# command or a request with a key does reach one: the broker asks its owner first (passbook_broker._owner_only).
+_VALUE_TOOLS = frozenset({"get_credential", "get_oauth_token"})
+
+
 def _managed_store(state):
     return (Path(state.get("root") or passbook.root()) / "passbook-managed.json").exists()
 
@@ -1115,9 +1120,9 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
                 "is for trusted programs and does not isolate arbitrary agent code. "
                 "A key may need its owner's approval first: the call waits while they "
                 "answer. `declined` is their answer, not an error to work around. "
-                "`no answer in time` means they have not answered yet: the request stays "
-                "open in PassBook for 30 minutes, so tell them, and call again once they "
-                "say they allowed it. Never approve a request yourself."
+                "`no answer in time` means they did not answer while it waited: an "
+                "expired request leaves PassBook, so tell them, and call again when they "
+                "are there. Never approve a request yourself."
             ),
         })
 
@@ -1130,7 +1135,7 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
     if method == "tools/list":
         client = _managed_client()
         if client or _managed_store(state):
-            safe = [tool for tool in TOOLS if tool["name"] not in {"get_credential", "get_oauth_token", "run_with_credentials", "proxy_request"}]
+            safe = [tool for tool in TOOLS if tool["name"] not in _VALUE_TOOLS]
             if client:
                 return _result(request_id, {"tools": safe + client.TOOLS})
             from passbook_managed_client import TOOLS as managed_tools
@@ -1143,9 +1148,10 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
     if method == "tools/call":
         name = str(params.get("name") or "")
         client = _managed_client()
-        if (client or _managed_store(state)) and name in {"get_credential", "get_oauth_token", "run_with_credentials", "proxy_request"}:
+        if (client or _managed_store(state)) and name in _VALUE_TOOLS:
             return _result(request_id, _content({"ok": False, "code": "managed-connection-required",
-                "error": "Use credential_use through your connected host app. This workspace does not give credentials to agent processes."}))
+                "error": "This workspace never hands a key's value to an agent. Use credential_use, "
+                         "run_with_credentials or proxy_request: each asks its owner in PassBook."}))
         handler = ({"credential_use": client.use, "credential_status": client.status}.get(name) if client else None) or HANDLERS.get(name)
         if not client and name == "credential_use" and _managed_store(state):
             handler = _local_use

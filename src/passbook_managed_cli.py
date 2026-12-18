@@ -99,8 +99,8 @@ def integration(_args: Any) -> int:
     return 0 if answer.get("ok") else 1
 
 
-LATE_WORDS = ("Its owner has not answered yet. The request stays open in PassBook for 30 minutes: tell them, "
-              "and run the same command again once they allow it.")
+LATE_WORDS = ("Its owner did not answer while it waited, and an expired request leaves PassBook. Tell them, "
+              "and run the same command again when they are there.")
 
 
 def _request_cards() -> bool:

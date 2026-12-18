@@ -136,9 +136,10 @@ def test_a_yes_after_the_agent_stopped_waiting_lets_its_next_try_through(machine
     monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", "0.3")
     first = passbook_broker._handle(_payload(), root=machine["root"])
     assert not first["ok"] and "no answer in time" in first["why"][KEY]
-    late = passbook_broker.pending()
+    assert passbook_broker.pending() == [], "an expired request leaves the screen (Liam 2026-12-18)"
+    late = passbook_broker.pending(kept=True)
     assert len(late) == 1 and late[0]["kind"] == "send" and late[0].get("stopped"), \
-        "an unanswered question stays answerable for a while"
+        "it is still kept, so a Touch ID answer already raised for it lands"
 
     answered = passbook_broker.resolve(late[0]["id"], approve=True)
     assert answered["ok"] and answered["late"]

@@ -59,8 +59,9 @@ def test_redirect_does_not_forward_agent_capability(host):
 def test_managed_mcp_removes_and_refuses_plaintext_tools_even_when_called_directly(host):
     tools = mcp.handle({"id": 1, "method": "tools/list"}, {})["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert {"credential_use", "credential_status"} <= names
-    for name in ("get_credential", "get_oauth_token", "run_with_credentials", "proxy_request"):
+    # Running a command or a request with a key asks its owner in the broker; only a value never reaches the agent.
+    assert {"credential_use", "credential_status", "run_with_credentials", "proxy_request"} <= names
+    for name in ("get_credential", "get_oauth_token"):
         assert name not in names
         reply = mcp.handle({"id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}}, {})
         assert reply["result"]["structuredContent"]["code"] == "managed-connection-required"

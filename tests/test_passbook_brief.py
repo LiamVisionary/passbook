@@ -166,6 +166,22 @@ def test_the_brief_points_at_the_mcp_server():
     assert "passbook mcp" in brief.block()
 
 
+def test_the_brief_routes_connected_workspaces_to_an_operation_before_run():
+    from passbook_managed_authorize import _binding
+    from passbook_managed_use import _normalize
+    import json
+
+    text = brief.block()
+    assert text.index("credential_use") < text.index("passbook run")
+    assert "requires a verified connection" in text and "passbook use" in text
+    assert "idempotencyKey" in text and "Declined means stop" in text
+    example = json.loads(next(row for row in text.splitlines() if row.startswith("    {")))
+    normalized = _normalize({**example, "agentId": "codex", "agentName": "Codex", "project": ""},
+                            _binding({"installationId": "test"}, ""), owner_window=True)
+    assert normalized["keys"] == ["SERVICE_KEY"]
+    assert normalized["destination"] == "https://service.example/status"
+
+
 def test_the_brief_is_short_enough_to_carry_everywhere():
     """It is prepended to every prompt in every session of every runtime, so
     length is a running cost rather than a one-off.

@@ -634,13 +634,22 @@ def _ask_touch_id(request_id: str, span: str) -> None:
     threading.Thread(target=go, daemon=True, name="passbook-touch-id").start()
 
 
-def pending() -> list[dict[str, Any]]:
-    """Requests waiting on a person, and the ones whose agent stopped waiting. Key names, never values."""
+def pending(kept: bool = False) -> list[dict[str, Any]]:
+    """Requests a program is waiting on a person for. Key names, never values.
+
+    A request whose agent stopped waiting has expired and is not shown. Liam, 2026-12-18: "if I get a lot of requests
+    while I'm asleep or I'm away from the computer, they stack up like crazy ... like 100 clicks in PassBook ... If
+    requests expire, they should just be removed from the screen." It is still kept for LATE_SECONDS, unseen, so the
+    same agent's next try joins it (`_open_request`) and brings back one card rather than adding another. One its
+    owner is answering already stays: Touch ID was raised for it (`touch_id`, picked in the agent's chat), or it was
+    opened ahead of its re-run by such an answer (`_ahead`). `kept` lists the expired ones as well, for a check."""
     with _PENDING_LOCK:
         _sweep_late(time.time())
         # An answered one stays here for the instant its waiting command takes to collect the answer.
         return [{key: value for key, value in item.items() if key != "event" and not key.startswith("_")}
-                for item in _PENDING.values() if not item.get("decision")]
+                for item in _PENDING.values()
+                if not item.get("decision")
+                and (kept or not item.get("_stopped_at") or item.get("_ahead") or item.get("touch_id"))]
 
 
 def _queue(app: str, keys: list[str], reason: str,
@@ -1282,8 +1291,8 @@ def _guard_commands(allowed: list[str], refused: list, command: Sequence[str], p
     if decision == "approve":
         keeping.extend(unbound)
     else:
-        waited = (f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
-                  f"and once allowed the next try goes through")
+        waited = ("no answer in time; its card leaves PassBook when the wait ends,"
+                  " so tell its owner and try again once they are at PassBook")
         refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
     return keeping
 
@@ -2436,16 +2445,22 @@ def _refresh_standing(workspace: str, root: Path | None) -> None:
 
 
 def _resolve_values(keys: Iterable[str], *, workspace: str = "", root: Path | None = None,
-                    app: str = "", guardsync: bool = False) -> dict[str, str]:
+                    app: str = "", guardsync: bool = False,
+                    owner_allowed: Iterable[str] = ()) -> dict[str, str]:
     """Open exactly these keys, here, inside the broker. Never sent onward.
 
     `app` is who the values are for. It only matters to a key with standing
     access, which that app may still receive while the vault is locked.
+
+    A store connected to an app (`passbook_integrations.managed_workspace`) is opened only for
+    `owner_allowed`: the keys of it that its owner answered for in this very call (`_decide_many`,
+    `_owner_only`). Nothing else ever reads one, and no standing access reaches one.
     """
     import passbook_integrations
 
     keys = list(keys)
     wanted = set(keys)
+    owner_allowed = set(owner_allowed) & wanted
 
     source = _workspace_environ(workspace, root)
     workspace = source["HIVE_WORKSPACE"]
@@ -2462,6 +2477,9 @@ def _resolve_values(keys: Iterable[str], *, workspace: str = "", root: Path | No
             available.pop(name, None)
         owner = workspace if path == selected else passbook.ROOT_WORKSPACE_ID
         if passbook_integrations.managed_workspace(owner, store_root(root)):
+            mine = {name: value for name, value in raw.items() if name in owner_allowed}
+            if mine:
+                available.update(_unsealer(mine, owner))
             continue
         opened = _unsealer(raw, owner, guardsync=guardsync)
         opened.update(_standing(app, owner, raw, opened, wanted, root))
@@ -2475,7 +2493,20 @@ def _resolve_values(keys: Iterable[str], *, workspace: str = "", root: Path | No
     return {key: available[key] for key in keys if available.get(key)}
 
 
+# What a broker before 1.10.86 answered for a key of a store connected to an app, before asking anyone. A newer
+# command line can still meet one (`request_through_broker`).
 _MANAGED_OWNER_REFUSAL = "This key's owning workspace requires a verified connection."
+
+
+def _owner_only(verdict: Mapping[str, Any], app: str, key: str, *, root: Path | None,
+                workspace: str, agent: str) -> Mapping[str, Any]:
+    """A key only its owner's own answer lets through: a `passbook use` operation, or a key of a store connected to
+    an app. A rule written for commands ("always") is not that answer; a span the owner picked on the request card
+    (`access.session_covers`) is. A refusal the owner set stays a refusal."""
+    if verdict["outcome"] != "grant" or verdict.get("session"):
+        return verdict
+    covered = access.session_covers(app, key, root=root, workspace=workspace, agent=agent)
+    return verdict if covered else {"outcome": "ask"}
 
 
 def _managed_owned_names(workspace: str, root: Path | None) -> set[str]:
@@ -2914,20 +2945,19 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
     value never reaches the caller, so a key in a connected workspace may be asked about here. Only its
     owner's own answer lets it through: a rule that says "always" does not, because until 2026-12-11 every
     such use was asked about and a rule written for commands was never a yes to this.
+
+    A key of a store connected to an app is held to the same answer here (`_owner_only`): it used to be refused
+    outright, before its owner was ever asked (Liam, 2026-12-14 and 2026-12-18: a built-in refusal is to be an ask).
     """
-    protected = set() if operation else _managed_owned_names(workspace, root)
+    connected = set() if operation else _managed_owned_names(workspace, root)
     allowed, refused, asked = [], [], []
     for key in keys:
-        if key in protected:
-            refused.append((key, _MANAGED_OWNER_REFUSAL))
-            continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
         if exact_action and verdict["outcome"] == "grant":
             verdict = {"outcome": "ask"}
-        if operation and verdict["outcome"] == "grant" and not verdict.get("session"):
-            covered = access.session_covers(app, key, root=root, workspace=workspace, agent=agent)
-            verdict = verdict if covered else {"outcome": "ask"}
+        if operation or key in connected:
+            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
@@ -3285,13 +3315,13 @@ def _chat_offer(payload: Mapping[str, Any], root: Path | None,
     agent = _agent_of(payload)
     wanted = [str(k).strip() for k in (payload.get("keys") or []) if str(k).strip()]
     policy = read_policy(root)
-    protected = _managed_owned_names(workspace, root)
+    connected = _managed_owned_names(workspace, root)
     asked = []
     for key in wanted:
-        if key in protected:
-            continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=workspace, project=project, agent=agent)
+        if key in connected:
+            verdict = _owner_only(verdict, app, key, root=root, workspace=workspace, agent=agent)
         if verdict["outcome"] == "ask":
             asked.append(key)
     if not asked:
@@ -3515,11 +3545,11 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
     allowed = _guard_commands(allowed, refused, command, policy, app=app, reason=reason, workspace=workspace,
                               project=project, root=root, payload=payload, caller=caller)
 
-    values = _resolve_values(allowed, workspace=workspace, root=root, app=app)
+    values = _resolve_values(allowed, workspace=workspace, root=root, app=app, owner_allowed=allowed)
     missing = [key for key in allowed if key not in values]
     if allowed:
         _refresh_if_needed(allowed, root, workspace=workspace)
-        values = _resolve_values(allowed, workspace=workspace, root=root, app=app)
+        values = _resolve_values(allowed, workspace=workspace, root=root, app=app, owner_allowed=allowed)
 
     token = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
     answer = passbook_grant.spawn(
@@ -3560,7 +3590,7 @@ def _spawn(payload: Mapping[str, Any], root: Path | None,
 # able to approve the agent using whatever it's trying to use for the 1 week, 1 day, whatever ... I don't want to get
 # 5 of these requests for 5 things he needs to do in Cloudflare". And: "I'm not even getting notifications for this."
 #
-# A workspace connected to an app refuses `passbook run` and the MCP tools (`_managed_refusal`), so an agent working
+# A workspace connected to an app refused `passbook run` and the MCP tools until 1.10.86, so an agent working
 # outside that app had one door left, `passbook use`, and that door had an approval of its own: a window that took
 # the vault password, allowed one request, offered no span, raised no notification and never reached the notch or a
 # phone. Every request after the first asked again.
@@ -3865,8 +3895,8 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
             else:
                 waited = ("no answer in time; this request is asked about every time, so try it again when its "
                           "owner can answer" if risk else
-                          f"no answer in time; it stays open in PassBook for {LATE_SECONDS // 60} minutes, "
-                          f"and once allowed the next try goes through")
+                          "no answer in time; its card leaves PassBook when the wait ends,"
+                          " so tell its owner and try again once they are at PassBook")
                 refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
     return allowed, refused
 
@@ -3932,7 +3962,7 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
                 "why": {key: why for key, why in refused}}
 
     _refresh_if_needed(allowed, root, workspace=workspace)
-    values = _resolve_values(allowed, workspace=workspace, root=root, app=app)
+    values = _resolve_values(allowed, workspace=workspace, root=root, app=app, owner_allowed=allowed)
     answer = passbook_grant.proxy(
         {"url": url, "method": payload.get("method"), "headers": headers, "body": body},
         values, timeout=float(payload.get("timeout") or 30.0))
@@ -4060,7 +4090,7 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
 
     if allowed:
         _refresh_if_needed(allowed, root, workspace=workspace)
-    values = _resolve_values(allowed, workspace=workspace, root=root, app=app)
+    values = _resolve_values(allowed, workspace=workspace, root=root, app=app, owner_allowed=allowed)
     token = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
 
     if refused:
@@ -4147,22 +4177,6 @@ def _spawn_streaming(payload: Mapping[str, Any], root: Path | None,
     # Without the token: it is the command's, not the caller's (see `_spawn`).
     send({"t": "end", **{name: value for name, value in answer.items() if name != "grant"},
           "workspace": workspace, **captured})
-
-
-def _managed_refusal(payload: Mapping[str, Any], root: Path | None) -> dict[str, Any] | None:
-    import passbook_integrations
-    selected = _workspace_environ(str(payload.get("workspace") or ""), root)
-    workspace = selected["HIVE_WORKSPACE"]
-    if not passbook_integrations.managed_workspace(workspace, store_root(root)):
-        return None
-    keys = [str(key) for key in (payload.get("keys") or passbook.key_names(selected))]
-    why = "This workspace uses verified connections. Request access through your connected app."
-    _record("denied", keys or ["*"], app=str(payload.get("app") or "unknown"),
-            granted=False, reason=why, workspace=workspace, root=root)
-    # A read refusal is a reply, not a missing broker. Returning ok=false here
-    # would trigger legacy clients' plaintext-file fallback.
-    return {"ok": payload.get("op") == "request", "granted": {}, "denied": keys,
-            "why": {key: why for key in keys}, "error": why, "code": "managed-connection-required"}
 
 
 WEB_LINK_SYNC_SECONDS = 15 * 60
@@ -4732,10 +4746,6 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         except ValueError:
             return {"ok": False, "error": "invalid workspace"}
         payload = {**payload, "workspace": selected["HIVE_WORKSPACE"]}
-    if operation in {"request", "spawn", "proxy", "unlock", "chat_offer"}:
-        refusal = _managed_refusal(payload, root)
-        if refusal is not None:
-            return refusal
     if operation == "status":
         # Names only, like every other status surface in this standard.
         policy = read_policy(root)
@@ -4748,7 +4758,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _guardsync(payload, root, caller)
     if operation == "pending":
         progress = {"sync": _LIVE.status()} if payload.get("sync") and _LIVE else {}
-        return {"ok": True, "pending": pending(), **progress}
+        return {"ok": True, "pending": pending(kept=bool(payload.get("kept"))), **progress}
     if operation == "owner-copy":
         return _owner_copy(payload, root, caller)
     if operation == "repair-plaintext":
@@ -4855,7 +4865,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     asking_project = str(payload.get("project") or "")
     wanted = [str(key).strip() for key in (payload.get("keys") or []) if str(key).strip()]
 
-    protected = _managed_owned_names(asking_workspace, root)
+    connected = _managed_owned_names(asking_workspace, root)
     agent = _agent_of(payload)
     # A process this broker started is asking for what it was started with. Its
     # owner already answered for those keys when the command was allowed to run,
@@ -4865,11 +4875,10 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         born.get("workspace") or passbook.ROOT_WORKSPACE_ID) == asking_workspace else set()
     allowed, refused, asked = [], [], []
     for key in wanted:
-        if key in protected:
-            refused.append((key, _MANAGED_OWNER_REFUSAL))
-            continue
         verdict = access.decide_key(app, key, policy, root=root,
                                     workspace=asking_workspace, project=asking_project, agent=agent)
+        if key in connected:
+            verdict = _owner_only(verdict, app, key, root=root, workspace=asking_workspace, agent=agent)
         if verdict["outcome"] == "grant":
             allowed.append(key)
         elif verdict["outcome"] == "refuse":
@@ -4967,7 +4976,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         # Before reading: renew any sign-in among these keys that is about to
         # expire, so what the caller receives actually works.
         _refresh_if_needed(allowed, root, workspace=asking_workspace)
-    granted = _resolve_values(allowed, workspace=asking_workspace, root=root, app=app)
+    granted = _resolve_values(allowed, workspace=asking_workspace, root=root, app=app,
+                              owner_allowed=allowed)
     missing = [key for key in allowed if key not in granted]
 
     if allowed:
@@ -5120,11 +5130,7 @@ def _serve_request(connection: socket.socket, root: Path | None, resources: cont
             # Answers in frames rather than one object, and for as long as the
             # child runs. It writes to the connection itself and there is
             # nothing left to send afterwards.
-            refusal = _managed_refusal(payload, root)
-            if refusal:
-                connection.sendall((json.dumps({"t": "end", **refusal}) + "\n").encode("utf-8"))
-            else:
-                _spawn_streaming(payload, root, caller, connection)
+            _spawn_streaming(payload, root, caller, connection)
             return
         answer = _handle(payload, root, caller)
     except (OSError, ValueError, UnicodeDecodeError):

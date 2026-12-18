@@ -523,16 +523,34 @@ def test_a_guarded_key_is_never_asked_about_in_chat(checked):
 # ── an answer that comes after its agent stopped waiting ──────────────────
 #
 # Liam, 2026-12-01: "by the time I get to it, the request is already bad and the agent already said
-# it timed out." A request to use keys now stays answerable for LATE_SECONDS after its agent stops
-# waiting; a late Allow lets the next try through once; a try while one is open joins it.
+# it timed out." A request to use keys stayed answerable for LATE_SECONDS after its agent stopped
+# waiting. Liam, 2026-12-18: a night away left about a hundred of them to decline one by one, "If
+# requests expire, they should just be removed from the screen." So an expired one is not shown. It is
+# kept, unseen, for LATE_SECONDS: a try while one is open, waiting or stopped, joins it, so the same
+# agent asking again brings back one card. A late answer given to one by id still leaves a pass.
+
+
+def _kept(**wanted) -> list[dict]:
+    """Every unanswered request the broker keeps, on the screen or not."""
+    items = (passbook_broker._ask({"op": "pending", "kept": True}) or {}).get("pending") or []
+    return [item for item in items if all(item.get(name) == value for name, value in wanted.items())]
+
+
+@pytestmark_broker
+def test_a_request_whose_agent_stopped_waiting_leaves_the_screen(checked):
+    first = _use()
+    assert first["denied"] == ["ALPHA"] and first["why"]["ALPHA"] == "no answer in time"
+    assert _listed() == [], "expired, so it is not on the screen"
+    kept = _kept()
+    assert [item["keys"] for item in kept] == [["ALPHA"]] and kept[0].get("stopped"), "kept, unseen, for its next try"
 
 
 @pytestmark_broker
 def test_a_late_allow_lets_the_next_try_through_once(checked):
     first = _use()
     assert first["denied"] == ["ALPHA"] and first["why"]["ALPHA"] == "no answer in time"
-    stopped = _waiting()
-    assert stopped["keys"] == ["ALPHA"] and stopped.get("stopped"), "it stays in PassBook, marked as stopped"
+    stopped = _kept()[0]
+    assert stopped["keys"] == ["ALPHA"] and stopped.get("stopped")
 
     late = _resolve(stopped["id"], password=PASSWORD)
     assert late["ok"] is True and late["late"] is True
@@ -571,14 +589,10 @@ def test_a_try_while_one_is_open_joins_it_instead_of_asking_again(checked):
 @pytestmark_broker
 def test_a_try_after_it_stopped_waiting_brings_the_same_request_back(checked):
     _use()
-    stopped = _waiting()
+    stopped = _kept()[0]
     box, thread = _background(_use)
-    deadline = time.monotonic() + 5
     again = _waiting()
-    while again.get("stopped") and time.monotonic() < deadline:
-        time.sleep(0.05)
-        again = _waiting()
-    assert again["id"] == stopped["id"] and not again.get("stopped"), "the same card, waiting again"
+    assert again["id"] == stopped["id"] and not again.get("stopped"), "the same card, back on the screen"
     assert len((passbook_broker._ask({"op": "pending"}) or {}).get("pending") or []) == 1
     passbook_broker._ask({"op": "resolve", "id": again["id"], "approve": False})
     thread.join(timeout=20)
@@ -667,10 +681,10 @@ def test_a_month_grants_the_same_agents_other_requests_for_those_keys(agents):
 def test_a_month_clears_a_stopped_request_and_its_agent_gets_in_next_time(agents):
     stopped = _use(app="hive-brain", agent="claude-code", project="one")
     assert stopped["denied"] == ["ALPHA"]
-    assert _card(app="hive-brain")["stopped"]
+    assert _kept(app="hive-brain")[0]["stopped"] and _listed() == []
     asking = _background(lambda: _use(app="passbook-run", agent="claude-code", project="two"))
 
-    _resolve(_card(2, app="passbook-run")["id"], remember="30d", password=PASSWORD)
+    _resolve(_card(app="passbook-run")["id"], remember="30d", password=PASSWORD)
 
     assert _listed() == []
     asking[1].join(timeout=20)
@@ -721,7 +735,7 @@ def test_another_agents_waiting_request_is_still_the_owners_to_answer(agents):
 def test_another_agents_stopped_request_is_cleared_and_not_granted(agents):
     assert _use(app="passbook-run", agent="codex")["denied"] == ["ALPHA"]
     mine = _background(lambda: _use(app="passbook-run", agent="claude-code"))
-    answer = _resolve(_card(2, agent="claude-code")["id"], remember="30d", password=PASSWORD)
+    answer = _resolve(_card(agent="claude-code")["id"], remember="30d", password=PASSWORD)
     mine[1].join(timeout=20)
 
     assert answer["settled"]["cleared"] == 1 and _listed() == [], "off the screen"
@@ -1348,8 +1362,8 @@ def test_an_unanswered_key_says_nobody_answered(sealed_checked):
     ran = _run_as("claude-code")
 
     assert ran.stdout.strip() == "held 0"
-    assert "Not allowed: ALPHA: its owner has not answered yet" in ran.stderr
-    assert "run the same command again once they allow it" in ran.stderr, "not yet is not a no"
+    assert "Not allowed: ALPHA: its owner did not answer while it waited" in ran.stderr
+    assert "run the same command again when they are there" in ran.stderr, "not yet is not a no"
     assert "Sign in" not in ran.stderr and "encrypted" not in ran.stderr
 
 
@@ -1602,7 +1616,7 @@ def test_a_run_from_another_chat_gets_nothing(claude_chat, checked):
     ran = _run_in_chat(chat="another-chat-0000-4000-8000-000000000002")
 
     assert ran.stdout.strip() == "held 0"
-    assert "has not answered yet" in ran.stderr
+    assert "did not answer while it waited" in ran.stderr
 
 
 @pytestmark_broker
@@ -1631,7 +1645,7 @@ def test_a_ticket_for_one_command_does_not_run_another(claude_chat, checked):
     ran = _run_in_chat()  # a different command, same keys
 
     assert ran.stdout.strip() == "held 0"
-    assert "has not answered yet" in ran.stderr, "it asked in PassBook instead"
+    assert "did not answer while it waited" in ran.stderr, "it asked in PassBook instead"
 
 
 @pytestmark_broker
@@ -1701,7 +1715,7 @@ def test_an_allow_a_hook_gave_is_not_the_owners(claude_chat, checked):
     ran = _run_in_chat()
 
     assert ran.stdout.strip() == "held 0"
-    assert "has not answered yet" in ran.stderr, "it asked in PassBook instead"
+    assert "did not answer while it waited" in ran.stderr, "it asked in PassBook instead"
     rows = [row.get("reason", "") for row in passbook_stamp.read_stamps(limit=50)]
     assert any("a hook answered Claude Code's prompt" in reason for reason in rows)
     assert not any("allowed in Claude Code's prompt" in reason for reason in rows)
@@ -1856,7 +1870,7 @@ def test_a_week_picked_in_the_question_card_is_answered_in_passbook(claude_chat,
     assert again["step"] == "window"
     ran = _run_in_chat()
 
-    assert ran.stdout.strip() == "held 0" and "has not answered yet" in ran.stderr
+    assert ran.stdout.strip() == "held 0" and "did not answer while it waited" in ran.stderr
     assert access.sessions() == [], "a week is never granted from the chat"
     # Liam, 2026-12-02: pressing "1 week" did nothing he could see. PassBook's app is now asked to raise Touch ID
     # for this very request and span at once (app/src-tauri/src/answer.rs); the request says which span it was.
@@ -1879,7 +1893,7 @@ def test_touch_id_is_asked_for_only_a_span_the_request_offers(claude_chat, check
         return
     assert again["step"] == "window"
     _run_in_chat()
-    assert _waiting()["touch_id"] == span, "a span typed under Other that PassBook does not offer is left to the window"
+    assert _kept()[0]["touch_id"] == span, "a span typed under Other that PassBook does not offer is left to the window"
     asked = any("PassBook asked for Touch ID at once" in row.get("reason", "") for row in passbook_stamp.read_stamps(limit=40))
     assert asked is bool(span)
 
@@ -1892,7 +1906,7 @@ def test_touch_id_is_asked_once_and_only_for_the_request_it_was_picked_for(claud
     _answered(claude_chat, "1 week", keys=("BETA",))
     assert _question(claude_chat, keys=("BETA",))["step"] == "window"
     _run_in_chat()  # asks for ALPHA, not BETA
-    assert _waiting()["touch_id"] == "", "a week picked for BETA raises nothing for ALPHA"
+    assert _kept()[0]["touch_id"] == "", "a week picked for BETA raises nothing for ALPHA"
 
 
 @pytestmark_broker

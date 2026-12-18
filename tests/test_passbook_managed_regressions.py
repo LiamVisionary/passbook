@@ -166,52 +166,87 @@ def inherited_managed_main(root):
     return app
 
 
+@pytest.fixture
+def owner(monkeypatch):
+    """The owner's answer on the request card, and every key it was asked about.
+
+    A key of a store connected to an app used to be refused before anyone was asked. Since 1.10.86 it is asked
+    about, and only its owner's own answer opens it (Liam, 2026-12-14 and 2026-12-18)."""
+    class Owner:
+        says = "deny"
+        asked: list[list[str]] = []
+
+    def queue(app, keys, reason, *args, **kwargs):
+        Owner.asked.append(sorted(keys))
+        return "synthetic-request", None
+
+    Owner.asked = []
+    monkeypatch.setattr(broker, "_queue", queue)
+    monkeypatch.setattr(broker, "_await_decision", lambda request_id, event: Owner.says)
+    return Owner
+
+
 @pytest.mark.parametrize("disconnected", [False, True])
-def test_legacy_reads_refuse_inherited_managed_owner_but_keep_local_values(root, inherited_managed_main, disconnected):
+def test_legacy_reads_ask_the_owner_for_an_inherited_managed_key_and_keep_local_values(
+        root, inherited_managed_main, owner, disconnected):
     app = inherited_managed_main
     if disconnected:
         assert app.call("revoke", {"disconnect": True})["ok"]
     result = broker._handle({"op": "request", "workspace": "legacy", "app": "legacy-reader",
                             "keys": ["MANAGED_ONLY", "LOCAL_ONLY", "LOCAL_OVERRIDE"]}, root)
+    assert owner.asked == [["MANAGED_ONLY"]]
     assert result["granted"] == {"LOCAL_ONLY": "synthetic-local-only", "LOCAL_OVERRIDE": "synthetic-local-override"}
-    assert result["denied"] == ["MANAGED_ONLY"] and result["missing"] == []
-    assert "verified connection" in result["why"]["MANAGED_ONLY"]
+    assert result["denied"] == ["MANAGED_ONLY"] and result["why"]["MANAGED_ONLY"] == "declined"
     direct = broker._handle({"op": "request", "workspace": "main", "keys": ["MANAGED_ONLY"]}, root)
-    assert direct["code"] == "managed-connection-required" and not direct["granted"]
+    assert not direct["granted"] and direct["denied"] == ["MANAGED_ONLY"] and owner.asked[-1] == ["MANAGED_ONLY"]
     alias = broker._handle({"op": "request", "workspace": "unregistered-alias", "keys": ["MANAGED_ONLY"]}, root)
     assert alias["denied"] == ["MANAGED_ONLY"] and not alias["granted"]
 
 
-def test_legacy_spawn_never_receives_an_inherited_managed_value(root, inherited_managed_main):
+def test_a_standing_rule_is_not_the_owners_answer_for_a_managed_key(root, inherited_managed_main, owner):
+    policy = access.read_policy(root)
+    policy["default"] = "allow"
+    access.write_policy(policy, root)
+    result = broker._handle({"op": "request", "workspace": "legacy", "app": "legacy-reader",
+                            "keys": ["MANAGED_ONLY", "LOCAL_ONLY"]}, root)
+    assert owner.asked == [["MANAGED_ONLY"]]
+    assert result["granted"] == {"LOCAL_ONLY": "synthetic-local-only"}
+
+
+@pytest.mark.parametrize("says", ["deny", "approve"])
+def test_legacy_spawn_receives_an_inherited_managed_value_only_on_the_owners_yes(
+        root, inherited_managed_main, owner, says):
+    owner.says = says
     result = broker._handle({"op": "spawn", "workspace": "legacy", "app": "legacy-runner",
         "keys": ["MANAGED_ONLY", "LOCAL_ONLY", "LOCAL_OVERRIDE"],
-        "command": [sys.executable, "-c", "import os; print('protected' if not os.environ.get('MANAGED_ONLY') "
+        "command": [sys.executable, "-c", "import os; print('managed' if os.environ.get('MANAGED_ONLY') == "
+                    "'synthetic-managed-main' else 'protected' if not os.environ.get('MANAGED_ONLY') "
                     "and os.environ.get('LOCAL_ONLY') == 'synthetic-local-only' "
                     "and os.environ.get('LOCAL_OVERRIDE') == 'synthetic-local-override' else 'wrong')"]}, root)
-    assert result["ok"] and result["stdout"].strip() == "protected"
-    assert result["denied"] == ["MANAGED_ONLY"] and result["missing"] == []
+    assert owner.asked == [["MANAGED_ONLY"]]
+    assert result["ok"] and result["missing"] == []
+    if says == "approve":
+        assert result["stdout"].strip() == "managed" and not result.get("denied")
+    else:
+        assert result["stdout"].strip() == "protected" and result["denied"] == ["MANAGED_ONLY"]
 
 
-def test_managed_refusal_does_not_tell_codex_to_sign_in(root, inherited_managed_main, monkeypatch, capsys):
+def test_check_of_a_managed_key_says_its_owner_is_asked_and_asks_nobody(
+        root, inherited_managed_main, owner, monkeypatch, capsys):
     import passbook_cli as cli
 
-    real_ask = broker._ask
-
-    def transport(payload, **kwargs):
-        if payload.get("op") in {"request", "vault", "ping"}:
-            return broker._handle(payload, root)
-        return real_ask(payload, **kwargs)
-
-    monkeypatch.setattr(broker, "_ask", transport)
+    monkeypatch.setattr(broker, "_ask", lambda payload, **kwargs: broker._handle(payload, root))
     monkeypatch.setenv("HIVE_WORKSPACE", "main")
-    assert cli.main(["check", "MANAGED_ONLY"]) != 0
+    assert cli.main(["check", "MANAGED_ONLY"]) == 0
     output = capsys.readouterr()
-    assert "use passbook use to open an approval" in output.out.lower()
-    assert "passbook signin" not in output.err
+    assert "its owner is asked before each use" in output.out
+    assert "verified connection" not in output.out + output.err and "passbook signin" not in output.err
+    assert owner.asked == []
 
 
 @pytest.mark.parametrize("workspace", ["main", "legacy"])
-def test_push_reports_managed_refusal_even_when_signed_in(root, inherited_managed_main, monkeypatch, capsys, workspace):
+def test_push_of_a_managed_key_asks_its_owner_and_stops_on_a_no(
+        root, inherited_managed_main, owner, monkeypatch, capsys, workspace):
     import passbook_cli as cli
     import passbook_services as services
 
@@ -228,23 +263,31 @@ def test_push_reports_managed_refusal_even_when_signed_in(root, inherited_manage
     monkeypatch.setenv("HIVE_WORKSPACE", workspace)
     assert cli.main(["push", "MANAGED_ONLY", "--to", "wrangler:edge"]) == 1
     output = capsys.readouterr()
-    assert "verified connection" in output.err and "MANAGED_ONLY" in output.err
+    assert owner.asked and owner.asked[-1] == ["MANAGED_ONLY"]
+    assert "did not allow" in output.err and "MANAGED_ONLY" in output.err
     assert "passbook signin" not in output.err and "vault is shut" not in output.err
-    assert "passbook use" not in output.err
     assert "synthetic-managed-main" not in output.out + output.err
 
 
-def test_legacy_proxy_refuses_inherited_managed_owner_before_network(root, inherited_managed_main, monkeypatch):
+@pytest.mark.parametrize("says", ["deny", "approve"])
+def test_legacy_proxy_of_an_inherited_managed_key_waits_for_the_owner(
+        root, inherited_managed_main, owner, monkeypatch, says):
     import passbook_grant
+    owner.says = says
     policy = access.read_policy(root)
     policy["guards"] = {"MANAGED_ONLY": {"destinations": ["service.example"]}}
     access.write_policy(policy, root)
-    monkeypatch.setattr(passbook_grant, "proxy", lambda *args, **kwargs: pytest.fail("managed value reached the legacy transport"))
+    sent = []
+    monkeypatch.setattr(passbook_grant, "proxy", lambda params, values, *args, **kwargs:
+                        sent.append(dict(values)) or {"ok": True, "status": 200, "body": ""})
     result = broker._handle({"op": "proxy", "workspace": "legacy", "app": "legacy-proxy",
                             "url": "https://service.example/account",
                             "headers": {"Authorization": "Bearer {{MANAGED_ONLY}}"}}, root)
-    assert not result["ok"] and result["denied"] == ["MANAGED_ONLY"]
-    assert "verified connection" in result["why"]["MANAGED_ONLY"]
+    assert owner.asked and owner.asked[0] == ["MANAGED_ONLY"]
+    if says == "approve":
+        assert sent == [{"MANAGED_ONLY": "synthetic-managed-main"}]
+    else:
+        assert not sent and not result["ok"] and result["denied"] == ["MANAGED_ONLY"]
 
 
 def test_plaintext_resolver_skips_managed_sources_even_without_caller_filter(root, inherited_managed_main):
@@ -252,7 +295,7 @@ def test_plaintext_resolver_skips_managed_sources_even_without_caller_filter(roo
         "LOCAL_ONLY": "synthetic-local-only", "LOCAL_OVERRIDE": "synthetic-local-override"}
 
 
-def test_alias_of_the_same_managed_file_cannot_reopen_plaintext_access(root, inherited_managed_main, device_keys):
+def test_alias_of_the_same_managed_file_cannot_reopen_plaintext_access(root, inherited_managed_main, device_keys, owner):
     assert inherited_managed_main.connect(workspace="main", background=True)["ok"]
     manifest = passbook.workspace_manifest()
     manifest["workspaces"].append({"id": "alias", "inherit": False, "envPath": str(root / ".env")})
@@ -260,7 +303,7 @@ def test_alias_of_the_same_managed_file_cannot_reopen_plaintext_access(root, inh
     # Opening the same vault under another display ID must not change ownership.
     assert broker._handle({"op": "signin", "workspace": "alias", "device": True}, root)["ok"]
     result = broker._handle({"op": "request", "workspace": "alias", "keys": ["MANAGED_ONLY"]}, root)
-    assert result["code"] == "managed-connection-required" and not result["granted"]
+    assert not result["granted"] and result["denied"] == ["MANAGED_ONLY"]
     assert broker._resolve_values(["MANAGED_ONLY"], workspace="alias", root=root) == {}
 
 

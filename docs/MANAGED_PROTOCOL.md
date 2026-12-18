@@ -176,9 +176,13 @@ above. `credential_use` waits briefly for approval; if the owner answers later,
 the caller resumes with the same idempotency key. Persistent resumption across
 agent-runtime termination is the host scheduler's responsibility.
 
-Managed MCP advertises safe tools and refuses direct calls to plaintext or
-arbitrary-process tools. A persistent managed-store marker keeps this refusal in
-force when the broker is unavailable or the host has disconnected.
+Managed MCP advertises safe tools and refuses direct calls to the tools that
+return a value (`get_credential`, `get_oauth_token`). A persistent managed-store
+marker keeps this refusal in force when the broker is unavailable or the host
+has disconnected. Running a command or a request with a key of a connected store
+(`passbook run`, `run_with_credentials`, `proxy_request`) is asked about on the
+request card like any other use. Only the owner's own answer, or a span picked
+there, lets it through, and a standing rule does not (since 1.10.86).
 
 ## Device transfer
 

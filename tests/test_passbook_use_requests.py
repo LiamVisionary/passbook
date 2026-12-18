@@ -234,8 +234,9 @@ def test_a_late_yes_lets_the_next_try_through(asked, monkeypatch):
     asked.site_allowed()
     monkeypatch.setenv("PASSBOOK_APPROVAL_TIMEOUT", "1")
     result, shown = asked.use([])
-    assert not result["ok"] and result["state"] == "unanswered" and "stays open in PassBook" in result["error"]
-    [card] = broker.pending()
+    assert not result["ok"] and result["state"] == "unanswered" and "expired request leaves PassBook" in result["error"]
+    assert broker.pending() == [], "an expired request leaves the screen (Liam 2026-12-18)"
+    [card] = broker.pending(kept=True)
     assert card["stopped"] and card["keys"] == ["API_KEY"]
     assert broker.resolve(card["id"], approve=True, answerer=None)["late"] is True
     assert broker.pending() == []
@@ -401,7 +402,8 @@ def test_managed_mcp_without_a_host_can_open_the_normal_owner_card(root, monkeyp
         return mcp.handle({"jsonrpc": "2.0", "method": method, "id": 1, "params": params}, {"root": root})["result"]
     names = [t["name"] for t in call("tools/list")["tools"]]
     assert names.count("credential_use") == 1
-    assert not set(names) & {"run_with_credentials", "get_credential", "proxy_request"}
+    assert "get_credential" not in names, "a value never reaches an agent of a connected workspace"
+    assert {"run_with_credentials", "proxy_request"} <= set(names), "they ask the owner (1.10.86)"
     observed = []
     monkeypatch.setattr(cli, "authorize_use", lambda op, wait: observed.append(op) or {"ok": False, "state": "denied"})
     args = operation()

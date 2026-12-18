@@ -154,12 +154,10 @@ def test_incomplete_upload_never_dispatches(monkeypatch, tmp_path):
 def test_regular_proxy_body_still_goes_through_workspace_policy(service, root, calls, monkeypatch):
     payload = {"op": "proxy", "body": review()["parameters"]["body"],
                "url": "https://service.example/account", "workspace": "main", "method": "POST"}
-    assert broker._ask(payload, root=root)["code"] == "managed-connection-required"
-    assert not calls
-    # Exercise the same transport with an unmanaged workspace and stubbed handler.
-    monkeypatch.setattr(broker, "_managed_refusal", lambda *args: None)
+    # A connected workspace no longer refuses it up front: the ordinary proxy decides, and asks the owner.
     monkeypatch.setattr(broker, "_proxy", lambda request, *args: {"ok": request == payload})
     assert broker._ask(payload, root=root)["ok"]
+    assert not calls
 
 
 def test_capacity_is_measured_in_utf8_before_signing(monkeypatch):

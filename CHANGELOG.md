@@ -4,6 +4,17 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.86] — 2026-12-18
+
+### A connected workspace asks instead of refusing
+
+- `passbook run`, `run_with_credentials` and `proxy_request` no longer refuse every key of a workspace connected to an app with "requires a verified connection". Each one goes to the request card, and only the owner's own answer or a span picked there lets the key through. A standing "always" rule is not that answer, and a refusal the owner set still stands.
+- Agents still never receive a connected key's value: `get_credential` and `get_oauth_token` stay closed there, and `passbook check` reports such a key as asked about before each use without opening a request.
+
+### Expired requests leave the screen
+
+- A request whose agent stopped waiting is no longer kept on the card, so a night away no longer leaves a stack to decline one by one. The same agent asking again brings back the same card rather than a new one. A request with Touch ID already raised from the agent's chat stays until it is answered.
+
 ## [1.10.85] — 2026-12-18
 
 ### Copy with Touch ID on Mac

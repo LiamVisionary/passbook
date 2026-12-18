@@ -132,64 +132,52 @@ def block() -> str:
     """
     return """## PassBook credentials
 
-This machine keeps ONE credential store, shared by every app that opts in:
-`$HIVE_HOME`, else `~/.hivemindos/.env`. PassBook owns it. `hive-env-check` and
-`hive-env-run` still work and are the same store seen through older commands.
+This machine shares one credential store across participating apps. PassBook
+owns it. Its location is `$HIVE_HOME`, else `~/.hivemindos/.env`. The older
+`hive-env-check` and `hive-env-run` commands use the same store.
 
-**Use a credential; do not read one.** Everything you output is written to a
-transcript, so a value you read has been logged whatever you intended. Run the
-thing that needs the key instead — it receives the real value and you receive
-output with the value removed.
+**For an API call, ask for the operation first.** Use the PassBook MCP tool
+`credential_use` when offered. PassBook can show the owner a request for the
+specific operation and perform it without giving you the key. A command that
+needs a key in its process uses `passbook run`, which asks the owner first in
+every workspace, connected ones included. A "requires a verified connection"
+refusal comes only from a PassBook older than 1.10.86: say so to the owner, and
+meanwhile use the operation request above for an HTTPS call.
 
-```bash
-passbook check OPENAI_API_KEY          # is it here, and can I use it
-passbook list                          # every name, no values
-passbook run --reason "what for" --only A,B -- <command>   # <-- the one; reason recorded
-passbook grants                        # what holds credentials right now
-```
+For an HTTPS request without MCP, send one JSON object on stdin to
+`passbook use`. Replace the example with the actual authorized destination,
+method, header, purpose and identifiers. Never send a credential to a test site.
 
-Never print, echo, log or paste a secret value, and never work around a refusal
-by reading the store file directly. `passbook list`, `passbook check` and
-`passbook grants` are safe to show. `passbook get` prints a value and its output
-is not; on many machines it is refused outright, and that refusal is the policy
-working rather than a fault to route around.
+    {"keys":["SERVICE_KEY"],"operation":"Read status","destination":"https://service.example/status","account":"work","taskId":"check-status","reason":"Diagnose the reported outage","idempotencyKey":"unique-per-operation","parameters":{"method":"GET","headers":{"Authorization":"Bearer {{SERVICE_KEY}}"}}}
 
-Never list process environments (`ps e`, `ps -E`, `ps eww`, `/proc/*/environ`):
-`passbook run` hands secrets to children in their environment, which other
-same-user processes can read. Use `pgrep -f` for pids only.
+Use a fresh idempotencyKey for each distinct operation. Keep that same key
+and inputs when resuming. If no request opened, report the precise safe
+error and stage. Do not claim the owner refused or saw a prompt.
 
-**A key you cannot read is not necessarily missing.** There are five states and
-they have different repairs, so do not treat them alike:
+**Use a credential without reading it. Never print, echo, log, paste or ask for secret values.** Do not read the
+store file directly or work around a denial. `passbook get` prints a value.
+Never list process environments (`ps e`, `ps -E`, `ps eww`, `/proc/*/environ`).
+Use `pgrep -f` for pids only.
 
-- **absent** — genuinely not in the store. `passbook add NAME` is the fix.
-- **sealed, and the vault is locked** — it IS here, encrypted, and this machine
-  cannot open it until somebody signs in. `passbook check` says so. The fix is
-  `passbook signin --ask "why"` (owner approves it), and adding the key again
-  would write a second copy.
-- **refused** — present and readable, but this project or app is not allowed it.
-  The refusal names the reason. `passbook umbrella` and `passbook projects` show
-  what governs it. Adding it again fixes nothing.
-- **guarded, or reads sealed** — present and usable, never printed. Nothing is
-  wrong and there is nothing to repair: run the command that needs it. Telling
-  the owner this key is "missing" or "broken" is the specific mistake here.
-- **rejected by its service** — set and delivered, but the service says 401 or
-  "invalid token": revoked or expired there. Make a new one; `passbook add NAME`.
+- `passbook mcp` on stdio offers `list_credentials` and `check_credentials`.
+  Check owner notes before use. `passbook list`, `passbook check NAME` and
+  `passbook grants` are safe to show. A presence check never opens an approval.
+- For a local command that needs the key, use
+  `passbook run --reason "what for" --only A,B -- <command>`. It asks the
+  owner in PassBook (in Claude Code, maybe in this chat). The child and its
+  dependencies receive real values. Same-user processes can read them.
+- **absent** means genuinely missing. Use `passbook add NAME` only then.
+- **sealed** and locked means already stored. Only when `passbook vault` says
+  locked, request sign-in with `passbook signin --ask "why"`.
+- **refused** means respect the policy. Check `passbook umbrella` and
+  `passbook projects`. Do not re-add an existing key or bypass a restriction.
+- **guarded** or sealed reads can still allow approved uses without printing.
+- A provider 401 or invalid token is a service error. Check expiry and revocation.
 
-Reporting a sealed, refused or guarded key as missing is what this note exists
-to prevent. Ask for a sign-in only when `passbook vault` says locked; a
-service's auth error never means a locked vault.
-
-**A key may wait for its owner** to allow it; the command then runs or says why
-not. `declined` means stop. `no answer in time` means not yet: it stays open in
-PassBook for 30 minutes, so tell them and rerun once they allow it. In
-Claude Code, `passbook run --only` asks in this chat. Never
-answer a request yourself (`passbook approve`, `passbook unlock`): every answer
-is recorded.
-
-An agent that speaks MCP should use the server: `passbook mcp` on stdio.
-`list_credentials` gives names, `run_with_credentials` runs a command holding
-them, and `proxy_request` makes an HTTPS call with `{{KEY_NAME}}` filled in at
-send time. The last two return results, never values — prefer them."""
+**Declined means stop.** Never answer a request yourself (`passbook approve`,
+`passbook unlock`). `no answer in time` means the owner was away: an expired
+request leaves PassBook. Tell the owner, and run it again once, when they
+are there."""
 
 
 def _rewrite(text: str, body: str) -> str:

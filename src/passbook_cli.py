@@ -3401,10 +3401,10 @@ def _owner_decides(keys: list[str], app: str, reason: str) -> tuple[dict[str, st
 
 _OWNER_WORDS = {"declined": "its owner did not allow it",
                 "managed-connection-required": "this workspace requires a verified connection. Use passbook use to open an approval",
-                # Not a no: the request stays open in PassBook (passbook_broker.LATE_SECONDS), and an Allow
-                # given there lets the same command through when it is run again.
-                "no answer in time": "its owner has not answered yet. The request stays open in PassBook for "
-                                     "30 minutes: tell them, and run the same command again once they allow it"}
+                # Not a no. An expired request leaves PassBook's screen (passbook_broker.pending, 2026-12-18); the
+                # same command run again brings the same card back.
+                "no answer in time": "its owner did not answer while it waited, and an expired request leaves "
+                                     "PassBook. Tell them, and run the same command again when they are there"}
 
 
 def _owner_said(keys: Iterable[str]) -> dict[str, str]:
@@ -3674,16 +3674,26 @@ def _would_ask(keys: list[str], app: str) -> list[str]:
     """
     try:
         import passbook_access as access
+        import passbook_broker
 
         policy = access.read_policy()
         project = passbook.project()
         agent = access.agent_runtime()
+        workspace = passbook.workspace() or passbook.ROOT_WORKSPACE_ID
     except Exception:  # noqa: BLE001 - a policy that cannot be read asks nothing
         return []
+    try:
+        # A key of a store connected to an app waits on its owner's own answer (passbook_broker._owner_only).
+        connected = passbook_broker._managed_owned_names(workspace, None)
+    except Exception:  # noqa: BLE001 - nothing connected that can be read: the policy alone decides
+        connected = set()
     found = []
     for key in keys:
         try:
-            if access.decide_key(app, key, policy, project=project, agent=agent)["outcome"] == "ask":
+            verdict = access.decide_key(app, key, policy, project=project, agent=agent)
+            if key in connected:
+                verdict = passbook_broker._owner_only(verdict, app, key, root=None, workspace=workspace, agent=agent)
+            if verdict["outcome"] == "ask":
                 found.append(key)
         except Exception:  # noqa: BLE001
             continue

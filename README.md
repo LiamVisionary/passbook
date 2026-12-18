@@ -397,11 +397,22 @@ it: Touch ID and "open at restart" there rest on a key only the app may read
 
 Values behind a framework's public prefix (`NEXT_PUBLIC_`, `VITE_`, `REACT_APP_`,
 `PUBLIC_`, `EXPO_PUBLIC_`, `GATSBY_`, `NUXT_PUBLIC_`) are left in the clear. A
-build inlines them into a browser bundle long before anyone could sign in, so
-encrypting one protects nothing and breaks the build. `secure` prints every key
+build may need those settings before sign-in. A prefix does not guarantee that a
+value is safe to expose. Keep secrets out of public settings. `secure` prints every key
 it is leaving readable, and why, before it does anything.
 
 Add your own with `--skip`, for a feature flag some boot hook reads.
+
+Click the vault status in the sidebar to review unencrypted entries and the
+rules that keep specific settings readable. The **Keys** filters separate
+**Needs encryption** from **Readable by rule**. Both lists remain visible
+in the full plaintext count returned by `passbook vault --json`.
+
+To repair unexpected plaintext in an open, encrypted vault, run
+`passbook seal --repair NAME OTHER_NAME`. PassBook checks the existing
+encrypted entries against the current profile and verifies the new encryption
+before writing. It refuses entries covered by an exception and preserves sync
+timestamps.
 
 PassBook's own record of where keys were sent (`PASSBOOK_SERVICE_BINDINGS`,
 `PASSBOOK_USED_IN`) is never sealed either. It holds service names and commands,
@@ -1866,9 +1877,12 @@ window full of ordinary text is one it reads out of the accessibility tree
 without taking a screenshot at all. Together there is neither text nor pixels to
 take.
 
-Copying happens in the app, not the window: `navigator.clipboard.writeText`
-takes a string, so leaving copy in the page would have re-materialised on the
-row's most-used button exactly what the rest of this avoids.
+On Mac, **Copy** and the keyboard shortcut ask for a fresh biometric check.
+The service verifies the signed app on the local connection and checks the
+workspace, profile and key protections. The native app puts the value on this
+Mac's clipboard without passing it through the web page. Other apps can
+read the clipboard during this time. Keep PassBook running so it can clear
+the item after one minute. If you copy something else, PassBook leaves it alone.
 
 ### On a machine that seals reads
 

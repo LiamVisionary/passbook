@@ -4,6 +4,18 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.85] — 2026-12-18
+
+### Copy with Touch ID on Mac
+
+- Copy asks for fresh device authentication for each key. The signed Mac app can copy from an unlocked connected workspace without giving agents a way to read values. Guarded keys and sealed reads still prohibit copying.
+- The copy indicator can expire without disturbing a draft or scroll position.
+
+### See which settings stay readable and why
+
+- Security lists the rule for each readable setting separately from entries that need encryption. Keys and Attention use the same distinction.
+- An open vault can repair named unencrypted entries after checking the held key, without changing the sync timestamps or exception rules.
+
 ## [1.10.84] — 2026-12-18
 
 - Settings explains when automatic updates run, reflects your current preference and distinguishes the bundled command line from a separate terminal installation.

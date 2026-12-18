@@ -4395,8 +4395,21 @@ def cmd_seal(args: argparse.Namespace) -> int:
     if module is None:
         return _fail("Encryption at rest is not installed on this machine.", "Run:  passbook install")
 
+    if getattr(args, "repair", None):
+        import passbook_broker
+        if args.status or args.skip or args.profile or args.password_stdin:
+            return _fail("Use --repair alone with the names to encrypt.")
+        answer = passbook_broker._ask({"op": "repair-plaintext", "keys": args.repair,
+                                       "workspace": passbook.workspace() or passbook.ROOT_WORKSPACE_ID},
+                                      timeout=30) or {}
+        if not answer.get("ok"):
+            return _fail(answer.get("detail") or answer.get("error") or "The service is unavailable.")
+        print(f"Encrypted and verified {len(answer['sealed'])} entries.")
+        return 0
+    workspace = passbook.workspace() or passbook.ROOT_WORKSPACE_ID
+    target = passbook.target_path(workspace)
     if args.status:
-        state = module.status()
+        state = module.status(root=target.parent, path=target)
         if getattr(args, "json", False):
             print(json.dumps(state, indent=2))
             return 0
@@ -4406,15 +4419,16 @@ def cmd_seal(args: argparse.Namespace) -> int:
             print(f"  {marker} {profile['label']}  ({', '.join(profile['kinds']) or 'no factors'})")
         return 0
 
-    if not module.profiles():
+    if not module.profiles(root=target.parent):
         return _fail("There is no profile to seal under.",
                      "Run:  passbook profile create <name>")
     opened = _open_vault(module, getattr(args, "profile", ""),
-                         from_stdin=getattr(args, "password_stdin", False))
+                         from_stdin=getattr(args, "password_stdin", False), workspace=workspace)
     if opened is None:
         return 1
     dek, profile = opened
-    result = module.seal_store(dek, profile_id=profile, skip=getattr(args, "skip", []) or [])
+    result = module.seal_store(dek, profile_id=profile, root=target.parent, path=target,
+                               skip=getattr(args, "skip", []) or [])
     print(result.get("detail", ""))
     if result.get("skipped"):
         print(f"Left readable: {', '.join(result['skipped'])}")
@@ -4959,7 +4973,8 @@ def cmd_vault(args: argparse.Namespace) -> int:
         answer = {"supported": False, "unlocked": False, "profiles": [], "running": False,
                   "detail": "The vault is not installed on this machine."}
     else:
-        state = module.status()
+        target = passbook.target_path()
+        state = module.status(root=target.parent, path=target)
         live = passbook_broker.vault_status()
         answer = {
             "supported": state["supported"],
@@ -4982,6 +4997,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
             "sealed": state["sealed"],
             "legacy_v1": state["legacy_v1"],
             "plaintext": state["plaintext"],
+            "unexpected_plaintext": state["unexpected_plaintext"],
+            "readable_settings": state["readable_settings"],
+            "readable_rules": state["readable_rules"],
             "fully_sealed": state["fully_sealed"],
             "keystore": _keystore_note(),
             # Whether a reboot opens this vault by itself. The window had no way
@@ -7838,7 +7856,8 @@ def machine_state(*, verify: bool = False) -> dict:
     try:
         import passbook_vault
 
-        state["sealing"] = passbook_vault.status()
+        target = passbook.target_path()
+        state["sealing"] = passbook_vault.status(root=target.parent, path=target)
     except ImportError:
         try:
             import passbook_seal
@@ -10831,6 +10850,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="lock every workspace this machine has open")
     signout.set_defaults(func=cmd_signout)
     seal.add_argument("--status", action="store_true", help="report without changing anything")
+    seal.add_argument("--repair", nargs="+", metavar="NAME",
+                      help="encrypt named unexpected plaintext in the open vault without changing sync versions")
     seal.set_defaults(func=cmd_seal)
 
     agent = subs.add_parser("agent", help="give any agent your keys to use, never to see")
@@ -11253,6 +11274,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--verify-copy-channel"] and sys.platform == "darwin":
+        # The signed app opened this exact socket. Verify its other end
+        # before the app sends its request. No I/O on the channel here.
+        import socket
+        import passbook_lineage
+        import passbook_service
+        runtime = passbook_service.own_runtime()
+        if runtime is None:
+            return 1
+        with socket.socket(fileno=0) as channel:
+            pid = passbook_lineage.peer_pid(channel)
+            return int(bool(passbook_service.check(pid, store=passbook.root(), runtime=runtime)))
     # A generated shim cannot change what Python sees as argv[0], so it names
     # itself here instead. Console scripts and symlinks fall through to the
     # basename, which is already their own name.

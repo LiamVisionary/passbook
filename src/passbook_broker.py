@@ -1805,6 +1805,57 @@ def _unsealer(values: dict[str, str], workspace: str = "", *, guardsync: bool = 
     return {name: value for name, value in values.items() if not value.startswith("hive-sealed:")}
 
 
+def _repair_plaintext(payload, root):
+    """Rewrap only named, unexpected plaintext in the already open local vault."""
+    import passbook_vault as vault
+    keys = payload.get("keys")
+    workspace = _here(root)
+    if (payload.get("workspace") != workspace or not isinstance(keys, list) or not keys
+            or any(not isinstance(k, str) or not passbook._KEY.fullmatch(k)
+                   or k.startswith(_GUARD_SYNC_PREFIX) for k in keys)):
+        return {"ok": False, "error": "Choose entries in the current workspace."}
+    dek, profile = _held_dek(workspace)
+    if not dek:
+        return {"ok": False, "error": "Unlock this vault first."}
+    path = passbook.workspace_env_path(workspace, _workspace_environ(workspace, root))
+    result = vault.seal_store(dek, profile_id=profile, root=path.parent, path=path, repair=keys)
+    return {"ok": result["ok"], "sealed": result["sealed"], "detail": result["detail"]}
+
+
+def _owner_copy(payload, root, caller):
+    """Only the signed Mac app connects directly after a fresh local authentication.
+
+    Never accept a subprocess, an app name, a policy ticket or a claimed biometric
+    result. This operation does not change agent rights or create a grant.
+    """
+    import passbook_peer
+    import passbook_grant
+    from passbook_managed_use import _values
+
+    pid = (caller or {}).get("pid")
+    if (not pid or caller.get("status") != "verified"
+            or passbook_peer.satisfies(pid, passbook_peer.PASSBOOK_APP) is not True):
+        return {"ok": False, "error": "Copy requires the signed PassBook window."}
+    name = payload.get("name")
+    workspace = _here(root)
+    if (not isinstance(name, str) or not passbook._KEY.fullmatch(name)
+            or name.startswith(_GUARD_SYNC_PREFIX) or payload.get("workspace") != workspace):
+        return {"ok": False, "error": "Reopen this key in the current workspace."}
+    policy = read_policy(root)
+    if reads_mode(policy) == "sealed" or name in passbook_grant.guarded(policy):
+        return {"ok": False, "error": "The protection rules for this key prohibit clipboard access."}
+    dek, profile = _held_dek(workspace)
+    if not dek or profile != payload.get("profile"):
+        return {"ok": False, "error": "Unlock the selected vault before copying."}
+    value = _values(store_root(root), workspace, [name], sys.modules[__name__]).get(name)
+    held, current = _held_dek(workspace)
+    if not value or not held or current != profile or not secrets.compare_digest(held, dek):
+        return {"ok": False, "error": "This key is unavailable in the signed-in workspace."}
+    _record("reveal", [name], app="PassBook", granted=True, reason="Authenticated clipboard copy",
+            workspace=workspace, root=root)
+    return {"ok": True, "value": value}
+
+
 def _seal_values(payload: Mapping[str, Any], root: Path | None,
                  caller: Mapping[str, Any] | None) -> dict[str, Any]:
     """Write named values into the store, sealed with the data key held here.
@@ -4698,6 +4749,10 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
     if operation == "pending":
         progress = {"sync": _LIVE.status()} if payload.get("sync") and _LIVE else {}
         return {"ok": True, "pending": pending(), **progress}
+    if operation == "owner-copy":
+        return _owner_copy(payload, root, caller)
+    if operation == "repair-plaintext":
+        return _repair_plaintext(payload, root)
     if operation == "resolve":
         return {"ok": True, **resolve(
             str(payload.get("id") or ""), approve=bool(payload.get("approve")),

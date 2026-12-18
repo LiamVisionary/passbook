@@ -89,3 +89,72 @@ def test_a_shut_vault_has_no_key_to_compare_with(open_vault, monkeypatch):
     _plant_a_factor(home, profile)
     monkeypatch.delitem(broker._VAULT_STATE, passbook.ROOT_WORKSPACE_ID)
     assert broker._owner_password_ok(PLANTED, passbook.ROOT_WORKSPACE_ID, home) is True
+
+
+def test_repair_checks_identity_and_preserves_agent_sync_and_exceptions(open_vault, monkeypatch):
+    import passbook_sync
+    import passbook_managed_use as managed
+
+    home, profile, dek = open_vault
+    path = home / ".env"
+    passbook.set_values({"SEALED": "first", "NEXT_PUBLIC_FLAG": "public", "AUTOSTART": "1"})
+    vault.seal_store(dek, profile_id=profile, root=home, skip=["NEXT_PUBLIC_*", "AUTOSTART"])
+    passbook.set_values({"LATE": " value with spaces "}, exact=True)
+    passbook_sync.touch_meta(path, ["SEALED", "LATE"])
+    ages = passbook_sync.read_meta(path)
+    before = path.read_bytes()
+    state = vault.status(root=home)
+    assert state["readable_rules"] == {"NEXT_PUBLIC_FLAG": "NEXT_PUBLIC_*", "AUTOSTART": "AUTOSTART"}
+    assert state["unexpected_plaintext"] == ["LATE"]
+    assert not state["fully_sealed"]
+    expected = managed._values(home, "main", ["LATE", "SEALED"], broker)
+
+    def repair(*names, workspace="main"):
+        return broker._handle({"op": "repair-plaintext", "keys": list(names), "workspace": workspace}, home)
+
+    for keys in ([], ["LATE", "NEXT_PUBLIC_FLAG"], ["SEALED"], ["NO_KEY"], ["AUTOSTART"]):
+        assert not repair(*keys)["ok"]
+    assert not repair("LATE", workspace="elsewhere")["ok"]
+    with monkeypatch.context() as m:
+        m.setattr(broker, "_held_dek", lambda _: (None, ""))
+        assert not repair("LATE")["ok"]
+        m.setattr(broker, "_held_dek", lambda _: (os.urandom(32), profile))
+        assert not repair("LATE")["ok"]
+    assert path.read_bytes() == before
+    assert repair("LATE")["sealed"] == ["LATE"]
+    assert vault.status(root=home)["unexpected_plaintext"] == []
+    assert managed._values(home, "main", ["LATE", "SEALED"], broker) == expected
+    assert expected["LATE"] == " value with spaces "
+    assert passbook_sync.read_meta(path) == ages
+    assert not repair("LATE")["ok"]
+    assert vault.status(root=home)["plaintext"] == ["AUTOSTART", "NEXT_PUBLIC_FLAG"]
+
+
+def test_copy_requires_the_signed_socket_peer_and_scoped_open_vault(open_vault, monkeypatch):
+    import passbook_peer
+
+    home, profile, dek = open_vault
+    passbook.set_values({"FAKE": "synthetic", "PASSBOOK_GUARD_SYNC_PRIVATE": "internal"})
+    vault.seal_store(dek, profile_id=profile, root=home)
+    payload = {"op": "owner-copy", "workspace": "main", "name": "FAKE", "profile": profile,
+               "ticket": "ignored", "window": True, "app": "PassBook", "pid": 123}
+    peer = {"pid": 123, "status": "verified"}
+    def request(caller=peer, **fields):
+        return broker._handle({**payload, **fields}, home, caller)
+
+    for verdict in (False, None):
+        monkeypatch.setattr(passbook_peer, "satisfies", lambda *_: verdict)
+        assert not request()["ok"]
+    monkeypatch.setattr(passbook_peer, "satisfies", lambda pid, req: pid == 123 and req == passbook_peer.PASSBOOK_APP)
+    assert not request(None)["ok"]
+    assert not request({"pid": 123, "status": "unsigned"})["ok"]
+    for field in ({"workspace": "other"}, {"profile": "another"}, {"name": "PASSBOOK_GUARD_SYNC_PRIVATE"},
+                  {"name": "FAKE\n"}, {"name": "ABSENT"}):
+        assert "value" not in request(**field)
+    assert request() == {"ok": True, "value": "synthetic"}
+    for rules in ({"reads": "sealed"}, {"guards": {"FAKE": {}}}):
+        monkeypatch.setattr(broker, "read_policy", lambda _: rules)
+        assert not request()["ok"]
+    monkeypatch.setattr(broker, "read_policy", lambda _: {})
+    monkeypatch.delitem(broker._VAULT_STATE, "main")
+    assert not request()["ok"]

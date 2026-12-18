@@ -2540,40 +2540,76 @@ fn forget_reveal(token: String) -> bool {
     veil::forget(&token)
 }
 
-/// Put one value on the clipboard, without it passing through the window.
-///
-/// `navigator.clipboard.writeText` takes a string, so copy was the one path
-/// that re-materialised in JavaScript everything the veil avoids — and it did
-/// it on the row's most-used button. The value goes from the CLI to the
-/// platform clipboard inside this process.
-///
-/// The clipboard itself is still the clipboard: while the value is there, every
-/// process on this machine can read it. What changes is that pressing copy no
-/// longer also leaves an unerasable copy in the webview, and that the value is
-/// taken off again after a minute, kept on this Mac, and marked as a secret for
-/// clipboard managers (`pasteboard`, below).
+/// Fetch exactly one authenticated copy directly into native memory. The kernel
+/// identifies this signed app as the socket peer. The CLI checks the other end
+/// on the very same connection and exits before a request or response exists.
+#[cfg(target_os = "macos")]
+fn owner_copy(name: &str, workspace: &str, profile: &str) -> Result<Zeroizing<String>, String> {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let service = run_json(&["broker", "--json"])?;
+    let unavailable = "Could not verify the PassBook service. Check Settings → Updates.";
+    let path = service["path"].as_str().ok_or(unavailable)?;
+    let mut stream = UnixStream::connect(path).map_err(|_| unavailable)?;
+    stream.set_read_timeout(Some(Duration::from_secs(6))).map_err(|_| unavailable)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|_| unavailable)?;
+    let socket = OwnedFd::from(stream.try_clone().map_err(|_| unavailable)?);
+    if !passbook_command().arg("--verify-copy-channel").stdin(Stdio::from(socket))
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return Err(unavailable.into());
+    }
+    let request = serde_json::json!({"op":"owner-copy", "workspace":workspace, "profile":profile, "name":name});
+    writeln!(stream, "{request}").map_err(|_| unavailable)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    stream.take(1024 * 1024).read_to_end(&mut bytes).map_err(|_| unavailable)?;
+    let mut answer: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable)?;
+    if answer["ok"] != true {
+        return Err(answer["error"].as_str().unwrap_or(unavailable).to_string());
+    }
+    match answer["value"].take() {
+        Value::String(text) if !text.is_empty() => Ok(Zeroizing::new(text)),
+        _ => Err(unavailable.into()),
+    }
+}
+
+/// The webview supplies the row identity, never proof. One OS prompt per
+/// copy, including keyboard copies. No reusable sign-in or policy tickets.
 #[tauri::command(async)]
-fn copy_key(app: tauri::AppHandle, name: String) -> Result<(), String> {
+fn copy_key(app: tauri::AppHandle, name: String, workspace: String, profile: String) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     use tauri_plugin_clipboard_manager::ClipboardExt;
 
     let name = name.trim();
-    if name.is_empty() {
-        return Err("Which key?".into());
+    if !is_key_name(name) {
+        return Err("Choose a valid key.".into());
     }
-    // A sealed machine does not put a credential on the clipboard, and saying
-    // so is more honest than the alternative. The clipboard is readable by
-    // every process on this machine and, on macOS, by this person's other
-    // devices — so "values go only into processes the broker started" and "here
-    // it is on the pasteboard" cannot both be true.
     if sealed_reads() {
-        return Err("This machine does not copy credential values. \
-                    Run what needs it instead:  passbook run -- <command>".into());
+        return Err("This device’s read policy prohibits clipboard access.".into());
     }
-    let value = run_secret(&["reveal", name, "--confirm", name])?;
     #[cfg(target_os = "macos")]
     {
-        let _ = &app;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static COPYING: AtomicBool = AtomicBool::new(false);
+        struct CopyGuard;
+        impl Drop for CopyGuard {
+            fn drop(&mut self) { COPYING.store(false, Ordering::Release); }
+        }
+        if COPYING.swap(true, Ordering::AcqRel) {
+            return Err("Finish the current copy first.".into());
+        }
+        let _guard = CopyGuard;
+        if workspace.is_empty() || profile.is_empty() {
+            return Err("Unlock this vault before copying.".into());
+        }
+        if !app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
+            return Err("Bring PassBook to the front before copying.".into());
+        }
+        passbook_biometric::authenticate(&format!("copy {name} from PassBook to this Mac’s clipboard"))?;
+        let value = owner_copy(name, &workspace, &profile)?;
         let change = pasteboard::put(value.as_str()).ok_or("Could not reach the clipboard.")?;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_SECONDS));
@@ -2583,6 +2619,8 @@ fn copy_key(app: tauri::AppHandle, name: String) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (workspace, profile);
+        let value = run_secret(&["reveal", name, "--confirm", name])?;
         app.clipboard()
             .write_text(value.as_str())
             .map_err(|error| format!("Could not reach the clipboard: {error}"))?;

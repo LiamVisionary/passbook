@@ -62,7 +62,11 @@ async function check() {
               card.comparison = { same: 1, matched: ["TEST_KEY_1"], different: [], onlyHere: [], onlyThere: [] };
               state.broker.sync.trusted = ["test"];
               return { checked: 1 };
-            case "vault_state": return { supported: true, unlocked: true, fully_sealed: true };
+            case "copy_key": window.copyRequest = args; return null;
+            case "vault_state": return { supported: true, unlocked: true, fully_sealed: false,
+              workspace: "main", signed_in_profile: "test", profiles: [{ id: "test", label: "Test", factors: [], kinds: [] }],
+              plaintext: ["TEST_KEY_1", "TEST_KEY_2"], readable_settings: ["TEST_KEY_1"],
+              readable_rules: { TEST_KEY_1: "TEST_KEY_1" }, sealed: ["TEST_KEY_0"] };
             case "oauth_state": return [];
             default: return null;
           }
@@ -71,6 +75,14 @@ async function check() {
       };
     });
     await page.goto("http://localhost/");
+    await page.waitForSelector(".navfoot");
+    assert.match(await page.locator(".navfoot").textContent(), /1 unencrypted/);
+    assert.match(await page.locator('[data-keyrow="TEST_KEY_1"]').textContent(), /Readable by rule/);
+    await page.click(".navfoot-main");
+    await page.waitForSelector("#seal-go");
+    assert.match(await page.locator("main").textContent(), /Why 1 setting stays readable/);
+    assert.match(await page.locator("#seal-go").textContent(), /Encrypt 1 entry/);
+    await page.click("[data-page=keys]");
     await page.click("[data-addopen]");
     await page.fill("#k", "EXAMPLE");
     await page.fill("#v", "synthetic");
@@ -165,6 +177,13 @@ async function check() {
       return window.updates.length > 0;
     }, null, { timeout: 3000 });
     assert.deepEqual(await page.evaluate(() => window.updates), [{ automatic: true, appOnly: true }]);
+    await page.click("[data-page=keys]");
+    await page.evaluate(() => { window.foreground = true; });
+    await page.click('[data-copy="TEST_KEY_0"]');
+    assert.deepEqual(await page.evaluate(() => window.copyRequest),
+      { name: "TEST_KEY_0", workspace: "main", profile: "test" });
+    await page.evaluate(() => { window.foreground = false; window.idleCheck(); });
+    assert.equal(await page.evaluate(() => window.updates.length), 1);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

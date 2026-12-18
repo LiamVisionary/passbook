@@ -1235,11 +1235,11 @@ def _record_seal_change(op: str, names: list[str], *, profile_id: str, detail: s
 
 def seal_store(
     dek: bytes, *, profile_id: str = "", root: Path | None = None, path: Path | None = None,
-    skip: Iterable[str] = (),
+    skip: Iterable[str] = (), repair: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Seal every plaintext value in the store, in place.
 
-    Rewrites through `passbook.set_values(overwrite=True)`, so comments,
+    Rewrites under the store lock through `passbook._set_values`, so comments,
     ordering, permissions and unrelated keys survive exactly as they were.
 
     `skip` names keys to leave readable, and is remembered so a later seal pass
@@ -1253,10 +1253,17 @@ def seal_store(
         raise VaultError("No active profile to seal under")
     target = Path(path) if path is not None else (
         passbook.env_path() if root is None else Path(root) / ".env")
-    try:
-        current = passbook.parse_env_text(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return {"ok": False, "sealed": [], "detail": f"No store to seal at {target}"}
+    with passbook.store_lock(target):
+        try:
+            snapshot = target.read_bytes()
+            current = passbook.parse_env_text(snapshot.decode("utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return {"ok": False, "sealed": [], "detail": f"No store to seal at {target}"}
+        return _seal_snapshot(dek, profile_id, root, target, skip, repair, current, snapshot)
+
+
+def _seal_snapshot(dek, profile_id, root, target, skip, repair, current, snapshot):
+    import passbook
 
     patterns = set(skip_list(root=root)) | {str(name).strip() for name in skip if str(name).strip()}
     if skip:
@@ -1265,14 +1272,25 @@ def seal_store(
 
     plain = {n: v for n, v in current.items()
              if not is_sealed(v) and not is_sealed_v1(v) and n not in exempt}
+    if repair is not None:
+        # Repair only an existing, verified encrypted store. No new vault, key
+        # material, skip rules, sync timestamps or values come from the caller.
+        chosen = set(repair)
+        sealed = {n: v for n, v in current.items() if is_sealed(v)}
+        if (not chosen or not chosen <= plain.keys() or not sealed
+                or profile_id != active_profile_id(root=root)
+                or any(v.startswith("hive-sealed:") for v in plain.values())
+                or len(unseal_mapping(sealed, dek, profile_id=profile_id)) != len(sealed)):
+            return {"ok": False, "sealed": [], "detail": "Vault or entries changed. Check vault status again."}
+        plain = {n: plain[n] for n in chosen}
     if not plain:
         return {"ok": True, "sealed": [], "detail": "Every value is already sealed.",
                 "skipped": sorted(exempt),
                 "already_sealed": sorted(n for n, v in current.items() if is_sealed(v))}
-    passbook.set_values(
-        {n: seal_value(n, v, dek, profile_id=profile_id) for n, v in plain.items()},
-        overwrite=True, path=target, exact=True,
-    )
+    wrapped = {n: seal_value(n, v, dek, profile_id=profile_id) for n, v in plain.items()}
+    if any(unseal_value(n, v, dek, profile_id=profile_id) != plain[n] for n, v in wrapped.items()):
+        raise VaultError("Encryption verification failed. Nothing was written.")
+    passbook._set_values(wrapped, overwrite=True, path=target, exact=True, expected_store=snapshot)
     left = sorted(exempt)
     detail = (f"Sealed {len(plain)} value(s) under profile {profile_id}."
               + (f" Left {len(left)} readable on purpose." if left else ""))
@@ -1365,6 +1383,9 @@ def status(*, root: Path | None = None, path: Path | None = None) -> dict[str, A
     plain = sorted(n for n, v in current.items() if not is_sealed(v) and not is_sealed_v1(v)
                    and n not in NEVER_SEALED)
     known = profiles(root=root)
+    exceptions = vault.get("skip", [])
+    readable_settings = sorted(n for n in plain if matches_skip(n, exceptions))
+    unexpected = sorted(set(plain) - set(readable_settings))
     return {
         "supported": ok,
         "crypto": detail,
@@ -1374,10 +1395,15 @@ def status(*, root: Path | None = None, path: Path | None = None) -> dict[str, A
         "sealed": sealed,
         "legacy_v1": legacy,
         "plaintext": plain,
+        "readable_settings": readable_settings,
+        "readable_rules": {n: next(rule for rule in exceptions if matches_skip(n, [rule]))
+                           for n in readable_settings},
+        "unexpected_plaintext": unexpected,
         "fully_sealed": bool(current) and not plain and not legacy,
         "detail": (
             "The store is empty." if not current
             else "Every value is encrypted and needs a sign-in." if not plain and not legacy
-            else f"{len(plain) + len(legacy)} value(s) are still readable without signing in."
+            else f"{len(sealed)} encrypted. {len(unexpected)} unencrypted outside the exception list. "
+                 f"{len(readable_settings)} readable by exception. {len(legacy)} using older encryption."
         ),
     }

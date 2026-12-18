@@ -2606,7 +2606,8 @@ Use the copy button to put it on the clipboard."
   const KEY_FILTERS = [
     ["recent", "New this week", (k) => ((state?.store?.updated || {})[k] || 0) > Date.now() / 1000 - WEEK],
     ["apart", "Not on every device", (k) => lackingDevices(k).length > 0],
-    ["open", "Not encrypted", (k, readable) => readable.has(k)],
+    ["open", "Needs encryption", (k, readable) => readable.has(k) && !readable.settings.has(k)],
+    ["settings", "Readable by rule", (k, readable) => readable.settings.has(k)],
     ["guarded", "Guarded", (k) => isGuarded(k)],
     ["rejected", "Refused by its service", (k, readable, refused) => refused.has(k)],
     ["unused", "Never used", (k) => !((state?.usage || {})[k]?.last)],
@@ -2863,36 +2864,24 @@ Use the copy button to put it on the clipboard."
     const v = vault;
     if (!v?.supported) return "";
     const open = !!v.unlocked;
-    const bare = (v.plaintext?.length ?? 0) + (v.legacy_v1?.length ?? 0);
     const where = state?.catalog?.workspace || state?.store?.workspace || "";
-
-    // Three states, not two, because "locked" and "protected" are not the same
-    // thing and this footer used to say the first while meaning neither.
-    //
-    // A locked vault over a store that is mostly plaintext is the worst of
-    // them: it reads as safety, and the reassurance is the danger. It gets the
-    // count in the headline, where "Vault locked" used to sit, because a person
-    // who has just pressed Lock is looking at exactly this corner and deserves
-    // to be told that pressing it did not do what the word says.
-    const exposed = bare > 0;
-    const tone = open ? "open" : exposed ? "exposed" : "shut";
-    const headline = exposed
-      ? `${bare} readable`
-      : (open ? "Vault open" : "Vault locked");
-    const detail = exposed
-      ? "not encrypted on disk"
-      : open
-        ? profileLabel(v.signed_in_profile) + (v.expires_in ? ` \u00b7 ${humanTime(v.expires_in)} left` : "")
-        : "nothing can read it";
+    const { unexpected, settings, legacy } = encryptionGroups(v);
+    const exposed = unexpected.length + legacy.length > 0;
+    const tone = exposed ? "exposed" : open ? "open" : "shut";
+    const headline = open ? "Vault open" : "Vault locked";
+    const detail = unexpected.length ? `${unexpected.length} unencrypted · Review`
+      : legacy.length ? `${legacy.length} older encrypted · Review`
+      : settings.length ? `${settings.length} readable settings`
+      : open ? profileLabel(v.signed_in_profile) + (v.expires_in ? " · " + timeLeft(v.expires_in) : "") : "nothing can read it";
     const glyph = exposed ? "alert" : open ? "unlock" : "lock";
 
     return `<div class="navfoot ${tone}" data-tauri-drag-region="false">
       <button class="navfoot-main" data-page="vault"
-        title="${exposed ? `${bare} value(s) are in the clear on disk` : "Workspace and sign-in"}">
+        title="${exposed ? `Review encryption and readable settings` : "Workspace and sign-in"}">
         ${icon(glyph, "navicon")}
         <span class="col">
           <span class="navfoot-t">${esc(headline)}</span>
-          <span class="navfoot-s">${esc(exposed || !where ? detail : `${where} \u00b7 ${detail}`)}</span>
+          <span class="navfoot-s">${esc(exposed || settings.length || !where ? detail : `${where} \u00b7 ${detail}`)}</span>
         </span>
       </button>
       <button class="iconbtn navlock" data-locknow title="Lock this window"
@@ -2973,10 +2962,19 @@ Use the copy button to put it on the clipboard."
    *  Read from the vault where it answers, else the state's own sealing block.
    *  Both now come from the v2 vault, so they cannot disagree.
    */
+  // Keep the raw plaintext list honest, even when an exception explains it.
+  function encryptionGroups(source) {
+    const plain = Array.isArray(source?.plaintext) ? source.plaintext : [];
+    const rules = new Set(source?.readable_settings || []);
+    return { settings: plain.filter(k => rules.has(k)), unexpected: plain.filter(k => !rules.has(k)),
+      legacy: source?.legacy_v1 || [] };
+  }
+
   function readableSet() {
-    const source = vault?.supported ? vault : state?.sealing;
-    const listed = source?.plaintext;
-    return new Set(Array.isArray(listed) ? listed : []);
+    const { settings, unexpected } = encryptionGroups(vault?.supported ? vault : state?.sealing);
+    const all = new Set([...settings, ...unexpected]);
+    all.settings = new Set(settings);
+    return all;
   }
 
   /** One key, one line.
@@ -3014,7 +3012,9 @@ Use the copy button to put it on the clipboard."
             title="${copied["name:" + k] ? "Copied" : "Copy key name"}"
             aria-label="Copy the name ${esc(k)}">${icon(copied["name:" + k] ? "check" : "copy")}</button>
           ${shown || !state.store?.updated?.[k] ? "" : `<span class="keyage" title="Last updated">${esc(sinceEpoch(state.store.updated[k]))}</span>`}
-          ${bare ? `<span class="bare" title="This value is not encrypted. Anything running as you can read it, signed in or not.">${icon("unlock", "tinyicon")} readable</span>` : ""}
+          ${bare ? readable.settings.has(k)
+            ? `<span class="tag" title="An exception keeps this setting readable on disk, even when locked. Review it in Vault.">Readable by rule</span>`
+            : `<span class="bare" title="Unencrypted on disk without a matching exception. Review it in Vault.">${icon("unlock", "tinyicon")} unencrypted</span>` : ""}
           ${isGuarded(k) ? `<span class="bare guarded" title="${esc(guardedWhy(k))}">${icon("lock", "tinyicon")} guarded</span>` : ""}
           ${refusedWhy(k) ? `<span class="bare refused" title="${esc(refusedWhy(k))}">${icon("alert", "tinyicon")} refused</span>` : ""}</span>
         ${isGuarded(k)
@@ -3028,7 +3028,8 @@ Use the copy button to put it on the clipboard."
           title="${shown ? "Hide value" : "Reveal value"}"
           aria-label="${shown ? "Hide value" : "Reveal value"}">${icon(shown ? "eyeOff" : "eye")}</button>`}
         <button class="iconbtn ${copied[k] ? "done" : ""}" data-copy="${esc(k)}"
-          title="${copied[k] ? "Copied" : "Copy value"}"
+          ${isGuarded(k) || copyingKey ? "disabled" : ""}
+          title="${isGuarded(k) ? "Guarded keys cannot be copied" : copied[k] ? "Copied" : biometry.available ? "Copy with " + esc(biometry.label) : "Copy value"}"
           aria-label="${copied[k] ? "Copied" : "Copy value"}">${icon(copied[k] ? "check" : "copy")}</button>
         <button class="iconbtn ${saved ? "done" : edit ? "on" : ""}" data-edit="${esc(k)}"
           title="${saved ? "Saved" : edit ? "Keep the current value" : "Change value"}"
@@ -3435,27 +3436,37 @@ Use the copy button to put it on the clipboard."
   }
 
   /** Put a key's value on the clipboard, from its button or from the keyboard. */
+  let copyingKey = "";
   async function copyValue(k) {
-    // `navigator.clipboard.writeText` takes a string, which is why this does
-    // not happen here: it was the one path that put the value back in this
-    // heap, on the row's most-used button. On a machine that seals reads it is
-    // refused outright, and the refusal says so.
+    if (copyingKey || appLocked || !gate.hidden || isGuarded(k)) return;
+    copyingKey = k;
     try {
-      await invoke("copy_key", { name: k });
-      markCopied(k);
-      // Said, because a paste that stops working after a minute is otherwise a mystery.
-      sayWell(`${k} copied. PassBook takes it off the clipboard again in a minute.`);
+      await invoke("copy_key", { name: k, workspace: vault?.workspace || "", profile: vault?.signed_in_profile || "" });
+      autoRetryAfter = Math.max(autoRetryAfter, Date.now() + 61000);
+      markCopied(k, true);
+      sayWell(`${k} copied. PassBook clears it in one minute.`);
     } catch (e) { notice = said(e); }
-    paint();
+    finally { copyingKey = ""; paint(); }
   }
 
-  function markCopied(mark) {
+  function markCopied(mark, valueCopy = false) {
     if (!mark) return;
     copied[mark] = true;
     clearTimeout(copiedTimers[mark]);
     copiedTimers[mark] = setTimeout(() => {
       delete copied[mark];
       delete copiedTimers[mark];
+      if (valueCopy) {
+        // Expiring a tick must not replace the field somebody is editing.
+        const button = main.querySelector(`[data-copy="${CSS.escape(mark)}"]`);
+        if (button?.classList.contains("done")) {
+          button.classList.remove("done");
+          button.innerHTML = icon("copy");
+          button.title = biometry.available ? "Copy with " + biometry.label : "Copy value";
+          button.setAttribute("aria-label", "Copy value");
+        }
+        return;
+      }
       paintKeepingCaret();
     }, 1400);
   }
@@ -3846,8 +3857,22 @@ Use the copy button to put it on the clipboard."
   function encryptionPanel(seal) {
     const v = vault;
     const sealed = v?.fully_sealed ?? seal.fully_sealed;
-    const readable = (v?.plaintext?.length ?? 0) + (v?.legacy_v1?.length ?? 0);
-    const detail = v?.detail || seal.detail || "";
+    const { settings, unexpected, legacy } = encryptionGroups(v?.supported ? v : seal);
+    const count = v?.sealed?.length || 0;
+    const detail = v?.supported ? [
+      `${count} encrypted`, unexpected.length && `${unexpected.length} unencrypted`,
+      settings.length && `${settings.length} readable by rule`, legacy.length && `${legacy.length} using older encryption`,
+    ].filter(Boolean).join(" · ") : seal.detail || "";
+    const names = list => list.map(k => `<div class="mono" style="overflow-wrap:anywhere">${esc(k)}</div>`).join("");
+    const review = `${unexpected.length ? `<details><summary>Review unencrypted entries (${unexpected.length})</summary>
+        <p class="note">These have no matching exception. Anyone with access to the file can read them.</p>
+        ${names(unexpected)}</details>` : ""}
+      ${settings.length ? `<details><summary>Why ${settings.length} ${settings.length === 1 ? "setting stays" : "settings stay"} readable</summary>
+        <p class="note">These rules let builds and startup tasks read settings before sign-in. They remain unencrypted
+        on disk even when locked. Check the names below. A matching rule does not guarantee the value is safe to share.</p>
+        ${settings.map(k => `<div class="row"><div class="grow mono" style="overflow-wrap:anywhere">${esc(k)}</div>
+          <span class="tag">${esc(v?.readable_rules?.[k] || "Exception")}</span></div>`).join("")}</details>` : ""}
+      ${legacy.length ? `<details><summary>Older encryption (${legacy.length})</summary>${names(legacy)}</details>` : ""}`;
 
     let action = "";
     if (!v?.supported) {
@@ -3869,16 +3894,15 @@ Use the copy button to put it on the clipboard."
         something you will not lose. You can undo the whole thing later.</p>
         ${aside(`<p>Values behind a framework's public prefix stay readable \u2014 a build
           inlines those into a browser bundle long before anyone could sign in, so
-          encrypting them protects nothing.</p>`, "What stays readable")}`;
-    } else if (!sealed) {
+          keep secrets out of those settings.</p>`, "What stays readable")}`;
+    } else if (unexpected.length) {
       action = `
-        <p class="note">Encrypting ${readable === 1 ? "it" : "them"} means nothing can
-        read ${readable === 1 ? "it" : "them"} again until you sign in.</p>
+        <p class="note">Encrypt these entries with your vault password. Readable exceptions stay unchanged.</p>
         <div class="addrow two">
           <input id="seal-pw" type="password" placeholder="Vault password" />
-          <button class="act primary" id="seal-go" ${busy ? "disabled" : ""}>Encrypt everything</button>
+          <button class="act primary" id="seal-go" ${busy ? "disabled" : ""}>Encrypt ${unexpected.length} ${unexpected.length === 1 ? "entry" : "entries"}</button>
         </div>`;
-    } else if (!v.unlocked) {
+    } else if (sealed && !v.unlocked) {
       // Signing in is the panel at the top of the page. It was offered here as well, a second
       // password box for the same act on the same screen.
       action = `<p class="note">Everything is encrypted and the vault is shut, so apps on
@@ -3889,7 +3913,8 @@ Use the copy button to put it on the clipboard."
       <div class="group">
         <h3>Encryption</h3>
         <div class="row"><div class="grow">${esc(detail)}</div>
-          <span class="tag ${sealed ? "on" : "off"}">${sealed ? "Encrypted" : "Readable"}</span></div>
+          <span class="tag ${unexpected.length ? "off" : "on"}">${unexpected.length || legacy.length ? "Review" : settings.length ? "Exceptions" : "Encrypted"}</span></div>
+        ${review}
         ${action}
         ${sealed && v?.unlocked ? (unsealing ? `
           <p class="note err">Turning it off writes every value back to disk in the clear, where
@@ -4324,7 +4349,7 @@ Use the copy button to put it on the clipboard."
          <div class="grow"><strong>Locked</strong> —
            ${v.fully_sealed
              ? "apps on this device have no credentials right now."
-             : "though the store is not sealed, so values are readable anyway."}</div>
+             : "encrypted keys are locked. Review readable entries under Encryption."}</div>
          <span class="tag off">Locked</span></div>`;
 
     const signIn = v.unlocked || !v.profiles.length ? "" : `
@@ -4692,7 +4717,7 @@ Use the copy button to put it on the clipboard."
     const v = updatesView;
     if (!v.data?.automatic || !v.data.app?.available || !v.data.app.can_install
         || v.working || v.busy || Date.now() < autoRetryAfter || document.hasFocus()
-        || !state || busy || interacting() || queueError || state.broker?.pending?.length
+        || !state || busy || copyingKey || interacting() || queueError || state.broker?.pending?.length
         || focusReq.id || asking || !ask.hidden || !gate.hidden || pairView.busy || syncView.working
         || confirming || bulkConfirm || Object.keys(connecting).length || Object.keys(revealing).length
         || !palette.hidden || main.querySelector(".addrow, .valedit")
@@ -5212,9 +5237,12 @@ Use the copy button to put it on the clipboard."
     else if (u?.cli?.behind) items.push({ tone: "plain", glyph: "download", title: "The command line is behind the app", detail: `It is ${u.cli.installed}; ${u.cli.latest} is out.`, go: ["updates", "Update"] });
     if (u?.cli?.service_behind) items.push({ tone: "plain", glyph: "hub", title: "The background service is running an old version",
       detail: `Version ${u.cli.service} is still serving requests. PassBook switches when idle.`, go: ["updates", "Review"] });
-    const bare = (vault?.plaintext?.length ?? 0) + (vault?.legacy_v1?.length ?? 0);
-    if (vault?.supported && bare) items.push({ tone: "plain", glyph: "unlock", title: `${bare} value${bare === 1 ? " is" : "s are"} not encrypted`,
-      detail: "Anything running as you can read them, signed in or not.", go: ["vault", "Encrypt"] });
+    const { unexpected, legacy } = encryptionGroups(vault);
+    if (vault?.supported && unexpected.length) items.push({ tone: "warn", glyph: "unlock",
+      title: `${unexpected.length} unencrypted ${unexpected.length === 1 ? "entry" : "entries"}`,
+      detail: "No readable rule matches. Review and encrypt these entries in Vault.", go: ["vault", "Review"] });
+    if (legacy.length) items.push({ tone: "plain", glyph: "lock", title: "Older vault encryption",
+      detail: `${legacy.length} entries use an earlier format.`, go: ["vault", "Review"] });
     const d = syncView.data;
     if (d) {
       const down = (d.devices || []).filter((r) => !r.reachable && r.pairing?.pairedHere);
@@ -6853,7 +6881,7 @@ Use the copy button to put it on the clipboard."
   let saidWell = "";
   function sayWell(words) {
     saidWell = words; notice = words;
-    setTimeout(() => { if (notice === words) { notice = ""; paintKeepingCaret(); } }, 4500);
+    setTimeout(() => { if (notice === words) { notice = ""; main.querySelector(".noticebar.good")?.remove(); } }, 4500);
   }
 
   function noticeBar() {

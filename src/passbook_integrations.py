@@ -254,7 +254,7 @@ def _ready(binding: Mapping[str, Any], root: Path, broker: Any) -> str:
 
 def _public_request(row: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in row.items() if key not in {
-        "installationId", "parameters", "idempotencyKey", "fingerprint", "expiresMs", "grantId", "result", "executing"}}
+        "installationId", "parameters", "attachmentDigest", "idempotencyKey", "fingerprint", "expiresMs", "grantId", "result", "executing"}}
 
 
 def _expire(tx: Transaction) -> None:

@@ -76,8 +76,6 @@ def _local_use(arguments, _state):
     import passbook_managed_cli
     operation = dict(arguments)
     wait = max(1, min(180, int(operation.pop("waitSeconds", 180))))
-    if len(json.dumps(operation, allow_nan=False).encode()) > 48_000:
-        return {"ok": False, "error": "The key operation is too large."}
     return passbook_managed_cli.authorize_use(operation, wait)
 
 
@@ -199,7 +197,7 @@ TOOLS = [
                 "url": {"type": "string", "description": "https:// only."},
                 "method": {"type": "string", "description": "GET, POST, … Defaults to GET."},
                 "headers": {"type": "object", "description": "e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}"},
-                "body": {"description": "String, or an object which is sent as JSON."},
+                "body": {"description": "String or JSON object, up to 16 MiB encoded as UTF-8 JSON."},
                 "reason": {"type": "string",
                            "description": "What this request is for, in one line. Recorded beside "
                                           "the key and the host."},
@@ -1197,7 +1195,7 @@ def serve(*, root: Path | None = None, stdin=None, stdout=None) -> int:
     source = sys.stdin if stdin is None else stdin
     sink = sys.stdout if stdout is None else stdout
     state: dict[str, Any] = {"root": root}
-    inbox: "queue.Queue[str | None]" = queue.Queue()
+    inbox: "queue.Queue[str | None]" = queue.Queue(maxsize=4)
     answers: dict[Any, dict[str, Any]] = {}
     numbers = itertools.count(1)
     ended = False

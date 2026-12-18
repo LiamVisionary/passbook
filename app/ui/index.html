@@ -380,6 +380,8 @@
     color: var(--accent); background: var(--accent-soft); }
   .pairline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px; }
   .pairask { margin-top: 9px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--accent-soft); }
+  .pairask .pairwords { margin: 12px 0 }
+  .pairask .pairwords span { border-radius: 6px; padding: 6px 10px; font-size: 15px }
   .pairask .alform input { flex: 1 1 180px; min-width: 0; }
   .synclist .dlabel { font-size: 10.5px; color: var(--ink3); text-transform: uppercase; letter-spacing: .02em; min-height: 0; display: block; margin-bottom: 4px; }
   .rotate { border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px; background: var(--bg2); }
@@ -1636,6 +1638,92 @@
   .dropcard b { font-size: 17px; font-weight: 640; letter-spacing: -.01em; }
   .dropcard span { font-size: 13px; color: var(--ink3); }
 
+
+  /* Library and inbox share one fixed navigation rail and a single scrolling pane. */
+  :root {
+    --bg:#f7f9fc; --bg2:#f1f5fa; --ink1:#15243b; --ink2:#52627a; --ink3:#67758a;
+    --line:#20395b18; --line2:#20395b2b; --accent:#145ee4; --shadow:0 2px 4px #20395b05;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111822; --bg2:#202b3a; --card:#192331; --ink1:#f3f6fb; --ink2:#bdc9d9;
+      --ink3:#97a8be; --line:#d0e2ff1b; --line2:#d0e2ff35; --accent:#74b4ff; --shadow:none; }
+  }
+  nav {
+    background:#11233c; color:#f3f7ff; padding:34px 13px 14px; border:0; overflow-y:auto;
+    --ink1:#f3f7ff; --ink2:#c5d2e6; --ink3:#a6b9d3; --sel:#ffffff12; --chip:#ffffff0e;
+    --card:#ffffff0b; --line:#ffffff18; --line2:#ffffff30; --accent:#8dc3ff; --warn:#ffada5; --good:#7ae0bb;
+  }
+  .brand { padding:7px 9px 25px; gap:10px }
+  .brand img { width:30px; height:30px; border-radius:9px }
+  .brand span { font-size:18px; letter-spacing:-.6px }
+  .navsection { padding:21px 10px 7px; font-weight:600; font-size:11px; color:var(--ink3); letter-spacing:.05em }
+  .navlist { gap:3px }
+  .navlist button { padding:9px 11px; border-radius:8px; gap:11px; font-weight:500; color:#e0eafa }
+  .navlist button[aria-current="true"] { background:#245fcb; color:white }
+  .navlist button[aria-current="true"] svg, .navlist button[aria-current="true"] .navcount { color:white }
+  .navcount.hot:not(:empty) { color:white; background:#c2393f; padding:1px 7px }
+  .navbottom { padding-top:14px; gap:6px }
+  nav .navfoot { margin-top:6px; padding:9px 6px 9px 10px }
+  .navfoot .navfoot-main, nav button.palhint { color:var(--ink2) }
+  .navlist.attn { margin:0 }
+  main { min-width:0; overflow-anchor:none; padding-inline:clamp(18px,3vw,46px) }
+  main::before { height:34px }
+  h2 { font-size:26px; line-height:1.3; letter-spacing:-.8px }
+  .pagehead { align-items:center; margin-bottom:20px }
+  .devhead { margin-bottom:20px }
+  .devhead .pagehead { margin:0 }
+  .devhead .pagetile { display:none }
+  .syncstate { color:var(--ink2); display:flex; align-items:center; gap:7px; border:none; background:none;
+     cursor:pointer; padding:6px 9px; border-radius:7px; font:inherit; font-size:12px; font-weight:500 }
+  .keytitle { position:sticky; top:0; z-index:4; background:var(--bg); min-height:52px; margin-bottom:2px }
+  .group.keys .keyshead { top:52px }
+  .syncstate[data-phase="busy"] { color:var(--accent); background:var(--accent-soft) }
+  .syncstate[data-phase="ok"] svg { color:var(--good) }
+  .syncstate .spinner { display:block; width:13px; height:13px }
+  .syncstate:hover { color:var(--accent); background:var(--accent-soft) }
+  .livepanel { border-color:var(--line2) }
+  .livepanel .row { padding:16px 18px }
+  .livepanel .statustile { background:var(--accent-soft); color:var(--accent) }
+  .keys .toolbar { padding:14px; gap:9px; border:0; flex-wrap:wrap }
+  .keys .searchwrap { flex:1 1 170px }
+  .keys .toolbar .grow { display:none }
+  .keys .search { width:100%; font-size:13px; padding:8px 12px 8px 32px; background:var(--bg) }
+  .keys .searchwrap > svg { left:11px }
+  .keys .toolbar button.act, .devhead button.act, .keyask .go button { padding:8px 13px; border-radius:8px }
+  .keys .keyfilters { border:0; padding:0 14px 13px; gap:8px }
+  .keys .fchips { gap:4px }
+  .keys .fchip { border-radius:6px; padding:5px 8px; background:none }
+  .keys .fchip:hover { background:var(--chip) }
+  .keys .fchip[aria-pressed="true"] { background:var(--accent-soft) }
+  .keys .fchip span { background:transparent; padding:0; min-width:0 }
+  .keyshead { box-shadow:0 1px var(--line) }
+  .grouprow { padding:10px 15px; background:var(--bg2); gap:10px }
+  .grouprow .gname { font-size:13px; font-weight:650 }
+  .keyrow { padding:10px 13px 10px 20px }
+  .grouprow ~ .keyrow { padding-left:39px }
+  .keyrow .head { gap:4px }
+  .keyrow .head .keyname { font-size:12.5px; letter-spacing:-.15px; font-weight:500 }
+  .keyrow .keyage { margin-left:auto; margin-right:8px; font-size:11px; color:var(--ink3); white-space:nowrap }
+  @media (max-width:960px) { .keyrow .keyage { display:none } }
+  .keyrow .head .iconbtn.namecopy { opacity:0 }
+  .keyrow:hover .head .iconbtn.namecopy, .keyrow .head .iconbtn.namecopy:focus-visible { opacity:1 }
+  .keyrow .head .iconbtn { color:var(--ink3) }
+  .keyrow .head .iconbtn:hover { color:var(--accent) }
+  .keyrow .head .iconbtn.danger:hover { color:var(--warn) }
+  .keyrow .head .iconbtn.danger:not(:focus-visible), .keyrow .head [data-edit]:not(:focus-visible) { opacity:.72 }
+  .keyrow .head:hover .iconbtn, .keyrow .head:focus-within .iconbtn, .keyrow.open .head .iconbtn { opacity:1 }
+  .inboxempty { display:grid; justify-items:center; gap:7px; padding:56px 24px; text-align:center }
+  .inboxempty .ic { width:36px; height:36px; margin-bottom:8px; color:var(--accent) }
+  .inboxempty strong { font-size:17px }
+  .inboxempty button { margin-top:12px }
+  .keyask { padding:20px; border:1px solid var(--line2); box-shadow:var(--shadow) }
+  .sectiontitle { color:var(--ink2); font-size:13px; margin:22px 0 10px }
+  .addrow { padding-top:4px }
+  @media (max-width:930px) {
+    nav { width:190px; flex-basis:190px; padding-inline:10px }
+    .keys .toolbar button.act { padding-inline:10px }
+    .grouprow ~ .keyrow { padding-left:20px }
+  }
 </style>
 
 <!-- What you take hold of to move this window.
@@ -2218,23 +2306,30 @@ Use the copy button to put it on the clipboard."
   let unseenAnnounced = 0;
   let lastAnnounced = "";
 
-  /** Coming forward with something announced and not yet seen: read what is waiting now
-   *  and open the page that answers it. A request may have stopped waiting in between
-   *  (it waits a minute, then its agent is told nobody answered), and that is said
-   *  rather than showing an empty page. */
+  // An old notification is harmless. Only change pages for a request that
+  // is still in the queue. Never substitute a different approval for it.
   async function showWaitingRequests(force = false) {
     if (!force && !unseenAnnounced) return;
+    if (focusReq.id || !ask.hidden || !gate.hidden) return;
     unseenAnnounced = 0;
-    try { state = await invoke("state"); } catch { /* show what we have */ }
-    const waiting = state?.broker?.pending || [];
-    page = "access";
-    // The one the notification was about, on its own: the newest announced that is still waiting.
-    const target = waiting.find((p) => p.id === lastAnnounced) || (force ? waiting[waiting.length - 1] : null);
-    notice = target || waiting.length ? "" : "That request is no longer open: it was answered somewhere else, "
-      + "or half an hour passed after its agent stopped waiting. It asks again when it still needs the key.";
+    const id = lastAnnounced;
+    await focusLiveRequest(id, "", force && !id);
+  }
+
+  async function focusLiveRequest(id, span, newest = false) {
+    const version = queueVersion;
+    let pending;
+    try { ({ pending } = await invoke("request_queue")); } catch { return; }
+    if (version !== queueVersion) pending = state?.broker?.pending;
+    if (!Array.isArray(pending) || !state || focusReq.id || settling || !ask.hidden || !gate.hidden) return;
+    const target = newest ? pending[pending.length - 1] : pending.find((p) => p.id === id);
+    if (!target || busy || typing(document.activeElement) || main.querySelector(".addrow, .valedit")) return;
+    state.broker = { ...state.broker, pending };
+    queueVersion++;
+    page = "requests";
+    notice = "";
     paint();
-    // A span picked in the agent's chat (Touch ID was asked for it at once) is the one picked here too.
-    if (target) openFocusedRequest(target.id, target.touch_id || "");
+    openFocusedRequest(target.id, span || target.touch_id || "");
   }
 
   // ── One request, in focus ────────────────────────────────────────────────
@@ -2245,10 +2340,10 @@ Use the copy button to put it on the clipboard."
   //  animate that one away and into the view with the rest of the permissions."
   //  So the request a notification was about gets the window to itself, over the
   //  requests page; answering it sends it back into that page.
-  let focusReq = { id: "", span: "", busy: false, error: "", gone: false };
+  let focusReq = { id: "", span: "", busy: false, error: "" };
 
   function openFocusedRequest(id, span = "") {
-    focusReq = { id, span, busy: false, error: "", gone: false, fresh: true };
+    focusReq = { id, span, busy: false, error: "", fresh: true };
     reqLayer.classList.remove("leaving");
     paintFocusedRequest();
   }
@@ -2272,7 +2367,7 @@ Use the copy button to put it on the clipboard."
     }
     const waiting = state?.broker?.pending || [];
     const p = waiting.find((each) => each.id === focusReq.id);
-    if (!p && !focusReq.busy) focusReq.gone = true;
+    if (!p && !focusReq.busy) { closeFocusedRequest(false); return; }
     const shown = p || focusReq.last;
     if (!shown) { closeFocusedRequest(false); return; }
     focusReq.last = shown;
@@ -2280,25 +2375,17 @@ Use the copy button to put it on the clipboard."
     const choices = shown.kind && shown.kind !== "read" ? [] : (shown.choices?.length ? shown.choices : state.access?.grant_choices || []);
     const span = choices.some((c) => c.for === focusReq.span) ? focusReq.span : "";
     const sending = shown.kind === "send"
-      ? `${focusReq.gone ? "wanted" : "wants"} to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
+      ? `wants to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
       : shown.command
-      ? `${focusReq.gone ? "wanted" : "wants"} to use ${keys.length === 1 ? "this guarded key" : `these ${keys.length} guarded keys`} in a command they are not set for: ${shown.command}`
+      ? `wants to use ${keys.length === 1 ? "this guarded key" : `these ${keys.length} guarded keys`} in a command they are not set for: ${shown.command}`
       : "";
-    const doing = sending || (focusReq.gone
-      ? ({ add: "wanted to add", modify: "wanted to change", delete: "wanted to remove" }[shown.kind]
-         || `was asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`)
-      : ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
-         || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`));
+    const doing = sending || ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
+      || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`);
     const reason = plainReason(shown.reason);
     const others = waiting.filter((each) => each.id !== shown.id).length;
-    // Which of the waiting requests this is. One that is no longer open keeps the place it had.
-    const at = p ? waiting.indexOf(p) : Math.min(focusReq.at ?? 0, waiting.length);
-    focusReq.at = at;
-    const total = waiting.length + (p ? 0 : 1);
-    const step = (by) => waiting[(p ? at : at - (by > 0 ? 1 : 0)) + by];
-    let until = "";
-    const asked = Date.parse(shown.asked || "");
-    if (asked && shown.wait) until = new Date(asked + shown.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    const at = waiting.indexOf(shown);
+    const total = waiting.length;
+    const step = (by) => waiting[at + by];
     const label = choices.find((c) => c.for === span)?.label || "";
     const wide = wideRequest(shown);
     const allowWords = (wide || (shown.operation && !span)) && wideProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
@@ -2313,20 +2400,17 @@ Use the copy button to put it on the clipboard."
           <span class="rnav"><button data-rstep="-1" aria-label="Previous request" ${focusReq.busy || !step(-1) ? "disabled" : ""}>${icon("chevron", "tinyicon")}</button>
             <button data-rstep="1" aria-label="Next request" ${focusReq.busy || !step(1) ? "disabled" : ""}>${icon("chevron", "tinyicon")}</button></span></div>` : ""}
         ${requestWho(shown)}
-        ${focusReq.gone ? `<p class="rwhen">${esc(askerOf(shown) || "It")} ${esc(doing)}. This request is no longer open: it was answered somewhere else, or half an hour passed after its agent stopped waiting. It asks again if it still needs the key.</p>` : ""}
-        ${!focusReq.gone ? stoppedLine(shown) : ""}
+        ${stoppedLine(shown)}
         ${requestWhy(shown)}
-        ${requestFacts(shown, { until: !focusReq.gone })}
-        ${requestWide(shown, "f", { gone: focusReq.gone })}
-        ${focusReq.gone ? `<div class="go">${others ? `<button data-rclose="1">Close</button><button class="yes" data-rnextopen="1">Next request</button>`
-                                                   : `<button class="yes" data-rclose="1">Close</button>`}</div>` : `
+        ${requestFacts(shown, { until: true })}
+        ${requestWide(shown, "f")}
           ${choices.length ? `<div class="span"><span>Allow</span>
             <div class="seg" role="group" aria-label="How long">${choices.map((c) =>
               `<button data-rspan="${esc(c.for)}" aria-pressed="${c.for === span}" ${focusReq.busy ? "disabled" : ""}>${esc(c.label)}</button>`).join("")}</div></div>` : ""}
           <div class="go">
             <button data-rno="1" ${focusReq.busy ? "disabled" : ""}>Don\u2019t allow</button>
             <button class="yes" data-rok="1" ${focusReq.busy || (wide && !wideAck[shown.id]) ? "disabled" : ""}>${focusReq.busy ? "\u2026" : esc(allowWords)}</button>
-          </div>`}
+          </div>
         ${focusReq.error ? `<p class="rerr">${esc(focusReq.error)}</p>` : ""}
         <div class="rfoot"><span></span>
           <button data-rall="1">${others ? "See all requests" : "See all permissions"}</button></div>
@@ -2336,10 +2420,9 @@ Use the copy button to put it on the clipboard."
     wireKeyLists(reqLayer, paintFocusedRequest);
     wireWide(reqLayer);
     reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
-    reqLayer.querySelectorAll("[data-rall],[data-rclose]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
+    reqLayer.querySelectorAll("[data-rall]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
     const focusOn = (next) => { if (next) openFocusedRequest(next.id, next.touch_id || ""); };
     reqLayer.querySelectorAll("[data-rstep]").forEach((b) => b.onclick = () => focusOn(step(Number(b.dataset.rstep))));
-    reqLayer.querySelectorAll("[data-rnextopen]").forEach((b) => b.onclick = () => focusOn(waiting[Math.min(at, waiting.length - 1)]));
     const answer = async (approve) => {
       const asking = askingWords(shown, span, label);
       const proving = approve && wide;
@@ -2404,7 +2487,7 @@ Use the copy button to put it on the clipboard."
       const to = request.kind === "send" && request.host ? ` to ${request.host}`
         : request.command ? ` in: ${String(request.command).slice(0, 120)}` : "";
       const reason = splitReason(request.reason).why;
-      unseenAnnounced += 1;
+      if (typeof document === "undefined" || !document.hasFocus()) unseenAnnounced += 1;
       lastAnnounced = request.id;
       try {
         api.sendNotification({
@@ -2413,7 +2496,7 @@ Use the copy button to put it on the clipboard."
             ? `${askerOf(request)} needs ${request.keys.length} ${request.keys.length === 1 ? "key" : "keys"} to ${request.scan_purpose}.\n${named}`
             : `${askerOf(request) || "A program"} ${verb} ${named}${to}${reason ? `\n${reason}` : ""}`,
         });
-      } catch { /* a refused notification must not stop the request */ }
+      } catch { announced.delete(request.id); }
     }
   }
 
@@ -2453,7 +2536,7 @@ Use the copy button to put it on the clipboard."
   /** Back to one page of rows. Anything that changes which keys are listed
    *  calls this: a filter that leaves a long list scrolled halfway is a filter
    *  that looks like it did nothing. */
-  function resetRows() { rowLimit = ROW_PAGE; }
+  function resetRows() { main.scrollTop = 0; rowLimit = ROW_PAGE; }
 
   /** Keys the current search matches. Case-insensitive substring, because a
    *  person hunting OPENAI_API_KEY types "openai", not a prefix. */
@@ -2764,7 +2847,7 @@ Use the copy button to put it on the clipboard."
   function navCounts() {
     const links = state?.links || {};
     return {
-      attention: attentionItems().length,
+      attention: attentionItems().filter(item => item.glyph !== "inbox").length,
       keys: (state?.store?.keys || []).length,
       signins: (signins || []).length,
       // What the page lists, so the badge and the list cannot disagree.
@@ -2822,18 +2905,23 @@ Use the copy button to put it on the clipboard."
     const counts = navCounts();
     nav.innerHTML = `
       <div class="brand"><img src="mark.png" alt="" /><span>PassBook</span></div>
-      ${attentionEntry(counts.attention)}
+      <div class="navlist inbox"><button data-page="requests" aria-current="${page === "requests"}">
+        ${icon("inbox", "navicon")}<span class="navlabel">Requests</span>
+        <span class="navcount hot" aria-live="polite">${queueError ? "!" : pending || ""}</span>
+      </button></div>
+      <div class="navsection">Library</div>
       <div class="navlist">${PAGES.map(([id, label, glyph]) => `
         <button data-page="${id}" aria-current="${page === id}">
           ${icon(glyph, "navicon")}<span class="navlabel">${label}</span>
           ${counts[id] ? `<span class="navcount">${counts[id]}</span>` : ""}
         </button>`).join("")}</div>
       <div class="navbottom">
+        ${attentionEntry(counts.attention)}
         <button class="palhint" data-palette="1" title="Find a key, a page or something to do">${icon("search", "tinyicon")}<span>Find anything</span><kbd>\u2318K</kbd></button>
         <div class="navlist">
           <button data-page="settings" aria-current="${inSettings()}">
             ${icon("sliders", "navicon")}<span class="navlabel">Settings</span>
-            ${pending || updatesWaiting() ? '<span class="dot"></span>' : ""}
+            ${updatesWaiting() ? '<span class="dot"></span>' : ""}
           </button>
         </div>
         ${navFoot()}
@@ -2925,7 +3013,7 @@ Use the copy button to put it on the clipboard."
           <button class="iconbtn namecopy ${copied["name:" + k] ? "done" : ""}" data-copytext="${esc(k)}" data-copymark="name:${esc(k)}"
             title="${copied["name:" + k] ? "Copied" : "Copy key name"}"
             aria-label="Copy the name ${esc(k)}">${icon(copied["name:" + k] ? "check" : "copy")}</button>
-          ${shown ? "" : `<span class="masked" title="Hidden">••••••••••</span>`}
+          ${shown || !state.store?.updated?.[k] ? "" : `<span class="keyage" title="Last updated">${esc(sinceEpoch(state.store.updated[k]))}</span>`}
           ${bare ? `<span class="bare" title="This value is not encrypted. Anything running as you can read it, signed in or not.">${icon("unlock", "tinyicon")} readable</span>` : ""}
           ${isGuarded(k) ? `<span class="bare guarded" title="${esc(guardedWhy(k))}">${icon("lock", "tinyicon")} guarded</span>` : ""}
           ${refusedWhy(k) ? `<span class="bare refused" title="${esc(refusedWhy(k))}">${icon("alert", "tinyicon")} refused</span>` : ""}</span>
@@ -3074,12 +3162,24 @@ Use the copy button to put it on the clipboard."
 
   /** Where a key is, in a sentence. */
   function whereLine(k) {
+    const direct = pairRows().filter(r => r.direct && r.pairing.pairedHere && r.pairing.pairedThere);
+    if (direct.length) return direct.map(({host, pairing: p}) => {
+      const c = p.comparison;
+      const status = !c ? "Checking…" : c.onlyHere.includes(k) ? "No matching copy reported" :
+        c.different.includes(k) ? "Different version" : c.matched.includes(k) ? "Same version" : "Not shared";
+      return deviceName(host) + " · " + status;
+    }).join("  /  ");
     const d = syncView.data;
     if (!d) return "Not checked yet.";
-    const others = (d.devices || []).filter((r) => r.reachable);
-    if (!others.length) return "Only this device is exchanging keys right now.";
+    const others = (d.devices || []).filter(r => r.reachable && r.pairing?.pairedHere && r.pairing?.pairedThere);
+    const reach = state.catalog?.scopes?.[k]?.scope;
+    if (reach && reach !== "tailnet") return "Kept on this device.";
+    if (!others.length) return "No paired device has reported its key list yet.";
     const lacking = lackingDevices(k);
-    if (!lacking.length) return `This device and ${others.length === 1 ? deviceName(others[0].host) : `all ${others.length} others`}.`;
+    if (!lacking.length) {
+      const confirmed = others.filter(r => !(r.missingThere || []).includes(k));
+      return confirmed.length ? `Listed on ${confirmed.map(r => deviceName(r.host)).join(", ")}.` : "No confirmed remote copy yet.";
+    }
     return `Not on ${lacking.map(deviceName).join(", ")} yet.`;
   }
 
@@ -3529,7 +3629,8 @@ Use the copy button to put it on the clipboard."
     const keys = shownKeys();
     const all = (s.keys || []).length;
     return `
-      <h2>Keys</h2>
+      <div class="devhead keytitle"><h2>Keys</h2>
+        <button class="syncstate" data-goto="machines" aria-live="polite" aria-atomic="true" title="View sync details" data-phase="${keySync().phase}">${syncBadge()}</button></div>
       <div class="group keys">
         <div class="keyshead">
         <div class="toolbar">
@@ -3539,7 +3640,7 @@ Use the copy button to put it on the clipboard."
           ${all ? `<button class="act ${selectMode ? "primary" : ""}" data-selectmode="1">
             ${selectMode ? "Done" : "Select"}</button>` : ""}
           ${agentButton()}
-          <button class="act" data-addopen="1" aria-expanded="${adding}"
+          <button class="act primary" data-addopen="1" aria-expanded="${adding}"
             title="${adding ? "Put the form away" : `Add a key (${MOD_KEY}N)`}">
             ${adding ? "Close" : `${icon("plus")} Add key`}</button>
         </div>
@@ -3626,7 +3727,7 @@ Use the copy button to put it on the clipboard."
     if (!box) return;
     if (name) box.value = name;
     addHint();
-    box.focus();
+    box.focus({ preventScroll: true });
     try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* refused */ }
   }
 
@@ -3692,6 +3793,8 @@ Use the copy button to put it on the clipboard."
   function watchSending(keys) {
     clearTimeout(sending.timer);
     sending.keys = keys;
+    savedForSync = { at: Date.now(), keys: [...keys] };
+    refreshSyncBadge();
     addForm.sent = null;
     // Said only if it is still going after a moment. With nothing to send to it is over before anybody
     // could have read the words.
@@ -3730,7 +3833,7 @@ Use the copy button to put it on the clipboard."
     // Nothing is sent from here any more: the key is sealed for each paired device, which takes it at its next pass.
     const sealed = out.match(/^sealed for (\d+) paired machine/m);
     if (!waited) return saySending("");
-    saySending(sealed ? `Sealed for ${sealed[1] === "1" ? "your paired device" : `your ${sealed[1]} paired devices`}. ${sealed[1] === "1" ? "It takes" : "They take"} it at the next sync.` : "Saved on this device.");
+    saySending(sealed ? `Encrypted for ${sealed[1] === "1" ? "your paired device" : `your ${sealed[1]} paired devices`}.` : "Saved on this device.");
     sending.timer = setTimeout(() => saySending(""), 4000);
   }
 
@@ -4568,7 +4671,7 @@ Use the copy button to put it on the clipboard."
     } catch { balancesView.iconsAsked = false; }
   }
 
-  /** Ask what is installed and what is newest. `quiet` is the check at launch and twice a day: it only
+  /** Ask what is installed and what is newest. `quiet` is the background check: it only
    *  repaints the sidebar's dot, never the page somebody may be typing on. */
   async function loadUpdates(quiet = false) {
     if (updatesView.busy || updatesView.working) return;
@@ -4582,10 +4685,35 @@ Use the copy button to put it on the clipboard."
     }
   }
 
+  // Wait for a quiet window. Keep a draft intact even when its field loses
+  // focus. Native code checks the preference and broker again after download.
+  let autoRetryAfter = 0;
+  async function updateWhenIdle() {
+    const v = updatesView;
+    if (!v.data?.automatic || !v.data.app?.available || !v.data.app.can_install
+        || v.working || v.busy || Date.now() < autoRetryAfter || document.hasFocus()
+        || !state || busy || interacting() || queueError || state.broker?.pending?.length
+        || focusReq.id || asking || !ask.hidden || !gate.hidden || pairView.busy || syncView.working
+        || confirming || bulkConfirm || Object.keys(connecting).length || Object.keys(revealing).length
+        || !palette.hidden || main.querySelector(".addrow, .valedit")
+        || [...document.querySelectorAll("input,textarea")].some(el => typing(el) && el.value && !el.closest("[hidden]") && !el.classList.contains("search"))) return;
+    v.working = "automatic";
+    try {
+      await invoke("update_install", { automatic: true, appOnly: true });
+    } catch (e) {
+      v.error = balanceError(e);
+      autoRetryAfter = Date.now() + 15 * 60 * 1000;
+    } finally {
+      v.working = "";
+      if (page === "updates") paint();
+    }
+  }
+
   async function installUpdate(appOnly) {
     updatesView.working = "install"; updatesView.error = ""; paint();
     try {
       const next = await invoke("update_install", { appOnly });
+      if (next?.deferred) { updatesView.working = ""; paint(); return; }
       if (next?.restarting) { updatesView.working = "restarting"; updatesView.restartingTo = next.version; paint(); return; }
       updatesView.data = next; updatesView.checked = Date.now();
     }
@@ -4625,14 +4753,20 @@ Use the copy button to put it on the clipboard."
     const stuckCli = v.error && v.error.startsWith("The command line could not be updated") && needApp;
     return `${settingsBack("Updates")}
       <div class="group">
+        ${typeof d.automatic === "boolean" ? `<div class="row">
+          <span class="statustile good">${icon("download")}</span>
+          <div class="grow"><strong>Automatic updates</strong>
+            <div class="note">Install signed releases on this Mac when PassBook is in the background and idle. PassBook will reopen automatically.</div></div>
+          <button class="act" data-auto-updates role="switch" aria-label="Automatic updates" aria-checked="${d.automatic}" ${working || v.busy ? "disabled" : ""}>${d.automatic ? "On" : "Off"}</button>
+        </div>` : ""}
         ${row("monitor", a.available ? "warn" : "good", "PassBook app", a.current || "", appNote, tagFor(a.available, !!a.error))}
         ${row("doc", c.behind ? "warn" : "good", "Command line", c.installed || "", cliNote, tagFor(c.behind, !!c.error || !c.latest))}
         ${c.service ? row("hub", c.service_behind ? "warn" : "good", "Background service", c.service,
-            c.service_behind ? "Still running the version it was started from. Restarting it closes the vault: sign in again afterwards."
+            c.service_behind ? "PassBook waits for active calls and approvals to finish before switching versions. You may need to sign in again."
                              : "Running the installed version.",
             tagFor(c.service_behind, false),
-            c.service_behind ? `<button class="act" data-service-restart="1" ${working ? "disabled" : ""}>
-              ${working === "service" ? "Restarting…" : "Restart"}</button>` : "") : ""}
+            c.service_behind ? `<button class="act" data-service-update="1" ${working ? "disabled" : ""}>
+              ${working === "service" ? "Checking…" : "Finish when idle"}</button>` : "") : ""}
         <div class="row">
           <div class="grow note">${working === "restarting" ? `Installed ${esc(v.restartingTo || "")}. Restarting PassBook…`
             : working === "install" ? "Downloading and checking the release…"
@@ -4662,6 +4796,118 @@ Use the copy button to put it on the clipboard."
   let syncView = { data: null, busy: false, working: "", error: "", said: "", open: "" };
   const deviceName = (host) => String(host || "").replace(/^hivemindos-/, "");
 
+  // The live socket and an older network collector can advertise the same Mac
+  // under different names. Only the verified public fingerprint identifies it.
+  const trustChanges = new Map();
+  function pairRows() {
+    const live = state?.broker?.sync;
+    const rows = new Map();
+    const add = (row) => {
+      const p = row.pairing, fp = p?.fingerprint;
+      if (!fp || p.self || rows.has(fp)) return;
+      const saved = live?.listening && live.trusted ? live.trusted.includes(fp) : p.pairedHere;
+      const pairedHere = trustChanges.get(fp) ?? saved;
+      rows.set(fp, { ...row, pairing: { ...p, pairedHere } });
+    };
+    for (const [host, pairing] of Object.entries(live?.devices || {})) add({ host, pairing, reachable: true, direct: true });
+    for (const row of syncView.data?.devices || []) {
+      if (!row.reachable || !syncView.data?.pairing?.ready) continue;
+      if ([...rows.values()].some(r => deviceName(r.host) === deviceName(row.host))) continue;
+      add(row);
+    }
+    return [...rows.values()];
+  }
+
+  let savedForSync = null;
+  function keySync() {
+    const live = state?.broker?.sync;
+    const idle = (text) => ({ phase: "idle", text });
+    const busy = { phase: "busy", text: "Syncing keys…" };
+    if (!state?.broker?.running || live?.error || (vault?.supported && !vault.unlocked)) return idle(syncLabel());
+    if (state.store?.workspace && state.store.workspace !== "main") return idle("Workspace keys");
+    const peers = pairRows().filter(r => r.direct && r.pairing.pairedHere && r.pairing.pairedThere).map(r => r.pairing);
+    if (!peers.length) return idle(syncLabel());
+    if (peers.some(p => p.received === 0)) return idle("Sync needs attention");
+    if (liveChecking || peers.some(p => !p.comparison)) return busy;
+    const now = Date.now();
+    if (savedForSync && now - savedForSync.at < 15000) {
+      const keys = savedForSync.keys.filter(k => (state.catalog?.scopes?.[k]?.scope || "tailnet") === "tailnet");
+      if (!keys.length) return idle("Saved on this device");
+      if (now - savedForSync.at < 1000) return busy;
+      if (peers.every(p => keys.every(k => p.comparison.matched.includes(k)))) {
+        return { phase: "ok", text: keys.length === 1 ? "Key synced" : "Keys synced" };
+      }
+      if (now - savedForSync.at < 10000) return busy;
+      return idle("Saved here · Check sync");
+    }
+    const changes = peers.map(p => p.applied).filter(Boolean).sort((a,b) => b.at - a.at);
+    const differences = peers.some(p => p.comparison.different.length || p.comparison.onlyHere.length || p.comparison.onlyThere.length);
+    if (changes.length && now - changes[0].at * 1000 < 15000) {
+      const { count } = changes[0];
+      return { phase: "ok", text: `${count} ${count === 1 ? "key" : "keys"} received` };
+    }
+    if (differences && now - live.changedAt * 1000 < 10000) return busy;
+    if (differences) return idle("Review differences");
+    return { phase: "ok", text: "Keys synced" };
+  }
+
+  function syncBadge() {
+    const { phase, text } = keySync();
+    return (phase === "busy" ? '<span class="spinner" aria-hidden="true"></span>' : icon(phase === "ok" ? "check" : "monitor")) + esc(text);
+  }
+
+  function refreshSyncBadge() {
+    const button = main.querySelector(".syncstate");
+    if (!button) return;
+    const { phase, text } = keySync();
+    if (button.textContent.trim() === text && button.dataset.phase === phase) return;
+    button.dataset.phase = phase;
+    button.innerHTML = syncBadge();
+  }
+
+  function syncLabel() {
+    const live = state?.broker?.sync;
+    if (!state?.broker?.running) return "Service offline";
+    if (vault?.supported && !vault.unlocked) return "Sync locked";
+    if (live?.error) return "Check sync";
+    const rows = pairRows().map(r => r.pairing);
+    if (rows.some(p => !p.pairedHere && p.pairedThere)) return "Confirm pairing";
+    if (rows.some(p => p.pairedHere && !p.pairedThere)) return "Waiting for confirmation";
+    const connected = rows.filter(p => p.pairedHere && p.pairedThere);
+    if (connected.some(p => p.received === 0)) return "Check sync";
+    if (connected.some(p => p.comparison?.different.length || p.comparison?.onlyHere.length || p.comparison?.onlyThere.length)) return "Review differences";
+    if (connected.some(p => !p.comparison)) return "Syncing keys…";
+    if (connected.length) return "Shared keys match";
+    if (live?.paired) return "Waiting for devices";
+    return "Set up sync";
+  }
+
+  function livePanel() {
+    const live = state?.broker?.sync, rows = pairRows();
+    const hint = live?.error || (!state.broker?.running ? "Start the background service to sync keys."
+      : !live?.listening ? "Open both vaults and connect both devices to Tailscale."
+      : !rows.length ? "Waiting for another device. Open PassBook on both Macs." : "");
+    return `<div class="group livepanel"><div class="row"><span class="statustile plain">${icon("monitor")}</span>
+      <div class="grow"><strong>${esc(syncLabel())}</strong><div class="sub" role="status">${esc(hint || liveMessage)}</div></div>
+      ${live?.listening && rows.some(r => r.direct && r.pairing.pairedHere && r.pairing.pairedThere)
+        ? `<button class="act" data-live-check ${liveChecking ? "disabled" : ""}>${liveChecking ? "Checking…" : "Sync now"}</button>` : ""}</div>
+      ${rows.map(r => `<div class="row"><div class="grow"><strong>${esc(deviceName(r.host))}</strong>
+        ${pairBlock(r)}</div></div>`).join("")}</div>`;
+  }
+
+  let liveChecking = false, liveMessage = "";
+  async function checkLive() {
+    if (liveChecking) return;
+    liveChecking = true; liveMessage = ""; paint();
+    try {
+      const result = await invoke("sync_live");
+      if (!result.checked) liveMessage = "Couldn’t reach the other device. Retrying automatically.";
+      const next = await invoke("state");
+      state.broker.sync = next.broker.sync;
+    } catch (e) { liveMessage = balanceError(e); }
+    finally { liveChecking = false; paint(); }
+  }
+
   async function loadSync(quiet = false) {
     if (syncView.busy || syncView.working) return;
     syncView.busy = true;
@@ -4671,7 +4917,7 @@ Use the copy button to put it on the clipboard."
     catch (e) { if (!quiet) syncView.error = balanceError(e); }
     finally {
       syncView.busy = false; unwatchSync();
-      if (!quiet || ["machines", "attention", "keys"].includes(page)) paint(); else paintNav();
+      if (!interacting() && (!quiet || ["machines", "attention", "keys"].includes(page))) paint(); else if (!pressing()) paintNav();
     }
   }
 
@@ -4699,7 +4945,7 @@ Use the copy button to put it on the clipboard."
     if (!p) return;
     if (step.stage === "asking") { p.stage = "asking"; p.hosts = step.hosts || []; p.askedAt = Date.now(); }
     else if (step.stage === "answered" && step.host) p.answered[step.host] = { ok: !!step.ok, seconds: step.seconds };
-    if (page === "machines") paint();
+    if (page === "machines" && !interacting()) paint();
   }
 
   /** Where a running check has got to, as one line. */
@@ -4735,9 +4981,11 @@ Use the copy button to put it on the clipboard."
     try {
       const d = await invoke("sync_now");
       syncView.data = d;
-      const pulled = (d.ran?.pulled || []).length, sent = Object.values(d.ran?.sent || {}).reduce((a, b) => a + b, 0);
-      syncView.said = pulled || sent ? `Received ${pulled} key${pulled === 1 ? "" : "s"}, sent ${sent}.`
-        : (d.devices || []).length ? "Nothing needed to move." : "There is no other device to exchange keys with.";
+      const pulled = (d.ran?.pulled || []).length, result = d.ran?.guardedSync;
+      syncView.error = result?.error || (result?.refused?.length ? "A device sent an update that could not be verified." : "");
+      syncView.said = result?.note || (result?.sealedFor
+        ? `Received ${pulled}. Encrypted for ${result.sealedFor} paired device${result.sealedFor === 1 ? "" : "s"}.`
+        : d.ran?.note || "Check that both devices have confirmed pairing.");
       state = await invoke("state");
     } catch (e) { syncView.error = balanceError(e); }
     finally { syncView.working = ""; unwatchSync(); paint(); }
@@ -4769,51 +5017,58 @@ Use the copy button to put it on the clipboard."
     return row?.has_passkey && passkeysPossible() ? row : null;
   }
 
-  /** One device row's pairing: paired, waiting for the other side, asked by it, or a Pair button. */
   function pairBlock(r) {
-    const p = r.pairing, me = syncView.data?.pairing;
-    if (!r.reachable || !me?.ready || p?.self) return "";
-    if (!p) return `<div class="note flat">Its PassBook cannot pair yet. Update PassBook on ${esc(deviceName(r.host))}: keys only travel between paired devices.</div>`;
-    const there = esc(deviceName(r.host)), host = esc(r.host);
-    if (p.pairedHere && p.pairedThere) return `<div class="pairline"><span class="tag on">Paired</span>
-      <span class="note flat">Keys travel between the two, sealed to each device. A guarded key stays guarded there.</span>
-      <button class="act" data-pair-remove="${host}" ${pairView.busy ? "disabled" : ""}>Unpair</button></div>`;
-    if (p.pairedHere) return `<div class="pairask"><strong>Waiting for ${there} to confirm</strong>
-      <div class="note flat">Open PassBook on ${there} and go to Devices. It asks to pair and shows these same words:</div>${pairWords(p)}</div>`;
-    if (pairView.host !== r.host) return p.asksMe
-      ? `<div class="pairask"><strong>${there} asks to pair with this device</strong>
-          <div class="note flat">Paired, keys travel between the two sealed to each device, and a guarded key stays guarded on both. ${there} shows these words:</div>
-          ${pairWords(p)}
-          <div class="pairline"><button class="act primary" data-pair-open="${host}">Confirm</button></div></div>`
-      : `<div class="pairask"><div class="pairline" style="margin-top:0"><span class="note flat">Not paired. No key travels between this device and ${there} until they are.</span>
-          <button class="act" data-pair-open="${host}">Pair</button></div>
-          <div class="note flat">The two of you show these words for each other:</div>${pairWords(p)}</div>`;
-    const passkey = rootPasskey();
-    return `<div class="pairask"><strong>Pair with ${there}</strong>
-      <div class="note flat">First open PassBook on ${there} and go to Devices. This device's row there shows four words.
-        Pair only if they are these. If they are different, stop: the device asking is not yours.</div>
+    const p = r.pairing, host = esc(r.host), there = esc(deviceName(r.host));
+    if (vault?.supported && !vault.unlocked) return '<div class="sub">Unlock PassBook to continue.</div>';
+    const active = pairView.fingerprint === p.fingerprint;
+    const stop = `<button class="act" data-pair-remove="${host}" ${pairView.busy ? "disabled" : ""}>Unpair</button>`;
+    if (p.pairedHere && p.pairedThere) {
+      const c = p.comparison;
+      const details = (label, keys) => keys.length ? `<details class="aside"><summary>${esc(label)} · ${keys.length}</summary>
+        <div class="chips inline">${keys.map(k => `<span class="chip mono">${esc(k)}</span>`).join("")}</div></details>` : "";
+      return `<div class="pairline"><span class="tag on">Paired</span>
+        <span class="note flat">${p.received === 0 ? "Couldn’t verify the update. Retrying."
+          : c ? `${c.same} shared ${c.same === 1 ? "key matches" : "keys match"} · Checked ${sinceEpoch(p.received)}` : "Waiting for a verified comparison"}</span>
+        ${stop}</div>${c ? details("Different versions", c.different) + details("Only shared here", c.onlyHere)
+          + details("Only shared there", c.onlyThere) : ""}`;
+    }
+    if (p.pairedHere) return `<div class="pairask" role="status"><strong>✓ Confirmed on this Mac</strong>
+      <div class="sub">Finish on ${there} in PassBook → Devices. This screen will update automatically.</div>
+      ${pairWords(p)}<div class="pairline">${stop}</div></div>`;
+    if (!Array.isArray(p.words) || p.words.length !== 4) return '<div class="sub">Waiting for the verification words…</div>';
+    if (!active) return `<div class="pairask">
+      <strong>Do these four words match on both screens?</strong>
+      <div class="sub">${p.pairedThere ? "The other device has confirmed." : "On the other device, open PassBook → Devices."}</div>
       ${pairWords(p)}
+      <div class="pairline"><button class="act primary" data-pair-open="${host}" data-identity="${esc(p.fingerprint)}" ${pairView.busy ? "disabled" : ""}>Words match</button>
+      <button class="act" data-pair-mismatch="${host}">They don’t match</button></div></div>`;
+    if (pairView.mismatch) return `<div class="pairask" role="alert"><strong>Pairing stopped</strong>
+      <div class="sub">Check that both screens show the right device.</div><button class="act" data-pair-cancel>Compare again</button></div>`;
+    if (pairView.busy) return '<div class="pairask" role="status">Saving your confirmation…</div>';
+    const passkey = rootPasskey();
+    return `<div class="pairask"><strong>Confirm on this Mac</strong>
+      <div class="sub">Use this Mac’s PassBook password to share keys with ${there}.</div>
       <div class="alform">
         ${passkey ? `<button class="act primary" data-pair-passkey="${host}" ${pairView.busy ? "disabled" : ""}>Confirm with Touch ID</button><span class="sub">or</span>` : ""}
-        <input id="pair-pw" data-keep type="password" autocomplete="current-password" placeholder="This vault's password" aria-label="This vault's password" />
-        <button class="act ${passkey ? "" : "primary"}" data-pair-go="${host}" ${pairView.busy ? "disabled" : ""}>${pairView.busy ? "Pairing\u2026" : "Pair"}</button>
+        <input id="pair-pw" data-keep type="password" autocomplete="current-password" placeholder="PassBook password" aria-label="This vault's password" />
+        <button class="act ${passkey ? "" : "primary"}" data-pair-go="${host}" ${pairView.busy ? "disabled" : ""}>Confirm</button>
         <button class="act" data-pair-cancel="1" ${pairView.busy ? "disabled" : ""}>Cancel</button>
       </div>
-      <div class="note flat">Your password proves it is you: a program on this device cannot pair one of its own.</div>
+
       ${pairView.error ? `<div class="note flat err" role="alert">${esc(pairView.error)}</div>` : ""}
     </div>`;
   }
 
   /** Pair with the device on row `host`, by password or passkey; then seal this device's keys for it at once. */
   async function pairWith(host, how) {
-    const r = (syncView.data?.devices || []).find((row) => row.host === host), p = r?.pairing;
-    if (!p) return;
+    const r = pairRows().find((row) => row.host === host), p = r?.pairing;
+    if (!p || p.pairedHere || pairView.busy || pairView.mismatch || pairView.fingerprint !== p.fingerprint) return;
     // The password is taken out of its box before anything repaints: a repaint carries a typed field over
     // (heldTyping), so a box emptied afterwards was a detached copy and the password stayed on screen.
     const box = main.querySelector("#pair-pw");
     const password = box?.value || "";
     if (box) box.value = "";
-    pairView = { host, busy: true, error: "" }; paint();
+    pairView = { host, fingerprint: p.fingerprint, busy: true, error: "" }; paint();
     const started = Date.now();
     try {
       if (how === "passkey") {
@@ -4829,25 +5084,27 @@ Use the copy button to put it on the clipboard."
         await invoke("pair_add", { code: p.code, fingerprint: p.fingerprint, password });
       }
       pairView = { host: "", busy: false, error: "" };
-      syncView.said = `Paired with ${deviceName(host)}.${p.pairedThere ? "" : " Confirm on it too."}`;
-      // Seal this device's keys for it now rather than at the next ten-minute pass.
-      try { syncView.data = await invoke("sync_now"); } catch { await loadSync(true); }
+      // Do not put Pair back on screen while a slow collector still has the old card.
+      trustChanges.set(p.fingerprint, true);
+      liveMessage = "";
+      if (!r.direct) void syncNow();
     } catch (e) {
-      pairView = { host, busy: false, error: how === "passkey" ? passkeyReason(e, started, "Confirming with Touch ID") : balanceError(e) };
+      pairView = { host, fingerprint: p.fingerprint, busy: false, error: how === "passkey" ? passkeyReason(e, started, "Confirming with Touch ID") : balanceError(e) };
     }
     paint();
   }
 
   async function unpair(host) {
-    const p = (syncView.data?.devices || []).find((row) => row.host === host)?.pairing;
+    const p = pairRows().find((row) => row.host === host)?.pairing;
     if (!p) return;
     pairView = { host: "", busy: true, error: "" }; paint();
     try {
       await invoke("pair_remove", { fingerprint: p.fingerprint });
+      trustChanges.set(p.fingerprint, false);
       syncView.said = `Unpaired from ${deviceName(host)}. Keys it already has stay there; rotate any that matter.`;
     } catch (e) { syncView.error = balanceError(e); }
     pairView = { host: "", busy: false, error: "" };
-    await loadSync(true); paint();
+    paint(); void loadSync(true);
   }
 
   /** The Devices page's first panel: is every key everywhere, and if not, where is it stuck. */
@@ -4855,12 +5112,9 @@ Use the copy button to put it on the clipboard."
     const v = syncView, d = v.data;
     if (!d) return `<div class="group"><h3>Sync</h3><div class="row"><div class="grow note flat" role="status" aria-live="polite">${v.error ? esc(v.error)
       : v.progress ? `<span class="spinner"></span> <span data-syncnote="">${esc(syncProgressNote())}</span>` : "Checking the other devices\u2026"}</div></div>${v.error ? "" : syncProgressRows()}</div>`;
-    const devices = d.devices || [];
-    if (!devices.length) return `<div class="group"><h3>Sync</h3><div class="row"><div class="grow note flat">No other device on your network is exchanging keys with this one.</div></div></div>`;
-    const apart = Object.keys(d.notEverywhere || {}).length;
-    const down = devices.filter((r) => !r.reachable).length;
-    const stuck = devices.reduce((n, r) => n + r.heldBack.length, 0);
-    const fine = !apart && !down && !stuck && !devices.some((r) => r.missingHere.length);
+    const devices = (d.devices || []).filter(r => !r.pairing?.self && !pairRows().some(p => p.direct && (p.pairing.fingerprint === r.pairing?.fingerprint || deviceName(p.host) === deviceName(r.host))));
+    const apart = Object.keys(d.missingOnPaired || d.notEverywhere || {}).length;
+    const fine = !apart && devices.some(r => r.pairing?.pairedHere && r.pairing.pairedThere);
     const names = (list) => list.slice(0, 14).map((k) => `<span class="chip mono">${esc(k)}</span>`).join("")
       + (list.length > 14 ? `<span class="sub">and ${list.length - 14} more</span>` : "");
     const row = (r) => {
@@ -4882,31 +5136,32 @@ Use the copy button to put it on the clipboard."
         <div class="grow"><strong>${esc(deviceName(r.host))}</strong>
           <div class="note flat">${esc(facts.join(" \u00b7 "))}</div>
           ${r.pulledAt || r.sentAt ? `<div class="note flat">${esc([r.pulledAt ? `Last received from it ${sinceEpoch(r.pulledAt)}` : "", r.sentAt ? `last sent to it ${sinceEpoch(r.sentAt)}` : ""].filter(Boolean).join(" \u00b7 ").replace(/^l/, "L"))}</div>` : ""}
-          ${pairBlock(r)}
           ${open ? `${r.missingThere.length ? `<div class="synclist"><span class="dlabel">Not on it yet</span><div class="chips inline">${names(r.missingThere)}</div></div>` : ""}
             ${r.missingHere.length ? `<div class="synclist"><span class="dlabel">Not on this device yet</span><div class="chips inline">${names(r.missingHere)}</div></div>` : ""}
             ${r.heldBack.length ? `<div class="synclist"><span class="dlabel">Held there, not handed over</span><div class="chips inline">${names(r.heldBack)}</div>
               <div class="note flat">${r.restartWouldServe.length ? "It will hand these over once its background collector restarts, which it now does by itself." : "That device keeps these to itself, or cannot open them until someone signs in there."}</div></div>` : ""}
             ${(r.guardedThere || []).length ? `<div class="synclist"><span class="dlabel">Guarded there</span><div class="chips inline">${names(r.guardedThere)}</div>
-              <div class="note flat">A guard keeps a key on the device it was guarded on, so signing in changes nothing. Clear the guard there to share it.</div></div>` : ""}` : ""}
+              <div class="note flat">Shared keys keep their guards on paired devices.</div></div>` : ""}` : ""}
         </div>
         <span class="tag ${tag[0]}">${tag[1]}</span>
         ${detail ? `<button class="act" data-sync-open="${esc(r.host)}">${open ? "Hide" : "Which keys"}</button>` : ""}
       </div>`;
     };
-    return `<div class="group"><h3>Sync</h3>
+    return `<div class="group"><h3>Network check</h3>
       <div class="row">
         <span class="statustile ${fine ? "good" : "plain"}">${icon(fine ? "check" : "history")}</span>
-        <div class="grow"><strong>${fine ? "Every key is on every device" : apart ? `${apart} key${apart === 1 ? " is" : "s are"} not on every device` : down ? `${down} device${down === 1 ? " is" : "s are"} not answering` : "Some keys are still on their way"}</strong>
+        <div class="grow"><strong>${apart ? `${apart} shared keys missing on paired devices` : "Check for updates on other devices"}</strong>
           <div class="note flat" role="status" aria-live="polite">${v.working && v.progress
-            ? `<span data-syncnote="Keys exchanged. ">Keys exchanged. ${esc(syncProgressNote())}</span>`
+            ? `<span data-syncnote="Checking devices. ">Checking devices. ${esc(syncProgressNote())}</span>`
             : v.busy && v.progress ? `<span data-syncnote="Checking again: ">Checking again: ${esc(syncProgressNote())}</span>`
             : esc(v.working ? "Exchanging keys with the other devices\u2026"
-              : v.said || `Checked ${sinceEpoch(d.checkedAt, "just now")}. Paired devices exchange keys by themselves every ten minutes.`)}</div></div>
+              : v.said || d.pairing?.note || `Checked ${sinceEpoch(d.checkedAt, "just now")}. Only paired devices can open updates.`)}</div></div>
         <button class="act" data-sync-check="1" ${v.busy || v.working ? "disabled" : ""}>${v.busy ? "Checking…" : "Check again"}</button>
-        <button class="act primary" data-sync-now="1" ${v.busy || v.working ? "disabled" : ""}>${v.working ? "Syncing…" : "Sync now"}</button>
+        <button class="act primary" data-sync-now="1" ${v.busy || v.working ? "disabled" : ""}>${v.working ? "Syncing…" : "Retry older devices"}</button>
       </div>
-      ${devices.map(row).join("")}
+      ${devices.filter(r => r.pairing).map(row).join("")}
+      ${devices.some(r => !r.pairing) ? `<details class="aside"><summary>Other network devices</summary>
+        ${devices.filter(r => !r.pairing).map(row).join("")}</details>` : ""}
       ${v.error ? `<div class="row"><div class="grow note flat">${esc(v.error)}</div></div>` : ""}
     </div>`;
   }
@@ -4915,7 +5170,11 @@ Use the copy button to put it on the clipboard."
   const refusedWhy = (k) => { const hit = rejectedKeys().find((r) => r.key === k); return hit ? `${hit.provider}: ${hit.why}` : ""; };
 
   /** Which devices a key is missing from, for its detail and for the "not on every device" filter. */
-  const lackingDevices = (k) => (syncView.data?.notEverywhere || {})[k] || [];
+  function lackingDevices(k) {
+    const devices = pairRows().filter(r => r.direct && r.pairing.comparison);
+    if (!devices.length) return (syncView.data?.missingOnPaired || syncView.data?.notEverywhere || {})[k] || [];
+    return devices.filter(r => r.pairing.comparison.onlyHere.includes(k) || r.pairing.comparison.different.includes(k)).map(r => r.host);
+  }
 
   // ── attention ──────────────────────────────────────────────────────────
   //
@@ -4937,7 +5196,7 @@ Use the copy button to put it on the clipboard."
       detail: "Nothing changes until you approve it.", rules: true });
     const pending = (state.broker?.pending || []).length;
     if (pending) items.push({ tone: "warn", glyph: "inbox", title: `${pending} request${pending === 1 ? " is" : "s are"} waiting for your answer`,
-      detail: "Something asked for a key and is waiting on you.", go: ["access", "Review"] });
+      detail: "Something asked for a key and is waiting on you.", go: ["requests", "Review"] });
     for (const r of state.rotations || []) items.push({ tone: "warn", glyph: "history", title: `${r.key} is half rotated`,
       detail: r.restored ? "The previous value was put back; the services that got the new one still need it." : "The new value is in place and the previous one is still being kept until you say it works.",
       rotate: r.key, label: "Finish" });
@@ -4949,22 +5208,22 @@ Use the copy button to put it on the clipboard."
     if (u?.app?.available) items.push({ tone: "plain", glyph: "download", title: `PassBook ${u.app.latest} is out`, detail: `This is ${u.app.current}.`, go: ["updates", "Update"] });
     else if (u?.cli?.behind) items.push({ tone: "plain", glyph: "download", title: "The command line is behind the app", detail: `It is ${u.cli.installed}; ${u.cli.latest} is out.`, go: ["updates", "Update"] });
     if (u?.cli?.service_behind) items.push({ tone: "plain", glyph: "hub", title: "The background service is running an old version",
-      detail: `It is still ${u.cli.service}. Restarting it closes the vault until you sign in again.`, go: ["updates", "Review"] });
+      detail: `Version ${u.cli.service} is still serving requests. PassBook switches when idle.`, go: ["updates", "Review"] });
     const bare = (vault?.plaintext?.length ?? 0) + (vault?.legacy_v1?.length ?? 0);
     if (vault?.supported && bare) items.push({ tone: "plain", glyph: "unlock", title: `${bare} value${bare === 1 ? " is" : "s are"} not encrypted`,
       detail: "Anything running as you can read them, signed in or not.", go: ["vault", "Encrypt"] });
     const d = syncView.data;
     if (d) {
-      const down = (d.devices || []).filter((r) => !r.reachable);
+      const down = (d.devices || []).filter((r) => !r.reachable && r.pairing?.pairedHere);
       if (down.length) items.push({ tone: "plain", glyph: "monitor", title: `${down.map((r) => deviceName(r.host)).join(", ")} ${down.length === 1 ? "is" : "are"} not answering`,
         detail: "Keys cannot move to or from it until it does.", go: ["machines", "See devices"] });
-      for (const r of (d.devices || []).filter((row) => row.pairing?.asksMe && !row.pairing.pairedHere)) {
+      for (const r of pairRows().filter((row) => row.pairing?.asksMe && !row.pairing.pairedHere)) {
         items.push({ tone: "warn", glyph: "monitor", title: `${deviceName(r.host)} asks to pair with this device`,
           detail: "Paired, guarded keys travel between the two sealed, and stay guarded on both.", go: ["machines", "Review"] });
       }
-      const apart = Object.keys(d.notEverywhere || {}).length;
+      const apart = Object.keys(d.missingOnPaired || d.notEverywhere || {}).length;
       if (apart) items.push({ tone: "plain", glyph: "monitor", title: `${apart} key${apart === 1 ? " is" : "s are"} not on every device`,
-        detail: "Devices exchange keys by themselves every ten minutes; this is what has not arrived.", go: ["machines", "See devices"] });
+        detail: "Check the connection and pairing on both devices.", go: ["machines", "See devices"] });
     }
     return items;
   }
@@ -5479,7 +5738,7 @@ Use the copy button to put it on the clipboard."
   function agentButton() {
     return addAgent.waiting()
       ? `<button class="act" data-resume-agent>Agent waiting\u2026</button>`
-      : `<button class="act primary" data-add-agent ${busy ? "disabled" : ""}>Give an agent access</button>`;
+      : `<button class="act" data-add-agent ${busy ? "disabled" : ""}>Add agent</button>`;
   }
 
   function appsPage() {
@@ -6068,6 +6327,24 @@ Use the copy button to put it on the clipboard."
       </div>`;
   }
 
+  function requestsPage() {
+    const all = state.broker?.pending || [];
+    const waiting = all.filter(p => !p.stopped);
+    const late = all.filter(p => p.stopped);
+    const offline = queueError || !state.broker?.running;
+    return `<div class="devhead"><h2>Requests</h2>
+      <button class="act" data-goto="access">${icon("sliders")} Permissions</button></div>
+      ${offline ? `<div class="group"><div class="row"><div class="grow">
+        <strong>Can’t reach the background service</strong><div class="sub">Retrying automatically. The list may be out of date.</div></div>
+        <button class="act" data-goto="broker">Check service</button></div></div>` : ""}
+      ${waiting.map(askCard).join("")}
+      ${!waiting.length && !offline ? `<div class="group inboxempty">
+        ${icon("inbox")}<strong>No requests waiting</strong>
+        <div class="sub">New requests will appear here as agents ask for access.</div>
+        <button class="act" data-goto="record">View activity</button></div>` : ""}
+      ${late.length ? `<h3 class="sectiontitle">Agent stopped waiting · ${late.length}</h3>${late.map(askCard).join("")}` : ""}`;
+  }
+
   function accessPage() {
     const a = state.access || {};
     const cat = state.catalog || {};
@@ -6156,13 +6433,14 @@ Use the copy button to put it on the clipboard."
       <div class="devhead"><h2>Devices</h2>
         ${addDevice.waiting()
           ? `<button class="act" data-resume-device>Invite waiting\u2026</button>`
-          : `<button class="act primary" data-add-device ${busy ? "disabled" : ""}>Add a device</button>`}</div>
-      <p class="lede">Every device that holds this store \u2014 the ones you paired with,
-      and the ones that have it because they are on your network.</p>
+          : `<button class="act" data-add-device ${busy ? "disabled" : ""}>Create invite</button>`}</div>
+      ${livePanel()}
+      <details class="aside"><summary>Network diagnostics</summary>${syncPanel()}</details>
       ${planLine()}
-      ${syncPanel()}
+      ${peoplePanel()}
+      <details class="aside"><summary>Sharing links and network details</summary>
       <div class="group">
-        <h3>This device</h3>
+        <h3>This device’s sharing code</h3>
         <div class="row">
           <span class="statustile plain">${icon("monitor")}</span>
           <div class="grow"><div class="mono">${esc(l.fingerprint || "—")}</div>
@@ -6174,7 +6452,7 @@ Use the copy button to put it on the clipboard."
         </div>
       </div>
       <div class="group">
-        <h3>Paired devices</h3>
+        <h3>Sharing links</h3>
         ${rows.map((r) => `
           <div class="row">
             <span class="statustile plain sm">${icon(r.lent ? "out" : "into")}</span>
@@ -6197,13 +6475,12 @@ Use the copy button to put it on the clipboard."
                   ? `<button class="act" data-forget="${esc(r.host)}" ${busy ? "disabled" : ""}>Forget</button>`
                   : `<button class="act" data-revoke="${esc(r.did)}" ${busy ? "disabled" : ""}>${r.relay ? "Unlink" : "Revoke"}</button>`)
               : `<span class="tag ${r.active ? "on" : "off"}">${r.revoked ? "Revoked" : r.active ? "Active" : "Expired"}</span>`}
-          </div>`).join("") || `<div class="empty">No other devices.</div>`}
+          </div>`).join("") || `<div class="empty">No sharing links.</div>`}
         ${aside(`<p>A pairing names which keys may move, and it can be undone from
           here. It is not the only way a device ends up holding this store \u2014 see
           below.</p>`)}
       </div>
-      ${peoplePanel()}
-      ${fleetPanel()}`;
+      ${fleetPanel()}</details>`;
   }
 
   /** The plan, in one line at the top of Devices: its name, how many computers it has room for, and
@@ -6282,41 +6559,12 @@ Use the copy button to put it on the clipboard."
     // the rest of the tailnet: on it, but not receiving the store.
     const known = new Set(((state.links || {}).tailnet || []).map((r) => r.host));
     const rows = (f.peers || []).filter((p) => !known.has(p.host));
-    const replicating = rows.filter((p) => p.replicates);
-    if (!rows.length) {
-      return `<div class="group">
-        <h3>Rest of your network</h3>
-        <p class="note">Every device that receives the store is listed above.</p>
-      </div>`;
-    }
-    return `
-      <div class="group">
-        <div class="row">
-          <span class="statustile ${replicating.length ? "warn" : "plain"}">${icon("globe")}</span>
-          <div class="grow">${replicating.length
-            ? `<strong>${replicating.length}</strong> more device${replicating.length === 1 ? "" : "s"}
-               receive${replicating.length === 1 ? "s" : ""} this store but ${replicating.length === 1 ? "is" : "are"}
-               not recorded above. Run <code>passbook sync</code> to record ${replicating.length === 1 ? "it" : "them"}.`
-            : `The rest of your network. ${rows.length} device${rows.length === 1 ? "" : "s"}
-               ${rows.length === 1 ? "is" : "are"} reachable but ${rows.length === 1 ? "does" : "do"} not
-               receive the store.`}</div>
-          <span class="tag ${replicating.length ? "info" : ""}">${rows.length} other${rows.length === 1 ? "" : "s"}</span>
-        </div>
-        ${rows.map((p) => `
-          <div class="row">
-            <span class="statustile plain sm">${icon(p.replicates ? "globe" : "monitor")}</span>
-            <div class="grow">
-              <div class="mono">${esc(p.host)}</div>
-              <div class="sub">${esc(p.os || "unknown")}${p.replicates
-                ? " \u00b7 set up" : " \u00b7 not set up \u2014 does not receive the store"}</div>
-            </div>
-            ${p.replicates
-              ? `<span class="tag off">Has the store</span>`
-              : `<span class="tag">Not shared</span>`}
-          </div>`).join("") || `<div class="empty">No other devices on your network.</div>`}
-        ${aside(`<p>A device stays here until <code>passbook sync</code> has seen it,
-          after which it joins the list above.</p>`)}
-      </div>`;
+    if (!rows.length) return "";
+    return `<div class="group"><h3>Network discovery</h3>
+      <div class="row"><div class="sub">Only devices you pair can open encrypted key updates.</div></div>
+      ${rows.map(p => `<div class="row"><span class="statustile plain sm">${icon("monitor")}</span>
+        <div class="grow">${esc(deviceName(p.host))}</div>
+        <span class="sub">${p.replicates ? "Collector online" : "On network"}</span></div>`).join("")}</div>`;
   }
 
   /** The drawer everything technical was moved into.
@@ -6618,6 +6866,7 @@ Use the copy button to put it on the clipboard."
     .map(([id, , glyph]) => [id, glyph]));
   PAGE_ICON.settings = "sliders";
   PAGE_ICON.attention = "bell";
+  PAGE_ICON.requests = "inbox";
   // Reached from the source list's foot rather than from the list itself: it is
   // where you go to leave or to come back, not a section you browse.
   PAGE_ICON.switch = "building";
@@ -6757,11 +7006,7 @@ Use the copy button to put it on the clipboard."
   async function loadFocusRequest() {
     let link = null;
     try { link = await invoke("pending_focus_request"); } catch { return; /* an older build */ }
-    if (!link?.id) return;
-    try { state = await invoke("state"); } catch { /* show what we have */ }
-    page = "access";
-    paint();
-    if ((state?.broker?.pending || []).some((p) => p.id === link.id)) openFocusedRequest(link.id, link.span || "");
+    if (link?.id) await focusLiveRequest(link.id, link.span || "");
   }
   /** Allowed with Touch ID from another app's request (answer.rs): the list moves on, and a window that is not
    *  in front says what was allowed, since the asking app may not. */
@@ -8210,7 +8455,7 @@ Use the copy button to put it on the clipboard."
     ask.querySelectorAll("[data-ghsearch]").forEach((i) => i.oninput = () => {
       gh.query = i.value; const at = i.selectionStart; paintSheet();
       const again = ask.querySelector("[data-ghsearch]");
-      if (again) { again.focus(); again.setSelectionRange(at, at); }
+      if (again) { again.focus({ preventScroll: true }); again.setSelectionRange(at, at); }
     });
     ask.querySelectorAll("[data-ghrepo]").forEach((b) => b.onclick = () => ghPickRepo(b.dataset.ghrepo));
     ask.querySelectorAll("[data-ghorg]").forEach((b) => b.onclick = () => { gh.org = b.dataset.ghorg; paintSheet(); });
@@ -8289,7 +8534,7 @@ Use the copy button to put it on the clipboard."
     const again = document.getElementById(id);
     if (!again || again.value) return;
     again.value = value;
-    again.focus();
+    again.focus({ preventScroll: true });
     try { again.setSelectionRange(at, to); } catch { /* refused */ }
   }
 
@@ -8303,7 +8548,7 @@ Use the copy button to put it on the clipboard."
     paint();
     const again = id && document.getElementById(id);
     if (!again) return;
-    again.focus();
+    again.focus({ preventScroll: true });
     try { again.setSelectionRange(at, to); } catch { /* refused */ }
   }
 
@@ -8373,14 +8618,31 @@ Use the copy button to put it on the clipboard."
   for (const over of ["mouseup", "click", "change", "dragstart", "contextmenu", "keydown"]) document.addEventListener(over, pressOver, true);
   window.addEventListener("blur", pressOver);
 
+  let paintedPage = "", lastScroll = -1000;
+  main.addEventListener("scroll", () => { lastScroll = performance.now(); }, { passive: true });
+  function interacting() {
+    const el = document.activeElement;
+    return pressing() || settling || (typing(el) && !el.classList.contains("search")) || selectionIn(main)
+      || el?.tagName === "SELECT" || performance.now() - lastScroll < 350;
+  }
+
   function paint() {
     if (!state) return;
     if (pressHeld) { paintOwed = true; return; }
     paintOwed = false;
     if (asking && asking.page !== page) asking = null;
+    if (!pairView.busy && pairView.fingerprint && (page !== "machines" ||
+        !pairRows().some(r => r.pairing.fingerprint === pairView.fingerprint && !r.pairing.pairedHere))) pairView = {};
+    for (const [fp, paired] of trustChanges) {
+      if (state.broker?.sync?.trusted?.includes(fp) === paired) trustChanges.delete(fp);
+    }
+    const samePage = paintedPage === page;
+    const top = samePage ? main.scrollTop : 0;
+    const expandedHelp = samePage ? [...main.querySelectorAll("details[open] > summary")].map(el => el.textContent) : [];
+    paintedPage = page;
     const typed = heldTyping();
     paintNav();
-    const body = { keys: keysPage, vault: vaultPage, signins: signinsPage,
+    const body = { requests: requestsPage, keys: keysPage, vault: vaultPage, signins: signinsPage,
                    access: accessPage, apps: appsPage, settings: settingsPage,
                    machines: machinesPage, switch: switchPage,
                    broker: brokerPage, record: recordPage, balances: balancesPage,
@@ -8389,9 +8651,13 @@ Use the copy button to put it on the clipboard."
     paintGate();
     paintSheet();
     dressPage();
+    if (expandedHelp.length) main.querySelectorAll("details > summary").forEach(el => {
+      if (expandedHelp.includes(el.textContent)) el.parentElement.open = true;
+    });
     restoreTyping(typed);
+    main.scrollTop = top;
     const pinned = main.querySelector(".keyshead");
-    main.style.scrollPaddingTop = pinned ? `${pinned.offsetHeight + 8}px` : "";
+    main.style.scrollPaddingTop = pinned ? `${pinned.offsetHeight + 60}px` : "";
 
     main.querySelectorAll("[data-goto]").forEach((b) => b.onclick = () => {
       page = b.dataset.goto; notice = ""; paint();
@@ -8406,8 +8672,19 @@ Use the copy button to put it on the clipboard."
     main.querySelectorAll("[data-rules-open]").forEach((b) => b.onclick = () => rulesSheet.reopen());
     main.querySelectorAll("[data-sync-check]").forEach((b) => b.onclick = () => loadSync());
     main.querySelectorAll("[data-sync-now]").forEach((b) => b.onclick = () => syncNow());
+    main.querySelectorAll("[data-live-check]").forEach((b) => b.onclick = checkLive);
+    main.querySelectorAll("[data-pair-mismatch]").forEach((b) => b.onclick = () => {
+      if (pairView.busy) return;
+      const host = b.dataset.pairMismatch;
+      pairView = { fingerprint: pairRows().find(r => r.host === host)?.pairing.fingerprint, mismatch: true };
+      paint();
+    });
     main.querySelectorAll("[data-pair-open]").forEach((b) => b.onclick = () => {
-      pairView = { host: b.dataset.pairOpen, busy: false, error: "" }; paint();
+      const host = b.dataset.pairOpen;
+      const fingerprint = pairRows().find(row => row.host === host)?.pairing?.fingerprint;
+      if (pairView.busy || !fingerprint || b.dataset.identity !== fingerprint) return;
+      const box = main.querySelector("#pair-pw"); if (box) box.value = "";
+      pairView = { host, fingerprint, busy: false, error: "" }; paint();
       main.querySelector("#pair-pw")?.focus();
     });
     main.querySelectorAll("[data-pair-cancel]").forEach((b) => b.onclick = () => {
@@ -8417,7 +8694,7 @@ Use the copy button to put it on the clipboard."
     main.querySelectorAll("[data-pair-go]").forEach((b) => b.onclick = () => pairWith(b.dataset.pairGo, "password"));
     main.querySelectorAll("[data-pair-passkey]").forEach((b) => b.onclick = () => pairWith(b.dataset.pairPasskey, "passkey"));
     main.querySelectorAll("#pair-pw").forEach((el) => el.onkeydown = (event) => {
-      if (event.key === "Enter" && pairView.host && !pairView.busy) pairWith(pairView.host, "password");
+      if (event.key === "Enter" && pairView.host && !pairView.busy && !event.repeat) pairWith(pairView.host, "password");
     });
     main.querySelectorAll("[data-pair-remove]").forEach((b) => b.onclick = () => unpair(b.dataset.pairRemove));
     main.querySelectorAll("[data-sync-open]").forEach((b) => b.onclick = () => {
@@ -8459,12 +8736,20 @@ Use the copy button to put it on the clipboard."
       try { await invoke("set_appearance", { choice: appearance }); }
       catch (e) { notice = String(e); paint(); }
     });
+    main.querySelectorAll("[data-auto-updates]").forEach(b => b.onclick = async () => {
+      const v = updatesView;
+      if (v.working || v.busy) return;
+      v.working = "preference"; v.error = ""; b.disabled = true;
+      try { v.data.automatic = await invoke("set_automatic_updates", { enabled: !v.data.automatic }); }
+      catch (e) { v.error = balanceError(e); }
+      finally { v.working = ""; paint(); }
+    });
     main.querySelectorAll("[data-update-check]").forEach((b) => b.onclick = () => loadUpdates());
     main.querySelectorAll("[data-update-install]").forEach((b) => b.onclick = () =>
       installUpdate(b.dataset.updateInstall === "app"));
-    main.querySelectorAll("[data-service-restart]").forEach((b) => b.onclick = async () => {
+    main.querySelectorAll("[data-service-update]").forEach((b) => b.onclick = async () => {
       updatesView.working = "service"; updatesView.error = ""; paint();
-      try { state = await invoke("broker", { action: "restart" }); await refreshVault(); }
+      try { state = await invoke("broker", { action: "finish-update" }); await refreshVault(); }
       catch (e) { updatesView.error = balanceError(e); }
       finally { updatesView.working = ""; await loadUpdates(); }
     });
@@ -9197,7 +9482,7 @@ Use the copy button to put it on the clipboard."
     rowGrower = null;
     const more = main.querySelector("[data-more]");
     if (more) {
-      const grow = () => { rowLimit += ROW_PAGE; paint(); };
+      const grow = () => { if (!more.isConnected) return; rowLimit += ROW_PAGE; paint(); };
       more.onclick = grow;
       if (window.IntersectionObserver) {
         // A margin, so the rows are built before the tail is reached rather
@@ -9221,7 +9506,7 @@ Use the copy button to put it on the clipboard."
         const at = box.selectionStart;
         paint();
         const again = document.getElementById(id);
-        if (again) { again.focus(); again.setSelectionRange(at, at); }
+        if (again) { again.focus({ preventScroll: true }); again.setSelectionRange(at, at); }
       };
       // On Keys, Escape and the arrows are the list's: see `keysKey`.
       if (id !== "q-keys") box.onkeydown = (e) => {
@@ -9374,9 +9659,13 @@ Use the copy button to put it on the clipboard."
       // the page is on; off, this asks nothing of anyone).
       loadBalances(false, true);
       setInterval(() => { if (balancesView.data?.enabled) loadBalances(false, true); }, 60 * 60 * 1000);
-      // Is there a newer release? Asked once now and twice a day, quietly: it only lights a dot.
+      // Check at launch, hourly and after reconnect. Deferrals need no new download check.
       loadUpdates(true);
-      setInterval(() => loadUpdates(true), 12 * 60 * 60 * 1000);
+      setInterval(() => {
+        if (Date.now() - updatesView.checked >= 60 * 60 * 1000) void loadUpdates(true);
+        else void updateWhenIdle();
+      }, 60 * 1000);
+      window.addEventListener("online", () => { void loadUpdates(true); });
       const events = window.__TAURI__?.event;
       if (events?.listen) {
         events.listen("passbook://ask", () => loadAsk());
@@ -9427,7 +9716,7 @@ Use the copy button to put it on the clipboard."
   function palActions() {
     const go = (id, label, glyph) => ({ kind: "Go to", label, glyph, run: () => { page = id; notice = ""; resetRows(); paint(); if (id === "balances") loadBalances(); if (id === "machines") loadSync(); if (id === "updates") loadUpdates(); } });
     return [
-      go("attention", "Attention", "bell"), ...PAGES.map(([id, label, glyph]) => go(id, label, glyph)),
+      go("requests", "Requests", "inbox"), go("attention", "Attention", "bell"), ...PAGES.map(([id, label, glyph]) => go(id, label, glyph)),
       go("settings", "Settings", "sliders"), ...SETTINGS.map(([id, label, glyph]) => go(id, label, glyph)),
       ...SHEETS.map(([id, label, glyph]) => ({ kind: "Open", label, glyph, run: () => plan.open(id) })),
       { kind: "Do", label: "Add a key", glyph: "plus", run: () => openAdd() },
@@ -9708,6 +9997,38 @@ Use the copy button to put it on the clipboard."
     if (page === "balances" && balancesView.data?.enabled && Date.now() - (balancesView.readAt || 0) > 60 * 1000) loadBalances(false, true);
   });
 
+  // Keep the queue independent of edits, scrolling and slow provider calls.
+  let readingQueue = false, queueError = false, queueVersion = 0;
+  async function readQueue() {
+    if (!state || readingQueue || settling || focusReq.busy) return;
+    readingQueue = true;
+    const previous = queueError;
+    try {
+      const { pending, sync } = await invoke("request_queue");
+      if (sync && state?.broker) {
+        const changed = JSON.stringify(sync) !== JSON.stringify(state.broker.sync);
+        state.broker.sync = sync;
+        refreshSyncBadge();
+        if (changed && page === "machines" && !interacting() && !pairView.busy) paint();
+        if (changed && page === "keys" && !interacting()) void refreshState();
+      }
+      if (!Array.isArray(pending) || settling || focusReq.busy) return;
+      queueError = false;
+      announce(pending);
+      if (!previous && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) return;
+      state.broker = { ...state.broker, pending, running: true };
+      queueVersion++;
+    } catch { queueError = true; if (previous) return; }
+    finally { readingQueue = false; }
+    const badge = nav.querySelector(".inbox .navcount");
+    if (badge) badge.textContent = queueError ? "!" : (state.broker.pending.length || "");
+    if (focusReq.id && !focusReq.done && !queueError && !state.broker.pending.some((r) => r.id === focusReq.id)) closeFocusedRequest(false);
+    if (interacting()) { lastSeen = ""; return; }
+    if (focusReq.id) paintFocusedRequest();
+    if (["access", "requests", "attention"].includes(page)) paint();
+  }
+  setInterval(readQueue, 2000);
+  window.addEventListener("focus", readQueue);
   boot();
   // A poll that repaints unconditionally repaints for nothing nearly every
   // time. Most five-second windows change nothing at all, and a repaint of a
@@ -9720,7 +10041,7 @@ Use the copy button to put it on the clipboard."
   // it: a slow ledger read became a dozen concurrent processes, each slowing
   // the others down.
   let polling = false;
-  setInterval(async () => {
+  async function refreshState() {
     if (polling) return;
     // A background refresh must not wipe a value someone is mid-edit on.
     const focused = document.activeElement;
@@ -9744,12 +10065,15 @@ Use the copy button to put it on the clipboard."
     const editing = typing(focused) && !searching;
     polling = true;
     try {
+      const version = queueVersion;
       const next = await invoke("state");
-      if (editing) { state = next; lastSeen = ""; return; }
+      if (editing || interacting() || busy || focusReq.busy) { lastSeen = ""; return; }
       await refreshVault();
       await refreshSignins();
       // Before the unchanged-state shortcut below: a request that arrived and
       // was answered between two polls still deserves to have been announced.
+      if (interacting() || busy || settling || focusReq.busy) { lastSeen = ""; return; }
+      if ((queueError || version !== queueVersion) && next.broker) next.broker.pending = state.broker?.pending || [];
       announce(next?.broker?.pending);
       // A chain checked ten rows ago has not been checked. The label goes back
       // to "Not checked" rather than keeping a tick that is no longer about
@@ -9764,10 +10088,11 @@ Use the copy button to put it on the clipboard."
       if (now === lastSeen && ++quietPolls < 12) { state = next; return; }
       lastSeen = now; quietPolls = 0;
       state = next;
-      if (focusReq.id) paintFocusedRequest();
-      if (searching) paintKeepingSearch(focused); else paint();
+      if (focusReq.id && !focusReq.busy) paintFocusedRequest();
+      if (searching && document.activeElement === focused) paintKeepingSearch(focused); else paint();
     } catch {}
     finally { polling = false; }
-  }, 5000);
+  }
+  setInterval(refreshState, 5000);
 })();
 </script>

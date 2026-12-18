@@ -1217,7 +1217,7 @@ def test_the_key_list_keeps_refreshing_while_the_search_box_has_the_caret():
     the caret."""
     ui = UI.read_text(encoding="utf-8")
     poll = ui[ui.index("let polling = false;"):]
-    poll = poll[:poll.index("}, 5000);")]
+    poll = poll[:poll.index("setInterval(refreshState, 5000);")]
     assert 'classList?.contains("search")' in poll
     assert "if (typing(focused)) return;" not in poll, "a focused search box must not stop the refresh"
     assert "paintKeepingSearch(focused)" in poll
@@ -1265,7 +1265,7 @@ def test_a_key_name_can_be_selected_and_copied_and_no_tooltip_is_the_systems():
     opener = page[page.index('main.querySelectorAll("[data-open]")'):page.index('main.querySelectorAll("[data-edit]")')]
     assert opener.count("selectingName(k)") == 2, "the click on a name, and the moment after it"
     poll = page[page.index("let polling = false;"):]
-    assert "if (selectionIn(main)) return;" in poll[:poll.index("}, 5000);")]
+    assert "if (selectionIn(main)) return;" in poll[:poll.index("setInterval(refreshState, 5000);")]
     # Every title is taken over as it appears; nothing is left for the operating system to show.
     assert 'attributeFilter: ["title"]' in page and "function adoptTitles(" in page
     assert page.count("<title>") == 1, "only the document's own; an SVG <title> is a system tooltip too, use data-tip"

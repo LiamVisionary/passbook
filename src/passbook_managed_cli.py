@@ -9,6 +9,7 @@ from typing import Any
 
 import passbook
 import passbook_broker as broker
+import passbook_managed_store as limits
 
 
 def exchange(envelope: dict[str, Any], *, install_service: bool = True) -> dict[str, Any]:
@@ -28,6 +29,9 @@ def exchange(envelope: dict[str, Any], *, install_service: bool = True) -> dict[
         return {"ok": False, "error": "PassBook's background service predates this update. Run `passbook broker restart`, "
                                       "sign in again, and try linking again.",
                 "code": "broker-update-required"}
+    refusal = broker.upload_preflight(envelope, features)
+    if refusal:
+        return refusal
     # Recovery performs password derivation and HTTPS may take up to 30 seconds.
     # The two-second availability probe is not a deadline for completed work.
     # Resuming an approval can spend up to 20 seconds reserving the operation,
@@ -46,12 +50,16 @@ def exchange(envelope: dict[str, Any], *, install_service: bool = True) -> dict[
 
 def integration(_args: Any) -> int:
     try:
-        raw = sys.stdin.buffer.read(broker.MAX_REQUEST_BYTES + 1)
-        if len(raw) > broker.MAX_REQUEST_BYTES:
-            raise ValueError()
+        # A signed envelope embeds JSON as a string, including escape characters.
+        maximum = 2 * limits.SIGNED_BYTES + broker.MAX_REQUEST_BYTES
+        raw = sys.stdin.buffer.read(maximum + 1)
+        if len(raw) > maximum:
+            raise limits.ManagedError(limits.too_large(maximum)["error"], "request-too-large")
         envelope = json.loads(raw)
         if not isinstance(envelope, dict):
             raise ValueError()
+        if len(raw) > broker.MAX_REQUEST_BYTES and envelope.get("action") not in limits.UPLOAD_ACTIONS:
+            raise limits.ManagedError(limits.too_large(broker.MAX_REQUEST_BYTES)["error"], "request-too-large")
         identity_env = getattr(_args, "identity_env", "")
         if identity_env:
             from passbook_connect import envelope as sign_envelope, identity
@@ -83,6 +91,8 @@ def integration(_args: Any) -> int:
                   else exchange(envelope))
         if identity_env and envelope.get("action") == "state" and answer.get("code") == "not-connected":
             answer = exchange({"op": "managed", "action": "state"})
+    except limits.ManagedError as exc:
+        answer = {"ok": False, "error": str(exc), "code": exc.code}
     except (OSError, ValueError, TypeError):
         answer = {"ok": False, "error": "The connection request is invalid.", "code": "invalid-request"}
     print(json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
@@ -108,6 +118,10 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
     talks to the integration handler in its own process, and names the agent itself instead of reading this
     process's agent variables, which describe the service, not the agent.
     """
+    try:
+        limits.check_operation(operation)
+    except limits.ManagedError as exc:
+        return {"ok": False, "error": str(exc), "code": exc.code}
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from passbook_connect import envelope
@@ -178,6 +192,9 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
             send("authorize-cancel", body)
             return {"ok": False, "state": "locked",
                     "error": str(opened.get("error") or "PassBook is locked. Its owner signs in, then ask again.")}
+    # The service keeps only a digest of a large attachment while the
+    # owner decides. Send the original again only with the signed pickup.
+    pickup = {**body, "attachment": operation["parameters"]["body"]} if answer.get("needsBody") else body
     if answer.get("review") == "requests":
         tell(f"PassBook: waiting for its owner to allow this request from {request.get('asker') or 'this app'}. "
              "They answer in PassBook, in HivemindOS or on their phone.")
@@ -196,7 +213,7 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
             return answer
         state = answer["request"]["status"]
         if state == "approved":
-            return send("authorize-use", body)
+            return send("authorize-use", pickup)
         detail = str(answer["request"].get("detail") or "").rstrip(".")
         if state == "unanswered":
             # Nobody answered in time, or (said in `detail`) the answer could not be used.
@@ -209,7 +226,7 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
         time.sleep(min(0.1 if time.monotonic() - started < 2 else 1, max(0, deadline - time.monotonic())))
     stopped = send("authorize-cancel", body)
     if stopped.get("request", {}).get("status") == "approved":
-        return send("authorize-use", body)
+        return send("authorize-use", pickup)
     if not stopped.get("ok"):
         return stopped
     if cards:
@@ -219,8 +236,11 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
 
 def use(args: Any) -> int:
     try:
-        raw = sys.stdin.buffer.read(48_001)
-        operation = json.loads(raw) if len(raw) <= 48_000 else None
+        raw = sys.stdin.buffer.read(limits.OPERATION_BYTES + 1)
+        if len(raw) > limits.OPERATION_BYTES:
+            print(json.dumps(limits.too_large()))
+            return 1
+        operation = json.loads(raw)
         if not isinstance(operation, dict):
             raise ValueError()
         answer = authorize_use(operation, args.wait_seconds)

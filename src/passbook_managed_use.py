@@ -14,6 +14,7 @@ import passbook
 import passbook_access as access
 import passbook_grant as grant_tools
 import passbook_vault as vault
+import passbook_sync
 from passbook_managed_store import ManagedError, Store, Transaction, canonical, identifier, is_busy, now_ms
 from passbook_integrations import (_password_key, _public_request, _ready, env_for, require_request,
                                    stamp, text, workspace_path, record, PENDING_MS)
@@ -104,6 +105,29 @@ def _policy_denials(root: Path, binding: Mapping[str, Any], body: Mapping[str, A
             if not grant_tools.host_allowed(key, destination, policy, method=method)["allowed"]:
                 denied.append(key)
     return sorted(set(denied))
+
+
+def compact(operation: dict[str, Any]) -> dict[str, Any]:
+    """Keep large HTTP bodies out of approval records, including settled ones."""
+    from passbook_managed_store import CONTROL_BYTES
+    params = operation["parameters"]
+    if "body" not in params or "connector" in params or "signing" in params:
+        return operation
+    data = canonical(params["body"]).encode()
+    if len(data) <= CONTROL_BYTES:
+        return operation
+    return {**operation, "parameters": {k: v for k, v in params.items() if k != "body"},
+            "attachmentDigest": hashlib.sha256(data).hexdigest()}
+
+
+def restore(operation: Mapping[str, Any], supplied: Mapping[str, Any]) -> dict[str, Any]:
+    params = operation["parameters"]
+    if "attachmentDigest" not in operation:
+        return params
+    if ("body" not in supplied or
+            hashlib.sha256(canonical(supplied["body"]).encode()).hexdigest() != operation["attachmentDigest"]):
+        raise ManagedError("The attachment differs from the approved request.", "attachment-mismatch")
+    return {**params, "body": supplied["body"]}
 
 
 def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_window: bool = False) -> dict[str, Any]:
@@ -316,7 +340,7 @@ def _request(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mapp
            and row["installationId"] == candidate["installationId"] and row["expiresMs"] > now_ms()
            for row in tx.all("request")) >= 50:
         raise ManagedError("This agent already has many pending key requests. Resolve them before asking for more.", "request-limit")
-    row = {**candidate, "id": identifier(), "status": "pending", "createdAt": stamp(),
+    row = {**compact(candidate), "id": identifier(), "status": "pending", "createdAt": stamp(),
            "expiresAt": stamp(expires), "expiresMs": expires, "missingKeys": missing}
     cover = _covering_grant(tx, row)
     if cover:
@@ -332,7 +356,7 @@ def _supply(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mappi
     if row and row["status"] != "pending":
         raise ManagedError("This request has already been answered.", "already-resolved")
     key = text(body.get("key"), limit=128, required=True)
-    if not KEY.fullmatch(key) or (row and key not in row["keys"]):
+    if key.startswith(MACHINES_OWN) or not KEY.fullmatch(key) or (row and key not in row["keys"]):
         raise ManagedError("This key was not requested.")
     value = body.get("value")
     if not isinstance(value, str) or not value or len(value) > 32_000 or "\x00" in value or "\n" in value or "\r" in value:
@@ -347,6 +371,7 @@ def _supply(body: Mapping[str, Any], root: Path, tx: Transaction, binding: Mappi
     # encrypted value atomically. The managed transaction serializes its writers.
     passbook.set_values({key: sealed}, environ=env_for(root, binding["workspace"]),
                         path=workspace_path(root, binding["workspace"]), overwrite=overwrite)
+    passbook_sync.touch_meta(workspace_path(root, binding["workspace"]), [key])
     if row:
         row["missingKeys"] = [name for name in row["keys"] if not _raw(root, binding["workspace"]).get(name)]
         tx.put("request", row["id"], row)
@@ -401,6 +426,7 @@ def _service_write(body: Mapping[str, Any], root: Path, binding: Mapping[str, An
     sealed = {key: vault.seal_value(key, value, dek, profile_id=profile) for key, value in incoming.items()}
     path = workspace_path(root, binding["workspace"])
     passbook.set_values(sealed, environ=env_for(root, binding["workspace"]), path=path, overwrite=True)
+    passbook_sync.touch_meta(path, keys)
     record(root, binding, "write", keys)
     return {"ok": True, "saved": keys}
 
@@ -458,6 +484,7 @@ def handle(action: str, body: Mapping[str, Any], root: Path, tx: Transaction, bi
                 "created": candidate.get("_created", False)}
     if action == "request":
         return {"ok": True, "state": "ready", "request": safe}
+    parameters = restore(row, candidate["parameters"])
     values = _values(root, binding["workspace"], row["keys"], broker)
     if set(values) != set(row["keys"]):
         return {"ok": True, "state": "locked", "request": safe}
@@ -468,7 +495,7 @@ def handle(action: str, body: Mapping[str, Any], root: Path, tx: Transaction, bi
         tx.put("grant", cover["id"], cover)
     # Commit the reservation before contacting a provider. On a crash we report
     # an uncertain outcome instead of repeating a potentially destructive call.
-    return {"_execute": {"requestId": row["id"], "parameters": row["parameters"],
+    return {"_execute": {"requestId": row["id"], "parameters": parameters,
                          "values": values, "installationId": binding["installationId"],
                          "binding": {"app": binding["app"], "workspace": binding["workspace"], "installationId": binding["installationId"]},
                          "agentId": row["agentId"]}}

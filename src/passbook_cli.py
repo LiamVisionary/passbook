@@ -5342,7 +5342,8 @@ def cmd_oauth_refresh(args: argparse.Namespace) -> int:
         fresh = module.exchange_refresh(grant, values.get(keys["refresh_token"], ""))
     except module.GrantError as error:
         return _fail(str(error), "Sign in again:  passbook oauth connect " + args.id)
-    passbook.set_values(fresh, overwrite=True)
+    if _record_write_age(passbook.set_values(fresh, overwrite=True)) is None:
+        return 1
     state = module.status(grant, module.token_values(grant, app="passbook-cli"))
     print(f"Renewed {grant['id']}. {state['detail']}")
     return 0
@@ -5830,7 +5831,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                           "behind": bool(current and newest
                                          and _as_numbers(current) < _as_numbers(newest)),
                           "service": service,
-                          "service_behind": bool(service and current and service != current)},
+                          "service_behind": bool(service and current and _as_numbers(service) < _as_numbers(current))},
                          indent=2))
         return 0
 
@@ -6589,6 +6590,11 @@ def _sync_status(args: argparse.Namespace) -> int:
     said = passbook_sync.summarize(passbook.key_names(), payloads, unreachable=unreachable, policy=policy,
                                    exchanges=passbook_sync.read_exchanges())
     said["pairing"] = _pairing_rows(said, payloads)
+    # Never report a key as overdue at an unpaired device.
+    paired = {row["host"] for row in said["devices"] if (row.get("pairing") or {}).get("pairedHere")
+              and row["pairing"].get("pairedThere")}
+    said["missingOnPaired"] = {key: [h for h in hosts if h in paired]
+                             for key, hosts in said["notEverywhere"].items() if paired.intersection(hosts)}
     said["checkedAt"] = time.time()
     said["owed"] = {key: sorted((entry or {}).get("hosts") or []) if isinstance(entry, dict) else []
                     for key, entry in passbook_sync.read_pending().items()}
@@ -6659,6 +6665,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # and which names each other machine says it has.
     if getattr(args, "status", False):
         return _sync_status(args)
+
+    if getattr(args, "live", False):
+        if not args.apply or args.from_peer:
+            return _fail("Direct sync requires --apply and works with all online paired devices.")
+        import passbook_broker
+
+        result = passbook_broker._ask({"op": "guardsync", "step": "live"}, timeout=20) or {}
+        if not result.get("ok"):
+            return _fail(str(result.get("error") or "Live sync did not answer."))
+        if args.json:
+            return answer(checked=result["checked"])
+        print(f"Verified shared keys with {result['checked']} device(s).")
+        return 0
 
     passbook_sync.mark_paired_only()
 
@@ -8335,8 +8354,9 @@ def _pairing_rows(said: dict, payloads: list) -> dict:
             "asksMe": bool(fingerprint) and fingerprint in card["asks"],
             "self": card["fingerprint"] == fingerprint,
         }
-    return {"fingerprint": fingerprint, "ready": bool(mine.get("ok")) and bool(fingerprint),
-            **({} if mine.get("ok") else {"note": str(mine.get("error") or "PassBook is not running here.")})}
+    ready = bool(mine.get("ok") and fingerprint)
+    return {"fingerprint": fingerprint, "ready": ready, "live": mine.get("live") or {},
+            **({} if ready else {"note": str(mine.get("error") or mine.get("note") or "PassBook is not running here.")})}
 
 
 def _guardsync_pass(payloads: list, *, apply: bool) -> dict:
@@ -8373,6 +8393,8 @@ def _guardsync_pass(payloads: list, *, apply: bool) -> dict:
     if apply:
         answer = passbook_broker._ask({"op": "guardsync", "step": "seal"}, timeout=60) or {}
         report["sealedFor"] = answer.get("sealedFor", 0)
+        if not answer.get("ok") or answer.get("note"):
+            report["error"] = str(answer.get("error") or answer.get("note") or "Could not seal this device's keys.")
     return report
 
 
@@ -8870,10 +8892,14 @@ def cmd_approve(args: argparse.Namespace) -> int:
         return _fail("The broker is not running, so nothing is waiting.",
                      "Requests only wait when a policy says `ask`.")
     as_json = bool(getattr(args, "json", False))
-    waiting = (module._ask({"op": "pending"}) or {}).get("pending", [])
+    with_sync = getattr(args, "with_sync", False) and not args.id and as_json
+    queue = module._ask({"op": "pending", **({"sync": True} if with_sync else {})})
+    if not queue or queue.get("ok") is False or not isinstance(queue.get("pending"), list):
+        return _fail("The background service did not answer. Try again.")
+    waiting = queue.get("pending", [])
     if not args.id:
         if as_json:
-            print(json.dumps({"pending": waiting}))
+            print(json.dumps({"pending": waiting, **({"sync": queue.get("sync")} if with_sync else {})}))
             return 0
         if not waiting:
             print("Nothing is waiting.")
@@ -10757,6 +10783,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_cmd.add_argument("--backfill-meta", dest="backfill_meta", action="store_true",
                           help="date keys carrying no timestamp: a paired machine's value never replaces "
                                "one this machine cannot date")
+    sync_cmd.add_argument("--live", action="store_true", help="exchange directly with online paired devices (with --apply)")
     sync_cmd.add_argument("--status", action="store_true",
                           help="which machines have which keys, and when keys last moved; "
                                "names and counts only, nothing is opened or changed")
@@ -11117,6 +11144,7 @@ def build_parser() -> argparse.ArgumentParser:
     lock.set_defaults(func=cmd_lock)
 
     approve = subs.add_parser("approve", help="answer requests that are waiting on you")
+    approve.add_argument("--with-sync", action="store_true", help="include desktop sync progress when listing the queue")
     approve.add_argument("id", nargs="?", default="", help="omit to list what is waiting")
     approve.add_argument("--deny", action="store_true", help="decline instead")
     approve.add_argument("--for", dest="remember", default="", metavar="DURATION",

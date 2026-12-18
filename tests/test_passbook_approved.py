@@ -124,9 +124,11 @@ def test_discovery_never_fails_the_command(monkeypatch):
     command whose whole job is showing text."""
     import passbook_cli
 
-    for module in ("passbook_brief", "passbook_stamp", "passbook_fleet"):
-        monkeypatch.setitem(sys.modules, module, None)
-    installed, seen, peers = passbook_cli._discovered_agents()
+    # Restore imports before the suite guard checks the real config at teardown.
+    with monkeypatch.context() as hidden:
+        for module in ("passbook_brief", "passbook_stamp", "passbook_fleet"):
+            hidden.setitem(sys.modules, module, None)
+        installed, seen, peers = passbook_cli._discovered_agents()
     assert (installed, seen, peers) == ([], [], [])
 
 

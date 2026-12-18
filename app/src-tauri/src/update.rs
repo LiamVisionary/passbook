@@ -17,7 +17,8 @@
 //! `releases/latest/download/...` address, so nothing is offered until a person
 //! publishes it.
 //!
-//! It never installs by itself. `check` asks; `install` is a button.
+//! On macOS the window can request an idle install. The release address,
+//! signature checks, preference and final idle check stay on the native side.
 //!
 //! Both are `async fn`, awaited by `async` commands in main.rs, and that is not a
 //! matter of taste. Every other command in this app is a blocking call to the CLI
@@ -31,7 +32,7 @@
 //! now how this is checked (docs/SIGNING.md, "Checking an update for real").
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 /// Where a person gets a release by hand, for the one install that cannot
@@ -60,7 +61,7 @@ fn replaces_itself() -> bool {
 /// and the page should say "could not check" beside the version it does know.
 pub async fn check(app: &AppHandle) -> Value {
     let current = app.package_info().version.to_string();
-    let found = match app.updater() {
+    let found = match app.updater_builder().timeout(std::time::Duration::from_secs(20)).build() {
         Ok(updater) => updater.check().await.map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
@@ -79,20 +80,96 @@ pub async fn check(app: &AppHandle) -> Value {
     }
 }
 
-/// Download the newest release, verify its signature, and put it where this
-/// copy is. Returns the version now on disk; the caller restarts into it.
-pub async fn install(app: &AppHandle) -> Result<String, String> {
+// The preference belongs to this installation. A missing preference enables
+// automatic updates on macOS. Never run a package manager in the background.
+fn preference(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path().app_config_dir().map(|dir| dir.join("manual-updates")).map_err(|e| e.to_string())
+}
+
+pub fn automatic(app: &AppHandle) -> bool {
+    cfg!(target_os = "macos") && preference(app).is_ok_and(|file| matches!(file.try_exists(), Ok(false)))
+}
+
+pub fn set_automatic(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("Automatic installation is available on macOS.".into());
+    }
+    let file = preference(app)?;
+    let result = if enabled {
+        std::fs::remove_file(file).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
+        })
+    } else {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::OpenOptions::new().create_new(true).write(true).open(file).map(|_| ()).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) }
+        })
+    };
+    result.map_err(|e| format!("Could not save the update preference. {e}"))?;
+    Ok(automatic(app))
+}
+
+fn mac_asset(url: &str, version: &str, arch: &str) -> bool {
+    let chip = match arch {
+        "aarch64" => "aarch64",
+        "x86_64" => "x64",
+        _ => return false,
+    };
+    url == format!("https://github.com/LiamVisionary/passbook/releases/download/v{version}/PassBook_{version}_{chip}.app.tar.gz")
+}
+
+async fn idle(app: &AppHandle) -> bool {
+    let inactive = || app.get_webview_window("main").is_some_and(|w| matches!(w.is_focused(), Ok(false)));
+    if !automatic(app) || !inactive() { return false; }
+    // Never attempt an automatic replacement from a disk image or a developer build.
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(dir) = exe.ancestors().nth(4) else { return false };
+    if dir != std::path::Path::new("/Applications")
+        && !super::home().is_some_and(|h| h.join("Applications") == dir) {
+        return false;
+    }
+    let clear = tauri::async_runtime::spawn_blocking(|| {
+        let Ok(snapshot) = super::state() else { return false };
+        let broker = &snapshot["broker"];
+        if broker["running"] == false {
+            return broker["available"] == true && broker["pending"].as_array().is_some_and(Vec::is_empty);
+        }
+        super::run_json(&["grants", "--json"]).is_ok_and(|g| super::service_idle(broker, &g))
+    }).await.unwrap_or(false);
+    clear && inactive() && automatic(app)
+}
+
+/// Download uses Tauri's pinned signature verification. A busy Mac can become
+/// active during that download, so check again before changing any files.
+pub async fn install(app: &AppHandle, background: bool) -> Result<Option<String>, String> {
     if !replaces_itself() {
         return Err("This copy was installed as a package. Install the new package from the releases page.".into());
     }
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    if background && !idle(app).await { return Ok(None); }
+    let updater = app.updater_builder().timeout(std::time::Duration::from_secs(120)).build()
+        .map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
-        return Err("This is already the newest release.".to_string());
+        return Ok(None);
     };
     let version = update.version.clone();
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(|error| format!("The update could not be installed: {error}"))?;
-    Ok(version)
+    if background && (!super::service_behind(&app.package_info().version.to_string(), &version)
+        || !mac_asset(update.download_url.as_str(), &version, std::env::consts::ARCH)) {
+        return Err("The release does not match this Mac.".into());
+    }
+    let data = update.download(|_, _| {}, || {}).await.map_err(|error| format!("Could not verify the download. {error}"))?;
+    if background && !idle(app).await { return Ok(None); }
+    update.install(data).map_err(|error| format!("The update could not be installed: {error}"))?;
+    Ok(Some(version))
+}
+
+#[test]
+fn unattended_installs_are_limited_to_the_matching_mac_release() {
+    let url = "https://github.com/LiamVisionary/passbook/releases/download/v1.2.4/PassBook_1.2.4_aarch64.app.tar.gz";
+    assert!(mac_asset(url, "1.2.4", "aarch64"));
+    assert!(mac_asset(&url.replace("aarch64", "x64"), "1.2.4", "x86_64"));
+    assert!(!mac_asset(url, "1.2.5", "aarch64"));
+    assert!(!mac_asset(url, "1.2.4", "x86_64"));
+    assert!(!mac_asset(&url.replace("github.com", "example.org"), "1.2.4", "aarch64"));
 }

@@ -407,3 +407,13 @@ def test_managed_mcp_without_a_host_can_open_the_normal_owner_card(root, monkeyp
     args = operation()
     assert "denied" in str(call("tools/call", name="credential_use", arguments=args))
     assert observed == [args]
+
+
+def test_large_review_uses_one_card_and_no_second_password_window(asked):
+    asked.site_allowed()
+    payload = {"image": "data:image/png;base64," + "xyza" * 80_000}
+    result, shown = asked.use([("read", True, "")], request=operation(parameters={"method": "POST", "body": payload}))
+    assert result["result"]["status"] == 200
+    assert len(shown) == len(asked.calls) == 1 and not asked.windows
+    assert "data:image" not in str(shown)
+    assert asked.calls[0][0]["body"] == payload

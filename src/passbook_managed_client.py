@@ -36,9 +36,15 @@ def call(action: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return {"ok": False, "error": "This agent's key connection address is not secure."}
     if action not in {"use", "requests"}:
         return {"ok": False, "error": "This key connection action is not supported."}
-    payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode() if body is not None else None
-    if payload is not None and len(payload) > 48_000:
-        return {"ok": False, "error": "The key operation is too large."}
+    import passbook_managed_store as limits
+    if body is not None and action == "use":
+        try:
+            limits.check_operation(body)
+        except limits.ManagedError as exc:
+            return {"ok": False, "error": str(exc), "code": exc.code}
+    payload = limits.canonical(body).encode() if body is not None else None
+    if payload is not None and action != "use" and len(payload) > limits.CONTROL_BYTES:
+        return limits.too_large(limits.CONTROL_BYTES)
     header = os.environ.get("PASSBOOK_AGENT_HEADER", "Authorization")
     token = os.environ["PASSBOOK_AGENT_TOKEN"]
     if not re.fullmatch(r"[A-Za-z0-9-]{1,80}", header) or any(ord(c) < 32 for c in token):
@@ -51,6 +57,10 @@ def call(action: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         try:
             response = opener.open(request, timeout=35)
         except urllib.error.HTTPError as error:
+            if error.code == 413:
+                error.close()
+                return {"ok": False, "code": "host-request-too-large",
+                        "error": "The connected host refused this request size. Reduce the attachment size."}
             response = error
         with response:
             raw = response.read(1_048_577)
@@ -92,7 +102,7 @@ TOOLS = [
                      "properties": {
                          "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32},
                          **{key: {"type": "string"} for key in ("operation", "destination", "account", "taskId", "reason", "idempotencyKey")},
-                         "parameters": {"type": "object", "description": "HTTPS method, headers with {{KEY_NAME}} templates, and request body."},
+                         "parameters": {"type": "object", "description": "HTTPS method, headers with {{KEY_NAME}} templates, and request body. Up to 16 MiB per operation including base64."},
                          "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 30}}}},
     {"name": "credential_status", "description": "Check this verified agent's pending key requests. Never returns values.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}},

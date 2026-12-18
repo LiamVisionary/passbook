@@ -455,3 +455,31 @@ def test_reveal_says_a_refusal_is_a_refusal_and_never_a_shut_vault(monkeypatch, 
     assert code != 0
     assert "vault is shut" not in words and "passbook signin" not in words, words
     assert "the vault is open" in words and "verified connections" in words, words
+
+
+def test_lost_reply_retries_ciphertext_without_repeating_action(world, monkeypatch):
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+    post = pa.relay_call
+    replies, used = [], []
+
+    def intermittent(relay, method, path, body, *args, **kwargs):
+        if path.endswith("/answer"):
+            replies.append(body["answer"])
+            if len(replies) == 1:
+                raise pa.AgentError("connection lost")
+            if len(replies) == 2:
+                return 503, {}
+        return post(relay, method, path, body, *args, **kwargs)
+
+    def use(operation, wait, *, vouched, root):
+        used.append(operation)
+        return {"ok": True, "result": {"status": 200, "body": "done"}}
+
+    monkeypatch.setattr(pa, "relay_call", intermittent)
+    answer = _send_and_answer({"method": "GET", "url": "https://api.openai.com/v1/models",
+                               "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"},
+                               "reason": "list models"}, use=use)
+    assert answer["ok"] and len(used) == 1
+    assert len(replies) == 3 and len(set(replies)) == 1

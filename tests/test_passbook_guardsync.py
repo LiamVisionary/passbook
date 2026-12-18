@@ -58,6 +58,14 @@ def test_an_envelope_opens_only_on_its_machine_from_a_paired_one_and_once():
         gs.open_bundle(text, b, [], now=1001.0)
     with pytest.raises(gs.AlreadyTaken):
         gs.open_bundle(text, b, [_paired(a_code, last=1000.0)], now=1001.0)
+    observed = []
+
+    def observe(fp, snapshot):
+        observed.append((fp, sorted(snapshot["items"])))
+
+    with pytest.raises(gs.AlreadyTaken):
+        gs.open_bundle(text, b, [_paired(a_code, last=1000.0)], now=1001.0, observe=observe)
+    assert observed == [(a["fingerprint"], ["K"])]
     # Taken under older RULES (1.10.34 kept no lastRules): read once more under these, so a fix to how envelopes are
     # taken reaches a machine that took the re-issued envelope before it updated.
     old_row = {key: value for key, value in _paired(a_code, last=1000.0).items() if key != "lastRules"}
@@ -77,7 +85,8 @@ def test_an_envelope_opens_only_on_its_machine_from_a_paired_one_and_once():
     raw["header"]["iat"] = 5000.0
     forged = gs.ENVELOPE_PREFIX + gs.link._b64(json.dumps(raw).encode())
     with pytest.raises(gs.GuardSyncError, match="signature"):
-        gs.open_bundle(forged, b, [_paired(a_code)], now=6000.0)
+        gs.open_bundle(forged, b, [_paired(a_code)], now=6000.0, observe=observe)
+    assert len(observed) == 1
 
 
 def _plan(body, **local):
@@ -247,6 +256,9 @@ def test_two_machines_pair_and_a_guarded_key_arrives_sealed_and_guarded(two):
     quiet = ask("b", step="receive", envelopes=[envelope])
     assert quiet["ok"] and quiet["written"] == [] and quiet["guarded"] == [] and quiet["refused"] == []
     assert passbook_sync.read_meta(home_b / ".env") == stamps
+    before = ask("b", step="peers")["peers"]
+    assert ask("b", step="pair", code=code_a["code"], fingerprint=code_a["fingerprint"], password=PASSWORD)["ok"]
+    assert ask("b", step="peers")["peers"] == before
     # A rotation on A goes out as a new envelope; the old one, offered after it, is a replay and refused.
     at("a")
     assert passbook_broker.seal_values({"DEPLOY_TOKEN": "rotated-secret"}).get("ok")
@@ -273,7 +285,6 @@ def test_two_machines_pair_and_a_guarded_key_arrives_sealed_and_guarded(two):
     assert attacker_code["fingerprint"] not in [peer["fingerprint"] for peer in listed["peers"]]
 
 
-@broker_marker()
 @broker_marker()
 def test_a_key_with_no_guard_travels_sealed_to_a_paired_machine_and_to_nothing_else(two):
     """Every key that leaves, not only the guarded ones (2026-11-29). A key with no guard used to be posted in
@@ -476,3 +487,185 @@ def test_the_window_pairs_through_the_cli_with_the_password_on_stdin_and_reads_j
     assert said["ok"] and said["fingerprint"] == b["fingerprint"] and said["name"] == "laptop"
     assert passbook_cli.main(["pair", "remove", b["fingerprint"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+@broker_marker()
+def test_live_subscription_between_managed_vaults(two, monkeypatch):
+    """Two real brokers, isolated loopback carrier, no fleet or collector."""
+    import socket
+    import threading
+    import passbook
+    import passbook_access as access
+    import passbook_broker as broker
+    import passbook_live as live
+    import passbook_sync as sync
+    import passbook_vault as vault
+    from passbook_managed_store import Store
+
+    at, ask = two
+    a, b = at("a"), at("b")
+    codes = {name: ask(name, step="code", name=name) for name in ("a", "b")}
+    for name, other in (("a", "b"), ("b", "a")):
+        peer = codes[other]
+        assert ask(name, step="pair", code=peer["code"], fingerprint=peer["fingerprint"], password=PASSWORD)["ok"]
+        with Store(at(name)).transaction() as tx:
+            tx.put("binding", "managed", {"id": "managed", "workspace": "main"})
+        # A status check after enrolling a verified app used to replace this machine's identity.
+        assert ask(name, step="code")["fingerprint"] == codes[name]["fingerprint"]
+        assert ask(name, step="peers")["peers"][0]["fingerprint"] == peer["fingerprint"]
+
+    def publish():
+        result = broker._ask({"op": "guardsync", "step": "seal"}, root=a)
+        assert result["ok"] and result["sealedFor"] == 1
+        sender.publish(json.loads((a / gs.PUBLIC_FILENAME).read_text()), json.loads((a / gs.OUTBOX_FILENAME).read_text())["for"])
+
+    receipts = []
+    def receive(text, fingerprint):
+        assert fingerprint == codes["a"]["fingerprint"]
+        assert "synthetic-rotation" not in text
+        result = broker._ask({"op": "guardsync", "step": "receive", "envelopes": [text]}, root=b)
+        receipts.append(result)
+        return result["ok"] and not result["refused"]
+
+    local = "127.0.0.1"
+    sender = live.Live(None)
+    reader = live.Live(receive)
+    publish()
+    reader.publish(json.loads((b / gs.PUBLIC_FILENAME).read_text()), {codes["a"]["fingerprint"]: "unused"})
+    sender.peers = reader.peers = {local: "test"}
+    server = sender.listener = socket.socket()
+    server.bind((local, 0))
+    server.listen(4)
+    monkeypatch.setattr(live, "PORT", server.getsockname()[1])
+    threading.Thread(target=sender.listen, args=(server,), daemon=True).start()
+    stop = threading.Event()
+    paths = (a / ".env", sync.meta_path(a / ".env"))
+    monkeypatch.setattr(live.fleet, "fleet_disabled", lambda: False)
+    monkeypatch.setattr(live.fleet, "_read_status", lambda: {})
+    monkeypatch.setattr(sender, "refresh", lambda status: None)
+    worker = threading.Thread(target=live.watch, args=(sender, a, paths, lambda: True, publish, stop), daemon=True)
+    worker.start()
+    try:
+        last = reader.subscribe(local, bytes(32))
+        assert last and receipts
+        assert reader.check_now() == 1
+        assert receipts[-1]["written"] == []
+        for index in range(2):
+            before = time.monotonic()
+            at("a")
+            assert broker.seal_values({"LIVE_TEST": f"synthetic-rotation-{index}"}, root=a)["ok"]
+            # No manual sync or seal after either write.
+            new = reader.subscribe(local, last)
+            assert new and new != last and time.monotonic() - before < 4
+            assert receipts[-1]["written"] == ["LIVE_TEST"]
+            assert sync.read_meta(paths[0])["LIVE_TEST"] == sync.read_meta(b / ".env")["LIVE_TEST"]
+            last = new
+        assert vault.is_sealed(passbook.parse_env_text((b / ".env").read_text())["LIVE_TEST"])
+        assert not broker.request_through_broker(["LIVE_TEST"], app="unsigned", root=b)
+        # Disconnect while the sender makes several changes. Reconnect with no
+        # cursor as a freshly launched broker would. The receiver keeps its
+        # own machine-only policy even when the sender allows the key to travel.
+        at("b")
+        policy = access.read_policy()
+        access.set_scope("PRIVATE_HERE", "machine", policy)
+        access.write_policy(policy)
+        at("a")
+        for index in range(2):
+            assert broker.seal_values({"LIVE_TEST": f"offline-{index}", "PRIVATE_HERE": "test"}, root=a)["ok"]
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if sync.read_meta(paths[0])["LIVE_TEST"] == sync.read_meta(b / ".env")["LIVE_TEST"]:
+                break
+            last = reader.subscribe(local, bytes(32))
+            time.sleep(.05)
+        assert sync.read_meta(paths[0])["LIVE_TEST"] == sync.read_meta(b / ".env")["LIVE_TEST"]
+        assert "PRIVATE_HERE" not in passbook._key_names_on_disk(b / ".env")
+        reader.publish({**reader.card, "fingerprint": "not-a-peer"}, {})
+        assert reader.subscribe(local, bytes(32)) is None
+    finally:
+        stop.set()
+        sender.listener = None
+        worker.join(2)
+
+
+def test_live_network_excludes_lan_and_offline_devices():
+    import passbook_live as live
+    def row(ip, online=True):
+        return {"TailscaleIPs": [ip], "Online": online, "HostName": "Mac"}
+    assert live.network({"Self": row("100.70.0.1"), "Peer": {
+        "mac": row("100.70.0.2"), "lan": row("192.168.1.2"), "offline": row("100.70.0.3", False),
+        "any": row("0.0.0.0")}}) == ("100.70.0.1", {"100.70.0.2": "Mac"})
+
+
+@broker_marker()
+def test_status_cannot_replace_an_unopenable_device_identity(two):
+    import passbook
+
+    at, ask = two
+    home = at("a")
+    assert ask("a", step="code")["ok"]
+    # Wrong vault or interrupted restore. No implicit new identity or pairing.
+    passbook.set_values({gs.DEVICE_KEY: "hive-sealed:v2:invalid"}, overwrite=True)
+    before = (home / ".env").read_bytes()
+    assert not ask("a", step="code")["ok"]
+    assert not ask("a", step="peers").get("fingerprint")
+    assert not ask("a", step="seal").get("sealedFor")
+    assert (home / ".env").read_bytes() == before
+
+
+def test_live_unpair_wakes_waiters_without_sending_an_envelope(monkeypatch):
+    """A subscription already open when pairing is removed must end, too."""
+    import socket
+    import threading
+    import passbook_live as live
+
+    fp = "AAAA-BBBB-CCCC-DDDD"
+    service = live.Live(None)
+    service.publish({"name": "test"}, {fp: "encrypted-snapshot"})
+    waiting = threading.Event()
+    original = service.changed.wait_for
+
+    def started(predicate, timeout):
+        waiting.set()
+        return original(predicate, timeout)
+
+    monkeypatch.setattr(service.changed, "wait_for", started)
+    server, client = socket.socketpair()
+    assert service.slots.acquire(False)
+    worker = threading.Thread(target=service.serve, args=(server,), daemon=True)
+    worker.start()
+    with client, client.makefile("rb") as stream:
+        client.settimeout(2)
+        assert stream.read(4) == live.MAGIC
+        assert json.loads(live.read_frame(stream, 1000)) == {"name": "test"}
+        client.sendall(fp.encode() + live.digest("encrypted-snapshot"))
+        assert waiting.wait(2)
+        service.publish({}, {})
+        assert live.read_frame(stream, 1000) == b""
+    worker.join(2)
+    assert not worker.is_alive()
+
+
+def test_live_comparison_keeps_values_and_digests_out_of_status():
+    import passbook_broker as broker
+    import passbook_live as live
+
+    first, code = _machine("desk")
+    other, other_code = _machine("laptop")
+    peers = gs.with_peer([], other_code, 1.0)
+    fp = other["fingerprint"]
+    service = live.Live(None)
+    def versions(names):
+        return broker._versions({k: {"value": v} for k, v in names.items()})
+
+    service.publish(gs.public_card(first, "desk", peers, {}, now=time.time()),
+                    {fp: "encrypted"}, versions({"A": "same-val", "B": "first-val", "C": "local-val"}))
+    service.remember(fp, versions({"A": "same-val", "B": "second-val", "D": "remote-val"}))
+    service.contacts["test"] = (time.monotonic(), gs.public_card(other, "laptop", gs.with_peer([], code, 1.0), {}, now=time.time()))
+    service.peers = {"test": "laptop"}
+    report = service.status()
+    assert "-val" not in json.dumps(report)
+    assert report["devices"]["laptop"]["comparison"] == {
+        "same": 1, "matched": ["A"], "different": ["B"], "onlyHere": ["C"], "onlyThere": ["D"]}
+    service.publish({}, {})
+    assert not service.snapshots and not service.current and not service.comparisons

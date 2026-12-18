@@ -20,7 +20,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "passbook"
-version = "1.10.79"
+version = "1.10.83"
 description = "One credential store per machine, shared by every app that opts in."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -173,6 +173,7 @@ py-modules = [
     "passbook_keystore",
     "passbook_lineage",
     "passbook_guardsync",
+    "passbook_live",
     "passbook_rules",
     "passbook_link",
     "passbook_web_link",

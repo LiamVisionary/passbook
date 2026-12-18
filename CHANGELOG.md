@@ -4,10 +4,45 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.83] — 2026-12-18
+
+### Automatic updates on Mac
+
+- Each Mac checks for signed releases and updates in the background when idle. Change this in Settings → Updates.
+- Old notifications now leave your current view alone. A request answered elsewhere closes quietly.
+- Includes the recent live sync, pairing, request delivery and large attachment fixes.
+
+## [1.10.82] — 2026-12-18
+
+- `passbook use` and `credential_use` now support HTTP operations up to 16 MiB, including inline images. `proxy_request` supports a 16 MiB JSON body. PassBook checks the running service before uploading.
+- Large attachments stay out of approval records. PassBook checks the attachment against the approved digest before sending it.
+- The desktop updater waits for active calls, approvals and credential grants to clear. An older app leaves a newer service running.
+
+## [1.10.81] — 2026-12-18
+
+- Keys shows sync progress while you work. Open the status for the latest
+  comparison of shared keys on each connected device.
+- Each Mac shows one pairing step at a time. Confirm the four words first,
+  then authorize once per Mac. Duplicate discovery no longer creates another prompt.
+- Sync now checks the signed snapshot directly. Repeated confirmations keep
+  the original pairing and its replay protection.
+
+## [1.10.80] — 2026-12-18
+
 ### Requests from local agents
 
 - A local agent using MCP can now send a request to PassBook even when it has no host app connection. You see the usual notification and approval choices. Existing restrictions still apply.
 - Evidence Lab can request a local signature for a bee-self-test change. Each approval shows the fingerprint and paths, covers one change and returns only its public signature. The private key stays in PassBook.
+
+### Live sync and a dedicated Requests inbox
+
+- Open PassBook on both devices and compare the four words in Devices if prompted.
+  Paired devices with open vaults subscribe to encrypted updates over Tailscale.
+  Shared keys keep their access guards. Device-only keys stay local.
+- Verified app connections no longer hide the vault’s own pairing identity from sync.
+- Requests appear in the sidebar while you edit. A connection failure while returning an
+  answer retries the encrypted reply without running the approved action again.
+- The keys list keeps your place through refreshes and while loading more rows.
 
 ## [1.10.79] — 2026-12-14
 

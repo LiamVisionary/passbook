@@ -1879,6 +1879,8 @@ def _seal_values(payload: Mapping[str, Any], root: Path | None,
     except Exception as error:  # noqa: BLE001 — surface, never crash the daemon
         return {"ok": False, "error": str(error)}
 
+    import passbook_sync
+    passbook_sync.touch_meta(Path(result["path"]), [*sealed, *readable])
     _record("write", sorted(sealed), app=app, granted=True,
             reason=f"sealed {len(sealed)} value(s) on write", workspace=workspace, root=root)
     return {"ok": True, "sealed": sorted(sealed), "path": result.get("path", ""),
@@ -2186,7 +2188,10 @@ def _renew_one(grant: Mapping[str, Any], keys: Mapping[str, str], root: Path | N
             if not result.get("ok"):
                 raise RuntimeError(str(result.get("error") or "could not seal renewed sign-in"))
         else:
-            passbook.set_values(fresh, overwrite=True, workspace_id=workspace, environ=source)
+            import passbook_sync
+
+            result = passbook.set_values(fresh, overwrite=True, workspace_id=workspace, environ=source)
+            passbook_sync.touch_meta(target, result["added"] + result["updated"])
         _record("refresh", [keys["access_token"]], app="passbook-oauth", granted=True,
                 reason=f"renewed {identifier}", workspace=workspace, root=root)
         return True
@@ -4210,6 +4215,26 @@ def _gs_write_sealed(values: Mapping[str, str], root: Path | None) -> None:
     passbook.set_values(sealed, overwrite=True, exact=True, workspace_id=passbook.ROOT_WORKSPACE_ID, environ=source)
 
 
+def _gs_raw(root):
+    _, store = _gs_place(root)
+    try:
+        return passbook.parse_env_text(store.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def _gs_values(keys, root):
+    """Internal paired transfer only. An unreadable local copy must never look absent."""
+    import passbook_guardsync as gs
+
+    raw = _gs_raw(root)
+    selected = {k: raw[k] for k in keys if k in raw and gs.link_key(k)}
+    opened = _unsealer(selected, passbook.ROOT_WORKSPACE_ID)
+    if set(selected) != set(opened):
+        raise gs.GuardSyncError("Some keys could not be opened. Sync paused to protect the local copies.")
+    return opened
+
+
 def _gs_state(root: Path | None, *, create: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
     """(this machine's device, its paired machines, why not). Opened here, never sent anywhere."""
     import passbook_guardsync as gs
@@ -4217,21 +4242,18 @@ def _gs_state(root: Path | None, *, create: bool = False) -> tuple[dict[str, Any
     dek, _profile = _held_dek(passbook.ROOT_WORKSPACE_ID)
     if dek is None:
         return None, [], "the vault is shut: sign in (passbook signin)"
-    opened = _resolve_values([gs.DEVICE_KEY, gs.PEERS_KEY], workspace=passbook.ROOT_WORKSPACE_ID, root=root,
-                             app="passbook-guardsync", guardsync=True)
-    # Trusted only as this vault sealed them. A plaintext line in the store file is something any process running as
-    # the owner could have written: a paired machine of its own, or its own device keys. A sealed value is bound to its
-    # name and this vault's key, which only the broker holds, so it cannot be made outside.
+    # Device pairing is owned by this vault, independent of app connections.
+    # Never resolve from process overrides, inherited workspaces or app grants.
     import passbook_vault
 
-    _source, store = _gs_place(root)
-    try:
-        raw = passbook.parse_env_text(store.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError):
-        raw = {}
-    for name in (gs.DEVICE_KEY, gs.PEERS_KEY):
-        if name in opened and not passbook_vault.is_sealed(raw.get(name) or ""):
-            opened.pop(name)
+    raw = _gs_raw(root)
+    internal = {k: raw[k] for k in (gs.DEVICE_KEY, gs.PEERS_KEY)
+                if passbook_vault.is_sealed(raw.get(k, ""))}
+    opened = passbook_vault.unseal_mapping(internal, dek, profile_id=_profile)
+    if not opened.get(gs.DEVICE_KEY) and (gs.DEVICE_KEY in raw or gs.PEERS_KEY in raw):
+        return None, [], "Could not verify this device’s identity. Existing pairing records were preserved."
+    if set(internal) != set(opened):
+        return None, [], "Could not verify this device's pairing. Its existing identity has been preserved."
     device_text = opened.get(gs.DEVICE_KEY)
     if not device_text:
         if not create:
@@ -4299,8 +4321,81 @@ def _gs_write_plain(values: Mapping[str, str], local: Mapping[str, str], root: P
         _gs_write_sealed(sealed, root)
 
 
-def _guardsync(payload: Mapping[str, Any], root: Path | None,
-               caller: Mapping[str, Any] | None) -> dict[str, Any]:
+_GS_LOCK = threading.RLock()
+_GS_CACHE = {"for": {}, "digests": {}}
+_LIVE = None
+
+
+def _versions(items):
+    # Compare only in this broker. A fresh keyed digest per process permits
+    # comparison without keeping vault values or exporting their hashes.
+    import hashlib
+    import hmac
+    import passbook_services
+
+    return {k: hmac.digest(_VERSION_KEY, item["value"].encode("utf-8"), hashlib.sha256)
+            for k, item in items.items() if k not in passbook_services.METADATA_KEYS
+            and isinstance(item, dict) and isinstance(item.get("value"), str)}
+
+
+_VERSION_KEY = os.urandom(32)
+
+
+def _live_sync(root):
+    global _LIVE
+    import passbook_fleet as fleet
+    import passbook_live
+    import passbook_sync
+
+    if fleet.fleet_disabled() or fleet.company_host_mode(root):
+        return
+
+    def receive(envelope, fingerprint):
+        if fleet.company_host_mode(root):
+            return False
+        result = _guardsync({"step": "receive", "envelopes": [envelope]}, root, None, expected=fingerprint)
+        if result.get("written"):
+            _LIVE.applied(fingerprint, len(result["written"]))
+        return result.get("ok") and not result.get("refused")
+
+    def seal():
+        result = _guardsync({"step": "seal"}, root, None)
+        if not result.get("ok") or result.get("note"):
+            _LIVE.publish({}, {})
+            raise RuntimeError("cannot seal")
+
+    _LIVE = passbook_live.Live(receive)
+    _, store = _gs_place(root)
+    paths = (store, passbook_sync.meta_path(store), access.policy_path(root))
+    passbook_live.watch(_LIVE, store_root(root), paths, lambda: _held_dek(passbook.ROOT_WORKSPACE_ID)[0] is not None,
+                        seal, _STOPPING)
+
+
+def _guardsync(payload, root, caller, *, expected=None):
+    if payload.get("step") == "live":
+        import passbook_fleet
+        if not _LIVE or passbook_fleet.company_host_mode(root) or passbook_fleet.fleet_disabled():
+            return {"ok": False, "error": "Live sync is unavailable on this device."}
+        if not _LIVE.checking.acquire(False):
+            return {"ok": False, "error": "A sync is already in progress."}
+        try:
+            result = _guardsync({"step": "seal", "refresh": True}, root, caller)
+            if not result.get("ok") or result.get("note"):
+                return {"ok": False, "error": result.get("note") or result.get("error")}
+            return {"ok": True, "checked": _LIVE.check_now()}
+        finally:
+            _LIVE.checking.release()
+
+    # Serialise pairing, replay watermarks and atomic outbox replacement across
+    # manual passes, concurrent subscriptions and the file watcher.
+    with _GS_LOCK:
+        _, store = _gs_place(root)
+        with passbook.store_lock(store):
+            return _guardsync_locked(payload, root, caller, expected=expected)
+
+
+def _guardsync_locked(payload: Mapping[str, Any], root: Path | None,
+                      caller: Mapping[str, Any] | None, *, expected=None) -> dict[str, Any]:
     import passbook_guardsync as gs
     import passbook_sync
     import passbook_vault
@@ -4346,6 +4441,8 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             except passbook_vault.VaultError as error:
                 _record("link", ["*"], app="passbook-guardsync", granted=False, reason=f"refused: {error}", root=root)
                 return {"ok": False, "error": f"Not paired: {error}"}
+            if any(p["fingerprint"] == code["fingerprint"] for p in peers):
+                return {"ok": True, "fingerprint": code["fingerprint"], "name": code["name"], "sending": []}
             peers = gs.with_peer(peers, code, time.time())
             _gs_write_sealed({gs.PEERS_KEY: gs.write_peers(peers)}, root)
             # The other machine is asked to pair back: its window shows the request with the same words.
@@ -4360,6 +4457,7 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
         if step == "peers":
             device, peers, why = _gs_state(root)
             return {"ok": True, "fingerprint": device["fingerprint"] if device else "",
+                    "live": _LIVE.status() if _LIVE else {},
                     "peers": [{k: peer[k] for k in ("fingerprint", "name", "pairedAt", "lastIssued")} for peer in peers],
                     **({"note": why} if why else {})}
 
@@ -4372,6 +4470,9 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             if len(kept) == len(peers):
                 return {"ok": False, "error": "No paired machine has that fingerprint."}
             _gs_write_sealed({gs.PEERS_KEY: gs.write_peers(kept)}, root)
+            if _LIVE:
+                _LIVE.publish({}, {})
+            _GS_CACHE.update({"for": {}, "digests": {}})
             _gs_write_outbox(root, {})  # the next seal writes envelopes for the machines still paired
             _gs_publish(root, device, kept)
             _record("unlink", ["*"], app="passbook-guardsync", granted=True, reason=f"unpaired {target}", root=root)
@@ -4381,19 +4482,24 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             # Made here if missing, so every machine with PassBook open has a card another's window can pair with.
             device, peers, why = _gs_state(root, create=True)
             if device is not None:
-                _gs_publish(root, device, peers)  # kept current every pass: its asks age out, its paired list stays true
+                card = _gs_publish(root, device, peers)  # kept current every pass: its asks age out, its paired list stays true
             if device is None or not peers:
+                if _LIVE:
+                    _LIVE.publish(card if device else {}, {})
                 return {"ok": True, "sealedFor": 0, **({"note": why} if why else {})}
             guards, changes, travels = _gs_guarded_here(root)
             plain = _gs_plain_here(root, guards)
             wanted = sorted({*(key for key in guards if travels.get(key)), *plain})
-            values = _resolve_values(wanted, workspace=passbook.ROOT_WORKSPACE_ID, root=root, app="passbook-guardsync")
+            values = _gs_values(wanted, root)
             _source, store = _gs_place(root)
             items, cleared = gs.bundle_items(guards=guards, guard_changes=changes, values=values,
                                              stamps=passbook_sync.read_meta(store), travels=travels, plain=plain)
-            secret = _resolve_values([gs.DEVICE_KEY], workspace=passbook.ROOT_WORKSPACE_ID, root=root,
-                                     app="passbook-guardsync", guardsync=True).get(gs.DEVICE_KEY, "")
-            before = _gs_read_outbox(root)
+            secret = _unsealer({gs.DEVICE_KEY: _gs_raw(root)[gs.DEVICE_KEY]},
+                               passbook.ROOT_WORKSPACE_ID, guardsync=True)[gs.DEVICE_KEY]
+            # Only offer bytes sealed in this process to a network subscriber.
+            before = _GS_CACHE if _LIVE else _gs_read_outbox(root)
+            if payload.get("refresh") and _LIVE:
+                before = {"digests": {}, "for": {}}
             now = time.time()
             outbox, digests, fresh = {}, {}, 0
             for peer in peers:
@@ -4406,6 +4512,9 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
                 digests[peer["fingerprint"]] = digest
             if fresh or set(outbox) != set(before["for"]):
                 _gs_write_outbox(root, outbox, digests)
+                _GS_CACHE.update({"for": outbox, "digests": digests})
+            if _LIVE:
+                _LIVE.publish(card, outbox, _versions(items))
             return {"ok": True, "sealedFor": len(outbox), "fresh": fresh, "keys": sorted(items), "cleared": sorted(cleared)}
 
         if step == "receive":
@@ -4416,18 +4525,29 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
             dry = bool(payload.get("dry_run"))
             _source, store = _gs_place(root)
             report: dict[str, Any] = {"ok": True, "written": [], "guarded": [], "cleared": [], "refused": [], "kept": {}}
+            def observe(fp, snapshot):
+                if fp != expected:
+                    raise gs.GuardSyncError("unexpected device identity")
+                # Even an unchanged, already-applied snapshot can prove which
+                # versions match after restarting. It still cannot be reapplied.
+                _LIVE.remember(fp, _versions(snapshot.get("items", {})))
+
             for text in envelopes:
                 try:
-                    peer, body = gs.open_bundle(text, device, peers)
+                    peer, body = gs.open_bundle(text, device, peers, observe=observe if expected else None)
                 except gs.AlreadyTaken:
                     continue  # unchanged there since the last pass
                 except gs.GuardSyncError as error:
                     report["refused"].append(str(error))
                     continue
-                items = body.get("items") if isinstance(body.get("items"), dict) else {}
-                local = _resolve_values(sorted(items), workspace=passbook.ROOT_WORKSPACE_ID, root=root,
-                                        app="passbook-guardsync")
                 policy = read_policy(root)
+
+                def eligible(k):
+                    return (gs.link_key(k) and not passbook_sync.is_local_only(k)
+                            and access.scope_for(k, policy).get("scope", access.DEFAULT_SCOPE) == "tailnet")
+                body = {field: {k: v for k, v in (body.get(field) or {}).items() if eligible(k)}
+                        for field in ("items", "cleared")}
+                local = _gs_values(body["items"], root)
                 plan = gs.plan_apply(body, local=local, stamps=passbook_sync.read_meta(store),
                                      guards=access.read_guards(policy), guard_changes=access.read_guard_changes(policy))
                 report["kept"].update(plan["kept"])
@@ -4449,8 +4569,11 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
                     _write_rules(policy, root)
                 if plan["values"]:
                     _gs_write_plain({key: value for key, (value, _at) in plan["values"].items()}, local, root)
-                    for key, (_value, at) in plan["values"].items():
-                        passbook_sync.touch_meta(store, [key], when=at)
+                    # One atomic metadata update, even for an initial sync of hundreds of keys.
+                    with passbook.store_lock(passbook_sync.meta_path(store)):
+                        stamps = passbook_sync.read_meta(store)
+                        stamps.update({key: at or 1.0 for key, (_, at) in plan["values"].items()})
+                        passbook_sync.write_meta(store, stamps)
                 peers = [{**row, "lastIssued": peer["issued"], "lastRules": gs.RULES} if row["did"] == peer["did"] else row
                          for row in peers]
                 _gs_write_sealed({gs.PEERS_KEY: gs.write_peers(peers)}, root)
@@ -4469,7 +4592,7 @@ def _guardsync(payload: Mapping[str, Any], root: Path | None,
 
 
 def _gs_publish(root: Path | None, device: Mapping[str, Any], peers: list[dict[str, Any]], *,
-                name: str = "", ask: str = "") -> None:
+                name: str = "", ask: str = "") -> dict:
     """This machine's public card (passbook_guardsync.public_card), for its collector to serve as `guardSync`: kept
     current on every step that changes it, and `ask` adds a request that the machine with that fingerprint pair back."""
     import socket
@@ -4487,11 +4610,13 @@ def _gs_publish(root: Path | None, device: Mapping[str, Any], peers: list[dict[s
         asks[ask] = now
     asks = {fp: at for fp, at in asks.items() if fp in paired}
     chosen = (name or str(before.get("name") or "") or socket.gethostname().split(".")[0])[:60]
-    text = json.dumps(gs.public_card(device, chosen, peers, asks, now=now), separators=(",", ":"))
+    card = gs.public_card(device, chosen, peers, asks, now=now)
+    text = json.dumps(card, separators=(",", ":"))
     handle = os.open(str(path) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(handle, "w", encoding="utf-8") as stream:
         stream.write(text)
     os.replace(str(path) + ".tmp", path)
+    return card
 
 
 def _gs_read_outbox(root: Path | None) -> dict[str, dict[str, str]]:
@@ -4521,7 +4646,9 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             caller: Mapping[str, Any] | None = None) -> dict[str, Any]:
     operation = str(payload.get("op") or "").strip().lower()
     if operation == "ping":
+        from passbook_managed_store import SIGNED_BYTES, OPERATION_BYTES
         return {"ok": True, "pid": os.getpid(), "spec_version": SPEC_VERSION,
+                "managed_upload": 1, "managed_body_bytes": SIGNED_BYTES, "proxy_body_bytes": OPERATION_BYTES,
                 "managed_integrations": 1, "web_links": 1, "capture": 1, "prompt_tickets": 1,
                 # `passbook use` is asked about on the request card (`review_operation`).
                 "operation_requests": 1, "cloudflare_base_rpc": 1,
@@ -4564,11 +4691,13 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         _ = caller
         return {"ok": True, "default": policy["default"], "apps": sorted(policy["apps"]),
                 "keys": passbook.key_names(selected), "workspace": selected["HIVE_WORKSPACE"],
-                "sessions": access.sessions(root=root), "pending": pending()}
+                "sessions": access.sessions(root=root), "pending": pending(), "activeCalls": _active_calls(),
+                "sync": _LIVE.status() if _LIVE else {}}
     if operation == "guardsync":
         return _guardsync(payload, root, caller)
     if operation == "pending":
-        return {"ok": True, "pending": pending()}
+        progress = {"sync": _LIVE.status()} if payload.get("sync") and _LIVE else {}
+        return {"ok": True, "pending": pending(), **progress}
     if operation == "resolve":
         return {"ok": True, **resolve(
             str(payload.get("id") or ""), approve=bool(payload.get("approve")),
@@ -4802,7 +4931,107 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             "why": {key: why for key, why in refused}}
 
 
+# A short header on the existing socket, then the original signed UTF-8
+# text or the JSON body of a regular proxy request. The sender waits for admission so even a service replaced between
+# ping and connect cannot receive a partial oversized JSON line.
+_UPLOAD_SLOTS = threading.BoundedSemaphore(3)
+_CALL_LOCK = threading.Lock()
+_CALLS = 0
+
+
+@contextlib.contextmanager
+def active_call():
+    """Keep the app from switching services mid-call, including paired agents."""
+    global _CALLS
+    with _CALL_LOCK:
+        _CALLS += 1
+    try:
+        yield
+    finally:
+        with _CALL_LOCK:
+            _CALLS -= 1
+
+
+def _active_calls() -> int:
+    with _CALL_LOCK, _OPERATION_LOCK:
+        return _CALLS + len(_OPERATION_REVIEWS)
+
+
+def _upload_size(payload: Mapping[str, Any]) -> int:
+    if payload.get("op") != "managed" or not isinstance(payload.get("bodyJson"), str):
+        return 0
+    from passbook_managed_store import CONTROL_BYTES, UPLOAD_ACTIONS
+    if payload.get("action") not in UPLOAD_ACTIONS:
+        return 0
+    size = len(payload["bodyJson"].encode())
+    if size > CONTROL_BYTES or len(_line(payload)) > MAX_REQUEST_BYTES:
+        return size
+    return 0
+
+
+def _line(payload: Mapping[str, Any]) -> bytes:
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
+
+
+def upload_preflight(payload: Mapping[str, Any], features: Mapping[str, Any]) -> dict[str, Any] | None:
+    size = _upload_size(payload)
+    if not size:
+        return None
+    from passbook_managed_store import SIGNED_BYTES, too_large
+    if size > SIGNED_BYTES:
+        return too_large(SIGNED_BYTES)
+    available = features.get("managed_body_bytes")
+    if features.get("managed_upload") != 1 or type(available) is not int or size > available:
+        return _upload_unavailable()
+    return None
+
+
+def _upload_unavailable() -> dict[str, Any]:
+    return {"ok": False, "code": "broker-update-required",
+            "error": "The running PassBook service cannot accept this attachment. Open the latest "
+                     "PassBook app to finish updating when idle. Nothing was sent to the provider."}
+
+
+def _receive_upload(connection: socket.socket, header: dict[str, Any]) -> dict[str, Any]:
+    from passbook_managed_store import OPERATION_BYTES, SIGNED_BYTES, UPLOAD_ACTIONS
+    size = header.pop("bodyBytes", None)
+    managed = header["op"] == "managed-upload"
+    limit = SIGNED_BYTES if managed else OPERATION_BYTES
+    if type(size) is not int or not 0 < size <= limit or "bodyJson" in header or "body" in header:
+        raise ValueError("invalid upload header")
+    if managed and (header.get("action") not in UPLOAD_ACTIONS
+                    or not isinstance(header.get("signature"), str) or not header["signature"]):
+        raise ValueError("invalid managed operation")
+    connection.sendall(b"+")
+    deadline = time.monotonic() + 15
+    data = bytearray()
+    while len(data) < size:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        connection.settimeout(left)
+        chunk = connection.recv(min(65536, size - len(data)))
+        if not chunk:
+            raise ValueError("incomplete upload")
+        data.extend(chunk)
+    connection.settimeout(CONNECT_TIMEOUT)
+    if managed:
+        return {**header, "op": "managed", "bodyJson": data.decode("utf-8")}
+    # Only the body comes from the upload. The normal proxy path still
+    # identifies the caller and enforces workspace and destination policy.
+    return {**header, "op": "proxy", "body": json.loads(data.decode("utf-8"))}
+
+
 def _serve_one(connection: socket.socket, root: Path | None) -> None:
+    with contextlib.ExitStack() as resources:
+        try:
+            _serve_request(connection, root, resources)
+        finally:
+            with contextlib.suppress(OSError):
+                connection.close()
+
+
+def _serve_request(connection: socket.socket, root: Path | None, resources: contextlib.ExitStack) -> None:
     try:
         connection.settimeout(CONNECT_TIMEOUT)
         chunks, total = [], 0
@@ -4812,7 +5041,7 @@ def _serve_one(connection: socket.socket, root: Path | None) -> None:
                 break
             total += len(chunk)
             if total > MAX_REQUEST_BYTES:
-                connection.sendall(b'{"ok":false,"error":"request too large"}\n')
+                connection.sendall(b'{"ok":false,"code":"request-too-large","error":"request too large"}\n')
                 return
             chunks.append(chunk)
             if b"\n" in chunk:
@@ -4821,6 +5050,14 @@ def _serve_one(connection: socket.socket, root: Path | None) -> None:
         if not raw:
             return
         payload = json.loads(raw)
+        if payload.get("op") not in {"ping", "status", "pending", "grants", "vault"}:
+            resources.enter_context(active_call())
+        if payload.get("op") in ("managed-upload", "proxy-upload"):
+            if not _UPLOAD_SLOTS.acquire(timeout=5):
+                connection.sendall(b"-")
+                return
+            resources.callback(_UPLOAD_SLOTS.release)
+            payload = _receive_upload(connection, payload)
         caller = _caller(connection)
         # Before anything reads who is asking: the agent is the one the system vouches for.
         payload = _with_true_agent(payload, caller)
@@ -4845,14 +5082,9 @@ def _serve_one(connection: socket.socket, root: Path | None) -> None:
         # thing it does when no broker is running at all.
         answer = {"ok": False, "error": f"broker failed to answer: {type(error).__name__}"}
     try:
-        connection.sendall((json.dumps(answer, separators=(",", ":")) + "\n").encode("utf-8"))
+        connection.sendall(_line(answer))
     except OSError:
         pass
-    finally:
-        try:
-            connection.close()
-        except OSError:
-            pass
 
 
 _STOPPING = threading.Event()
@@ -4974,6 +5206,7 @@ def serve(*, root: Path | None = None, ready: threading.Event | None = None,
 
     threading.Thread(target=_keep_web_links_current, args=(root,), daemon=True).start()
     threading.Thread(target=_keep_balances_watched, args=(root,), daemon=True).start()
+    threading.Thread(target=_live_sync, args=(root,), daemon=True, name="passbook-live").start()
     threading.Thread(target=_answer_paired_agents, args=(root,), daemon=True, name="passbook-agents").start()
 
     # A throwaway store — a test tree, a `mktemp -d` HIVE_HOME, a container
@@ -5110,7 +5343,32 @@ def _ask(payload: Mapping[str, Any], *, root: Path | None = None, timeout: float
             refused = _not_our_service(client, payload, root)
             if refused:
                 return refused
-            client.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            data = None
+            if _upload_size(payload):
+                header = dict(payload, op="managed-upload")
+                data = header.pop("bodyJson").encode()
+                frame = _line({**header, "bodyBytes": len(data)})
+            else:
+                frame = _line(payload)
+                if len(frame) > MAX_REQUEST_BYTES and payload.get("op") == "proxy" and "body" in payload:
+                    from passbook_managed_store import OPERATION_BYTES, too_large
+                    header = dict(payload, op="proxy-upload")
+                    data = json.dumps(header.pop("body"), ensure_ascii=False, separators=(",", ":")).encode()
+                    if len(data) > OPERATION_BYTES:
+                        return too_large()
+                    frame = _line({**header, "bodyBytes": len(data)})
+            if len(frame) > MAX_REQUEST_BYTES:
+                from passbook_managed_store import too_large
+                return too_large(MAX_REQUEST_BYTES)
+            client.sendall(frame)
+            if data is not None:
+                ready = client.recv(1)
+                if ready == b"-":
+                    return {"ok": False, "code": "upload-busy",
+                            "error": "PassBook is busy with other uploads. Nothing was sent to the provider."}
+                if ready != b"+":
+                    return _upload_unavailable()
+                client.sendall(data)
             chunks = []
             while True:
                 chunk = client.recv(4096)
@@ -5764,6 +6022,8 @@ def status(*, root: Path | None = None) -> dict[str, Any]:
         "apps": sorted(policy["apps"]),
         "sessions": access.sessions(root=root),
         "pending": (live or {}).get("pending", []),
+        "activeCalls": (live or {}).get("activeCalls", 0),
+        "sync": (live or {}).get("sync", {}),
         "keys": (live or {}).get("keys", []),
         # Stated here so it reaches anything that renders this, not only someone
         # who read the docstring.

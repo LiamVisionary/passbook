@@ -24,6 +24,32 @@ FILENAME = "passbook-integrations.sqlite3"
 MAX_CLOCK_SKEW_MS = 120_000
 _CREATE_LOCK = Lock()
 
+# Only the HTTP body may grow. Allow room around an operation for the
+# installation proof and workspace hint without subtracting from its budget.
+CONTROL_BYTES = 48_000
+OPERATION_BYTES = 16 * 1024 * 1024
+SIGNED_BYTES = OPERATION_BYTES + 4096
+UPLOAD_ACTIONS = ("authorize-begin", "authorize-use", "request", "use")
+
+
+def too_large(limit: int = OPERATION_BYTES) -> dict[str, Any]:
+    return {"ok": False, "code": "request-too-large", "limitBytes": limit,
+            "error": f"PassBook accepts up to {limit:,} UTF-8 bytes for this request. "
+                     "Reduce its size. Nothing was sent to the provider."}
+
+
+def check_operation(operation: Mapping[str, Any]) -> None:
+    params = operation.get("parameters")
+    if isinstance(params, dict) and "body" in params and not ({"connector", "signing"} & params.keys()):
+        metadata = {**operation, "parameters": {k: v for k, v in params.items() if k != "body"}}
+        if len(canonical(metadata).encode()) > CONTROL_BYTES:
+            raise ManagedError(too_large(CONTROL_BYTES)["error"], "request-too-large")
+        limit = OPERATION_BYTES
+    else:
+        limit = CONTROL_BYTES
+    if len(canonical(operation).encode()) > limit:
+        raise ManagedError(too_large(limit)["error"], "request-too-large")
+
 
 class ManagedError(ValueError):
     def __init__(self, message: str, code: str = "invalid-request"):
@@ -107,7 +133,11 @@ def signed_bytes(action: str, installation: str, issued_at: int, nonce: str, bod
 
 def verified_body(envelope: Mapping[str, Any]) -> dict[str, Any]:
     raw = envelope.get("bodyJson")
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 48_000:
+    action = envelope.get("action")
+    limit = SIGNED_BYTES if action in UPLOAD_ACTIONS else CONTROL_BYTES
+    if isinstance(raw, str) and len(raw.encode()) > limit:
+        raise ManagedError(too_large(limit)["error"], "request-too-large")
+    if not isinstance(raw, str):
         raise ManagedError("The request is invalid.")
     try:
         body = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
@@ -115,6 +145,15 @@ def verified_body(envelope: Mapping[str, Any]) -> dict[str, Any]:
         raise ManagedError("The request is invalid.") from exc
     if not isinstance(body, dict):
         raise ManagedError("The request is invalid.")
+    if action in ("use", "request"):
+        check_operation(body)
+    elif action == "authorize-begin" and isinstance(body.get("operation"), dict):
+        # The CLI adds these two display hints after checking the caller's
+        # operation. Keep their allowance bounded by the signed envelope.
+        op = body["operation"]
+        check_operation({k: v for k, v in op.items() if k not in ("workspace", "agentName")})
+        if len(canonical([op.get("workspace"), op.get("agentName")]).encode()) > 4096:
+            raise ManagedError(too_large(4096)["error"], "request-too-large")
     return body
 
 

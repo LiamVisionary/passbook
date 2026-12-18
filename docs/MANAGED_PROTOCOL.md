@@ -54,8 +54,31 @@ may still be running.
 
 `passbook integration --json` accepts one bounded JSON document on stdin and
 returns one JSON document on stdout. Passwords and credential values must not
-appear in argv, stderr, logs, or exception messages. The current wire limit is
-64 KiB; the authenticated `bodyJson` limit is 48,000 UTF-8 bytes.
+appear in argv, stderr, logs, or exception messages. Control frames are limited to
+64 KiB and signed control bodies to 48,000 UTF-8 bytes.
+
+For `request`, `use` and local app authorization, an ordinary HTTP operation
+including `parameters.body` can occupy up to 16 MiB of compact UTF-8 JSON.
+The metadata budget stays at 48,000 bytes. Base64 counts toward the limit.
+The signed envelope allows another 4 KiB for authorization fields.
+Connectors and signing operations keep their original limits.
+
+The CLI checks `managed_upload` and `managed_body_bytes` on the running
+service's ping. For a large operation it sends a `managed-upload` header
+with `bodyBytes` in place of `bodyJson`, waits for a one-byte `+` response,
+then sends the exact signed UTF-8 bytes. A `-` means the upload slots are
+busy. No body is sent without admission. The service accepts at most three
+concurrent uploads and allows 15 seconds to receive each complete body.
+The separate `proxy-upload` path uses the same admission step and a JSON
+body up to 16 MiB. It goes through the regular proxy policy.
+
+When `authorize-begin` returns `needsBody: true`, send the original value of
+`operation.parameters.body` as `attachment` alongside `requestId` in the
+signed `authorize-use` request. The approval record holds a SHA-256 digest
+of the canonical JSON body. PassBook checks that digest before spending
+the approval. Managed host clients continue to send the complete operation
+with the same idempotency key. An unknown outcome never triggers an
+automatic provider retry.
 
 A protected local host adapter can instead invoke `passbook integration
 --identity-env <variable-name> --json` with `{action, body}`. The CLI derives its

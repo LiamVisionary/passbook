@@ -19,6 +19,8 @@ def host(monkeypatch):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, self.headers.get("Authorization"), body))
+            if body.get("operation") == "host-limit":
+                self.send_response(413); self.end_headers(); return
             if body.get("operation") == "redirect":
                 self.send_response(302); self.send_header("Location", "/stolen"); self.end_headers(); return
             self.send_response(200); self.end_headers()
@@ -78,3 +80,12 @@ def test_adapter_refuses_unsafe_host_addresses(url, monkeypatch):
     monkeypatch.setenv("PASSBOOK_AGENT_URL", url)
     monkeypatch.setenv("PASSBOOK_AGENT_TOKEN", "dummy-agent")
     assert client.status()["error"] == "This agent's key connection address is not secure."
+
+
+def test_large_body_through_host_adapter_and_host_limit(host):
+    op = {"operation": "review", "parameters": {"body": "x" * 100_000}, "waitSeconds": 0,
+          "idempotencyKey": "synthetic-large"}
+    assert client.use(op)["ok"]
+    assert len(host) == 1 and host[0][2]["parameters"] == op["parameters"]
+    assert client.use(dict(op, operation="host-limit"))["code"] == "host-request-too-large"
+    assert len(host) == 2

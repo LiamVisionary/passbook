@@ -165,8 +165,8 @@ def settle_operation(tx, request_id, *, outcome, workspace, dek, detail="", root
     return True
 
 
-def _use_operation(row, root, tx, broker):
-    from passbook_managed_use import _policy_denials, _values
+def _use_operation(row, root, tx, broker, body):
+    from passbook_managed_use import _policy_denials, _values, restore
 
     status = _summary(row)["status"]
     if status not in {"approved", "consumed"}:
@@ -180,6 +180,7 @@ def _use_operation(row, root, tx, broker):
             raise ManagedError("This operation may have completed. Check before trying again.", "outcome-unknown")
         return {"ok": True, "request": _summary(row), "result": row["result"]}
     operation = row["operation"]
+    parameters = restore(operation, {"body": body["attachment"]} if "attachment" in body else {})
     binding = _binding(row, workspace)
     keys = operation["keys"]
     # A risky request let through to its host once on the request card has no saved host to be checked
@@ -196,7 +197,7 @@ def _use_operation(row, root, tx, broker):
     row["settledMs"] = now_ms()
     row["approval"] = managed_store.authority_seal("app-operation", row, dek)
     tx.put("authorize", row["id"], row)
-    return {"_execute": {"requestId": row["id"], "parameters": operation["parameters"],
+    return {"_execute": {"requestId": row["id"], "parameters": parameters,
                          "values": values, "installationId": row["installationId"],
                          "binding": binding, "agentId": row.get("asker") or "", "table": "authorize"}}
 
@@ -227,7 +228,7 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
         _verify_proof(envelope, tx, {"installationId": ident, "publicKey": public})
         operation = None
         if codex:
-            from passbook_managed_use import _normalize
+            from passbook_managed_use import _normalize, compact
             args = body["operation"]
             if not isinstance(args, dict):
                 raise ManagedError("Choose an operation for Codex to use.")
@@ -235,9 +236,12 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
                                    _binding({"installationId": ident}, ""), owner_window=True)
             # The workspace is chosen in PassBook after the operation is shown.
             operation.pop("workspace")
+            operation = compact(operation)
             asker = _asker(args.get("agentName") or args.get("agentId"), envelope.get("vouchedAgent"))
 
         def reviewed(answer, row):
+            if "attachmentDigest" in (operation or {}):
+                answer["needsBody"] = True
             # A production secret write needs the owner's exact, signed
             # one-time review even when both keys have standing grants.
             if not codex or body.get("surface") != "requests" or "connector" in operation["parameters"]:
@@ -288,6 +292,8 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     allowed = {"requestId"} if action != "authorize-decide" else {
         "requestId", "decision", "workspace", "createWorkspace", "background", "consent", "password", "sameAs",
         "operationDigest", "touchId"}
+    if action == "authorize-use":
+        allowed.add("attachment")
     if set(body) - allowed:
         raise ManagedError("This app authorization contains unsupported information.")
     row = _request(body, tx)
@@ -299,7 +305,9 @@ def handle(action: str, envelope: Mapping[str, Any], root, tx, broker):
     if action == "authorize-use":
         if row["app"] != "codex" or not row.get("operation"):
             raise ManagedError("This authorization is only for connecting an app.")
-        return _use_operation(row, root, tx, broker)
+        if "attachment" in body and "attachmentDigest" not in row["operation"]:
+            raise ManagedError("This request did not include an attachment.", "attachment-mismatch")
+        return _use_operation(row, root, tx, broker, body)
     if action == "authorize-cancel":
         if summary["status"] == "pending":
             row.update(status="cancelled", settledMs=now_ms())

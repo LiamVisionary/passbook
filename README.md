@@ -65,6 +65,8 @@ must integrate this protocol to provide their setup and approval experience.
 
 A local MCP agent in a managed workspace can use `credential_use` without a separate host connection. PassBook shows the request on the normal approval card. An agent connected through a host keeps that host’s approval path. Explicit restrictions still apply. Neither path hands a key to the agent.
 
+For requests with images, `passbook use` and MCP `credential_use` accept up to 16 MiB of UTF-8 JSON per HTTP operation, including base64 and metadata. MCP `proxy_request` accepts a JSON body up to 16 MiB. Hosts and providers may set lower limits. If the running service is too old, open the updated desktop app. It finishes the switch when idle. Reconnect any MCP client still running the previous adapter.
+
 For local Evidence Lab signatures, choose the `bee-self-test-commit` signing operation with the exact staged commit text. Check the file names and SHA-256 fingerprint before approving. Each approval signs one payload locally. No network request is made for signing.
 
 ---
@@ -861,8 +863,22 @@ the future is refused. An old envelope offered again is refused.
 **It needs the vault.** The keys that open an envelope are sealed under the vault, so a machine exchanges keys
 while it is signed in. Locked, it keeps serving the last envelopes it sealed and takes nothing.
 
-**A new key reaches the others at their next pass**, which each machine runs every ten minutes, or at once with
-**Sync now** on the Devices page.
+**Live sync** runs in the background service on both devices starting with 1.10.80. Open both
+main vaults and connect to Tailscale. In **Devices**, confirm the same four words on both screens
+if pairing is incomplete. Each broker watches the main store, timestamps and policy, then publishes
+a signed, encrypted snapshot when they change. A connected peer waits for that change on TCP 48763
+at the device’s Tailscale IPv4 address. This endpoint serves the public pairing card and encrypted
+envelopes only. It does not accept broker commands. Tailscale access rules must allow that connection.
+
+After sleep or a network outage, the subscription reconnects and requests the latest snapshot.
+In 1.10.81, **Keys** shows **Syncing keys…** during an exchange. Select the status
+to see which versions match, differ, or appear on just one device. The comparison
+uses the latest verified snapshots, excluding PassBook’s mergeable service metadata.
+Only names and counts reach the window. **Sync now** (`passbook sync --live --apply`)
+checks connected devices directly. Older devices can still use the scheduled collector
+or **Network diagnostics**.
+Device-only keys and separate workspaces stay out of this exchange. Removing a key does not delete
+another device’s copy. Revoking a pairing stops future updates.
 
 Until 1.10.37 every key without a guard travelled another way: in plaintext, over http, to any machine on the
 tailnet that accepted a connection on a collector port, and back from any of them, with the offered timestamp
@@ -1905,30 +1921,23 @@ its own is the whole store's posture.
 
 ## Updating
 
-**Settings → Updates** shows three versions, because they are three installs:
-the app, the command line it drives, and the background service.
+On macOS, **Settings → Updates → Automatic updates** is on by default.
+Install this release once on each Mac using **Update and restart** in the
+previous version. Leave PassBook running in Applications. It checks at launch,
+hourly and when the network comes back. Each Mac downloads future signed
+releases from GitHub and reopens when PassBook is in the background and idle.
 
-- **Update and restart** brings all three to the newest release in one press:
-  the command line, then the app, then the background service, and reopens the
-  app. The command line goes first, since the window drives it.
-- The **background service** moves with the app. Restarting it drops the
-  vault's key, which lives only in its memory, so the app opens the vault again
-  straight away with this computer's device key: without asking if you chose to
-  open it at login, otherwise with one Touch ID. The app also checks at every
-  start, so a copy installed by hand moves the service too. Until 1.10.71 the
-  service stayed on the old version until you pressed **Restart** and signed in
-  again; that button is still there for a service the app could not move.
-- An update is downloaded from this repository's releases and installed only if
-  its signature matches the key built into the app. Nothing is installed until
-  you press the button.
-- To know there is one, the app asks GitHub for the newest version when it opens
-  and twice a day while open. Nothing about you, the computer or your keys is
-  sent. A dot on Settings means something is behind.
-- A Linux `.deb` cannot replace itself; the page says where the new package is.
-  The AppImage, macOS and Windows builds can.
+PassBook waits for edits, approvals and active calls to finish. A service
+restart clears its in-memory vault key. If you chose to open the vault at
+login, the app uses the device key again. Otherwise it may ask for Touch ID
+or a sign-in. Automatic updates never enable unattended access.
 
-From a terminal, `passbook update` updates the command line alone
-(`passbook update --check` only looks).
+The desktop update includes the app's own command line and background
+service. A separate terminal installation has its own updater. Run
+`passbook update --check` to check it or `passbook update` to update it.
+
+Manual updates remain available. On Linux, update a `.deb` through the
+package manager. Windows and AppImage builds can update from Settings.
 
 **Finding things.** Cmd+K (Ctrl+K on Windows and Linux) opens a palette that
 finds any key, page or action; Enter or the right arrow opens it and Cmd+Enter

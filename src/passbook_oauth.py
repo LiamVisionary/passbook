@@ -275,9 +275,7 @@ def add_grant(
     vault["grants"].append(grant)
     _write(vault, root=root)
     if client_secret:
-        import passbook
-
-        passbook.set_values({grant["client_secret_key"]: client_secret}, overwrite=True)
+        _save_updates({grant["client_secret_key"]: client_secret})
     return {"id": identifier, "key_prefix": prefix, "keys": grant_keys(grant)}
 
 
@@ -450,11 +448,18 @@ def _token_values(
     return values
 
 
-def _persist(grant: Mapping[str, Any], tokens: Mapping[str, Any], *, root: Path | None = None) -> dict[str, str]:
+def _save_updates(values: Mapping[str, str]) -> None:
+    """An OAuth refresh is a rotation even when no one pressed Save."""
     import passbook
+    import passbook_sync
 
+    result = passbook.set_values(values, overwrite=True)
+    passbook_sync.touch_meta(Path(result["path"]), result["added"] + result["updated"])
+
+
+def _persist(grant: Mapping[str, Any], tokens: Mapping[str, Any], *, root: Path | None = None) -> dict[str, str]:
     values = _token_values(grant, tokens)
-    passbook.set_values(values, overwrite=True)
+    _save_updates(values)
     return {name: "stored" for name in values}
 
 

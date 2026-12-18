@@ -606,7 +606,8 @@ def _authorize_here(operation: Mapping[str, Any], wait_seconds: float, *, vouche
             payload["_caller"] = {}
         return passbook_integrations.handle(payload, home, passbook_broker)
 
-    return passbook_managed_cli.authorize_use(dict(operation), wait_seconds, transport=transport, own_name=False)
+    with passbook_broker.active_call():
+        return passbook_managed_cli.authorize_use(dict(operation), wait_seconds, transport=transport, own_name=False)
 
 
 def _trim(answer: Mapping[str, Any]) -> dict[str, Any]:
@@ -662,7 +663,10 @@ def collect(*, root: Path | None = None, opener=None, use=None, run_async: bool 
     me = _owner(root)
     taken = 0
     for relay in sorted({agent["relay"] for agent in state["agents"].values()}):
-        status, answer = relay_call(relay, "GET", "/api/passbook/agents/requests", None, me, opener=opener)
+        try:
+            status, answer = relay_call(relay, "GET", "/api/passbook/agents/requests", None, me, opener=opener)
+        except AgentError:
+            continue  # one unavailable relay must not starve the others
         if status != 200 or not answer.get("ok"):
             continue
         for item in answer.get("requests") or []:
@@ -732,11 +736,18 @@ def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, A
             result = failure_answer(error, agent, root)
     sealed = seal_box({"kind": "result", "rid": rid, **result}, sign_private=me["_sign_private"], from_did=me["did"],
                       to_did=agent["did"], to_seal=agent["seal"], rid=rid)
-    try:
-        relay_call(relay, "POST", f"/api/passbook/agents/{agent['did']}/requests/{rid}/answer", {"answer": sealed},
-                   me, opener=opener)
-    except AgentError:
-        pass
+    # A lost POST used to strand the agent forever: its request id is
+    # already consumed. Retry only the same sealed answer, never the action.
+    for delay in (0, .5, 1, 2, 4, 8):
+        if delay:
+            time.sleep(delay)
+        try:
+            status, _ = relay_call(relay, "POST", f"/api/passbook/agents/{agent['did']}/requests/{rid}/answer",
+                                   {"answer": sealed}, me, opener=opener)
+            if status < 500 and status not in (408, 429):
+                return  # includes an answer already received (409)
+        except AgentError:
+            continue
 
 
 def serve(stop: threading.Event | None = None, *, root: Path | None = None) -> None:

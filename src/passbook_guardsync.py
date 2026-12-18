@@ -172,7 +172,9 @@ def write_peers(peers: Iterable[Mapping[str, Any]]) -> str:
 
 
 def with_peer(peers: list[dict[str, Any]], code: Mapping[str, Any], now: float) -> list[dict[str, Any]]:
-    kept = [peer for peer in peers if peer["fingerprint"] != code["fingerprint"]]
+    if any(peer["fingerprint"] == code["fingerprint"] for peer in peers):
+        return list(peers)  # Repeated confirmation must never reset replay protection.
+    kept = list(peers)
     return kept + [{"did": code["did"], "seal": link._b64(code["seal_public"]), "fingerprint": code["fingerprint"],
                     "name": code.get("name", ""), "pairedAt": now, "lastIssued": 0.0, "lastRules": RULES}]
 
@@ -206,7 +208,7 @@ def seal_bundle(device: Mapping[str, Any], peer: Mapping[str, Any], items: Mappi
 
 
 def open_bundle(text: str, device: Mapping[str, Any], peers: list[Mapping[str, Any]], *,
-                now: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                now: float | None = None, observe=None) -> tuple[dict[str, Any], dict[str, Any]]:
     """(the paired machine it came from, what it carries), or GuardSyncError.
 
     Refused: anything not signed by a machine paired here, anything addressed to another machine, an
@@ -238,7 +240,8 @@ def open_bundle(text: str, device: Mapping[str, Any], peers: list[Mapping[str, A
     # The same envelope again is "already taken", unless it was taken under older RULES: then it is read once more
     # under these. A release that changes plan_apply may reach the receiving machine after the sender re-issued, and
     # that envelope would otherwise never be read under the rule that was released for it.
-    if issued == float(peer.get("lastIssued") or 0) and int(peer.get("lastRules") or 0) >= RULES:
+    duplicate = issued == float(peer.get("lastIssued") or 0) and int(peer.get("lastRules") or 0) >= RULES
+    if duplicate and observe is None:
         raise AlreadyTaken("already taken")
     if issued < float(peer.get("lastIssued") or 0):
         raise GuardSyncError("older than the last one taken from that machine")
@@ -249,6 +252,10 @@ def open_bundle(text: str, device: Mapping[str, Any], peers: list[Mapping[str, A
         body = json.loads(plain.decode("utf-8"))
     except Exception:
         raise GuardSyncError("cannot be opened here") from None
+    if observe is not None:
+        observe(peer["fingerprint"], body)
+    if duplicate:
+        raise AlreadyTaken("already taken")
     return {**peer, "issued": issued}, body
 
 

@@ -285,6 +285,10 @@ def test_update_json_says_which_version_the_background_service_is_still_running(
     assert cli.cmd_update(argparse.Namespace(json=True, check=False)) == 0
     assert json.loads(capsys.readouterr().out)["service_behind"] is False
 
+    monkeypatch.setattr(broker, "_ask", lambda message, timeout=1.0: {"version": "1.10.12"})
+    assert cli.cmd_update(argparse.Namespace(json=True, check=False)) == 0
+    assert json.loads(capsys.readouterr().out)["service_behind"] is False
+
     monkeypatch.setattr(broker, "running", lambda: False)
     assert cli.cmd_update(argparse.Namespace(json=True, check=False)) == 0
     said = json.loads(capsys.readouterr().out)

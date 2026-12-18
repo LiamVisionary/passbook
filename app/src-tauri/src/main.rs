@@ -310,6 +310,11 @@ fn passbook_command() -> Command {
 }
 
 fn located_passbook_command() -> Command {
+    // A release-mode test must never fall through to the user's installed CLI.
+    #[cfg(test)]
+    if let Some(script) = window_tests::CLI.with(|slot| slot.borrow().clone()) {
+        return Command::new(script);
+    }
     if cfg!(debug_assertions) {
         if let Ok(explicit) = std::env::var("PASSBOOK_CLI") {
             return Command::new(explicit);
@@ -588,6 +593,46 @@ fn opened_vault_at_login() -> bool {
     std::process::exit(i32::from(outcome.is_err()));
 }
 
+const SERVICE_BUSY: &str = "waiting for active calls";
+
+fn schedule_service_update(version: String) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if SCHEDULED.swap(true, Ordering::AcqRel) { return; }
+    std::thread::spawn(move || {
+        while bring_service_to(&version) == SERVICE_BUSY {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        SCHEDULED.store(false, Ordering::Release);
+    });
+}
+
+fn service_behind(running: &str, installed: &str) -> bool {
+    let numbers = |v: &str| v.trim().split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>();
+    matches!((numbers(running), numbers(installed)), (Ok(a), Ok(b)) if a < b)
+}
+
+fn service_idle(state: &Value, grants: &Value) -> bool {
+    state["pending"].as_array().is_some_and(Vec::is_empty)
+        && state.get("activeCalls").is_none_or(|count| count.as_u64() == Some(0))
+        && grants["grants"].as_array().is_some_and(Vec::is_empty)
+}
+
+#[test]
+fn service_upgrade_only_when_older_and_idle() {
+    use serde_json::json;
+    assert!(service_behind("1.10.9", "1.10.10"));
+    assert!(!service_behind("1.10.11", "1.10.10"));
+    assert!(!service_behind("", "1.10.10"));
+    let legacy = json!({"pending": []});
+    let clear = json!({"grants": []});
+    assert!(service_idle(&legacy, &clear));
+    assert!(!service_idle(&legacy, &json!({})));
+    assert!(!service_idle(&legacy, &json!({"grants": [{}]})));
+    assert!(!service_idle(&json!({"pending": [{}]}), &clear));
+    assert!(!service_idle(&json!({"pending": [], "activeCalls": 1}), &clear));
+}
+
 /// Bring the background service onto `version`, the app's own, and open again what it had open.
 ///
 /// The service is a separate long-running process started from the app's bundled code, so a new app on disk
@@ -602,10 +647,19 @@ fn opened_vault_at_login() -> bool {
 /// is the same consent for the same act, and otherwise with Touch ID, once. If that cannot be done, the window
 /// shows the vault locked, as it would after any restart. Returns what happened, for the update's answer.
 fn bring_service_to(version: &str) -> String {
+    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_switch) = SWITCH.try_lock() else { return SERVICE_BUSY.into() };
     let Ok(status) = run_json(&["broker", "--json"]) else { return "not running".into() };
     let running = status["version"].as_str().unwrap_or("").trim().to_string();
-    if running.is_empty() || running == version.trim() {
+    if !service_behind(&running, version) {
         return "current".into();
+    }
+    // The updater also runs on launch. Defer the switch while a provider call,
+    // child process or owner review is in flight. A previous service may only
+    // expose grants and pending approvals, so check those independently.
+    let idle = |state: &Value| run_json(&["grants", "--json"]).ok().is_some_and(|g| service_idle(state, &g));
+    if !idle(&status) {
+        return SERVICE_BUSY.into();
     }
     let open: Vec<String> = run_json(&["vault", "--json"])
         .ok()
@@ -617,6 +671,10 @@ fn bring_service_to(version: &str) -> String {
             if listed.is_empty() { vec![ROOT_WORKSPACE.to_string()] } else { listed }
         })
         .unwrap_or_default();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    if !run_json(&["broker", "--json"]).ok().is_some_and(|s| s["version"] == running && idle(&s)) {
+        return SERVICE_BUSY.into();
+    }
     if let Err(why) = run(&["broker", "restart"]) {
         return format!("the service could not be restarted: {why}");
     }
@@ -845,6 +903,16 @@ fn run_json(args: &[&str]) -> Result<Value, String> {
 // the jam onto the async runtime rather than removing it.
 
 #[tauri::command(async)]
+fn sync_live() -> Result<Value, String> {
+    run_json(&["sync", "--live", "--apply", "--json"])
+}
+
+#[tauri::command(async)]
+fn request_queue() -> Result<Value, String> {
+    run_json(&["approve", "--json", "--with-sync"])
+}
+
+#[tauri::command(async)]
 fn state() -> Result<Value, String> {
     run_json(&["state"])
 }
@@ -1047,6 +1115,10 @@ fn broker(action: String) -> Result<Value, String> {
         "stop" => run(&["broker", "stop"])?,
         // After an update: the service keeps running the version it was started from.
         "restart" => run(&["broker", "restart"])?,
+        "finish-update" => {
+            schedule_service_update(env!("CARGO_PKG_VERSION").to_string());
+            String::new()
+        }
         _ => return Err("Unknown broker action".into()),
     };
     state()
@@ -2069,6 +2141,8 @@ fn sync_now(app: tauri::AppHandle) -> Result<Value, String> {
     let mut status = sync_status(app)?;
     if let Some(map) = status.as_object_mut() {
         map.insert("ran".into(), serde_json::json!({
+            "guardedSync": ran.get("guardedSync"),
+            "note": ran.get("note"),
             "pulled": ran.get("pulled").cloned().unwrap_or(Value::Null),
             "sent": ran.get("sent").cloned().unwrap_or(Value::Null),
             "unreachable": ran.get("unreachable").cloned().unwrap_or(Value::Null),
@@ -2921,7 +2995,14 @@ fn balances_open(id: String, keys: Option<bool>) -> Result<(), String> {
 async fn update_state(app: tauri::AppHandle) -> Result<Value, String> {
     // The CLI not answering (too old to know `--json`, or missing) is shown beside the app's own answer.
     let cli = cli_update_state().await;
-    Ok(serde_json::json!({ "app": update::check(&app).await, "cli": cli, "releases": update::RELEASES }))
+    let found = update::check(&app).await;
+    Ok(serde_json::json!({ "app": found, "cli": cli, "releases": update::RELEASES,
+        "automatic": cfg!(target_os = "macos").then(|| update::automatic(&app)) }))
+}
+
+#[tauri::command(async)]
+fn set_automatic_updates(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    update::set_automatic(&app, enabled)
 }
 
 /// `passbook update --json`, off the async runtime.
@@ -2940,8 +3021,19 @@ async fn cli_update_state() -> Value {
 /// cannot be updated (a locked install needs `sudo passbook update`), that is said and the app is left
 /// alone, unless `app_only` asks for the app regardless.
 #[tauri::command]
-async fn update_install(app: tauri::AppHandle, app_only: Option<bool>) -> Result<Value, String> {
-    if !app_only.unwrap_or(false) {
+async fn update_install(app: tauri::AppHandle, app_only: Option<bool>, automatic: Option<bool>) -> Result<Value, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INSTALLING: AtomicBool = AtomicBool::new(false);
+    struct InstallGuard;
+    impl Drop for InstallGuard {
+        fn drop(&mut self) { INSTALLING.store(false, Ordering::Release); }
+    }
+    let background = automatic.unwrap_or(false);
+    if INSTALLING.swap(true, Ordering::AcqRel) {
+        return Ok(serde_json::json!({"deferred": true}));
+    }
+    let guard = InstallGuard;
+    if !background && !app_only.unwrap_or(false) {
         let cli = cli_update_state().await;
         let flag = |name: &str| cli.get(name).and_then(Value::as_bool).unwrap_or(false);
         if flag("behind") && flag("can_update") {
@@ -2952,10 +3044,13 @@ async fn update_install(app: tauri::AppHandle, app_only: Option<bool>) -> Result
                 .map_err(|error| format!("The command line could not be updated. {error}"))?;
         }
     }
-    let found = update::check(&app).await;
-    let flag = |name: &str| found.get(name).and_then(Value::as_bool).unwrap_or(false);
-    if flag("available") && flag("can_install") {
-        let version = update::install(&app).await?;
+    if let Some(version) = update::install(&app, background).await? {
+        // Keep the lock until the replacement process starts.
+        std::mem::forget(guard);
+        if background {
+            // The new app performs the idle service migration on launch.
+            app.restart();
+        }
         // The bundle on disk is the new one now: the service moves with it, in the same press.
         let moved = version.clone();
         let service = tauri::async_runtime::spawn_blocking(move || bring_service_to(&moved))
@@ -2969,6 +3064,7 @@ async fn update_install(app: tauri::AppHandle, app_only: Option<bool>) -> Result
         });
         return Ok(serde_json::json!({ "restarting": true, "version": version, "service": service }));
     }
+    if background { return Ok(serde_json::json!({"deferred": true})); }
     update_state(app).await
 }
 
@@ -4004,6 +4100,10 @@ fn is_own_page(to: &tauri::Url, port: u16) -> bool {
 mod window_tests {
     use super::*;
 
+    std::thread_local! {
+        pub(super) static CLI: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
     #[test]
     fn commands_are_granted_to_the_windows_own_port_and_nowhere_else() {
         let made: Value = serde_json::from_str(&window_capability(17817).expect("a capability")).expect("json");
@@ -4156,7 +4256,7 @@ echo '{{"ok":false,"code":"owner-required","error":"That is not the password for
 exit 1
 "#, log = log.display(), folder = folder.display())).expect("a script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        std::env::set_var("PASSBOOK_CLI", &script);
+        CLI.with(|slot| slot.replace(Some(script.clone())));
         let digest = "b".repeat(64);
 
         assert!(!rules_ticket());
@@ -4181,7 +4281,7 @@ exit 1
         settle_rules(&format!("@rules-pending {digest}"));
         assert!(!rules_ticket(), "a refused ticket was kept");
 
-        std::env::remove_var("PASSBOOK_CLI");
+        CLI.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -5149,7 +5249,7 @@ fn main() {
             // An app updated some other way (a downloaded copy) still finds a service on the old code: move it.
             {
                 let version = app.package_info().version.to_string();
-                std::thread::spawn(move || { let _ = bring_service_to(&version); });
+                schedule_service_update(version);
             }
             let port = ui::serve()?;
             // `localhost`, not `127.0.0.1`: the name is what a passkey binds to,
@@ -5171,7 +5271,7 @@ fn main() {
             .theme(opening_theme)
             .title("PassBook")
             // This page is what notices a request for a key and posts the
-            // notification about it, every five seconds. A WebKit page whose
+            // notification about it, every two seconds. A WebKit page whose
             // window is covered, minimised or started hidden (the broker starts
             // the app with `open -g -j`) is throttled, then suspended after
             // about five minutes, so requests went unannounced for as long as
@@ -5225,7 +5325,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            state, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
+            state, request_queue, sync_live, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
             forget_reveal, copy_key, capture_protection,
             key_history, vault_state, vault_signin, vault_signout, vault_create_profile,
             vault_use_profile, vault_seal, vault_unseal, vault_secure, set_key_group, set_key_audience, set_key_scope, set_keys_scope, remove_keys,
@@ -5243,7 +5343,7 @@ fn main() {
             balances_state, balances_enable, balances_open, balances_icons, balances_full, balances_known, balances_monthly, console_signin, balances_alerts, appearance, set_appearance,
             add_pasted, sync_status, sync_now, pair_add, pair_add_passkey, pair_remove, oauth_add, rotate_status, rotate_start, rotate_finish, rotate_verify,
             account_set, account_lookup,
-            update_state, update_install,
+            update_state, update_install, set_automatic_updates,
             link_choices, link_invite, link_complete, link_cancel, link_refresh,
             agent_invite, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
             agent_list, agent_end,

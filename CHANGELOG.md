@@ -4,6 +4,10 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.84] — 2026-12-18
+
+- Settings explains when automatic updates run, reflects your current preference and distinguishes the bundled command line from a separate terminal installation.
+
 ## [1.10.83] — 2026-12-18
 
 ### Automatic updates on Mac

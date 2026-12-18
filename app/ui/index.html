@@ -4769,7 +4769,7 @@ Use the copy button to put it on the clipboard."
               ${working === "service" ? "Checking…" : "Finish when idle"}</button>` : "") : ""}
         <div class="row">
           <div class="grow note">${working === "restarting" ? `Installed ${esc(v.restartingTo || "")}. Restarting PassBook…`
-            : working === "install" ? "Downloading and checking the release…"
+            : working === "install" || working === "automatic" ? "Downloading and checking the release…"
             : v.busy ? "Checking…" : "Checked just now. PassBook also checks when it opens."}</div>
           <button class="act" data-update-check="1" ${v.busy || working ? "disabled" : ""}>Check again</button>
           ${needApp || needCli ? `<button class="act primary" data-update-install="all" ${v.busy || working ? "disabled" : ""}>
@@ -4782,10 +4782,13 @@ Use the copy button to put it on the clipboard."
         <button class="act" data-update-install="app" ${working ? "disabled" : ""}>Update the app only</button></div></div>` : ""}
       ${a.available && a.notes ? `<div class="group"><h3>In ${esc(a.latest)}</h3>
         <div class="row"><div class="grow note prewrap">${esc(a.notes)}</div></div></div>` : ""}
-      ${aside(`<p>An update is downloaded from PassBook's releases on GitHub and installed only if its signature
-        matches the key built into this app. Nothing is installed until you press the button.</p>
-        <p>To check, PassBook asks GitHub for the newest version when it opens and twice a day while open.
-        Nothing about you, this computer or your keys is sent.</p>`, "How updates work")}`;
+      ${aside(`<p>PassBook checks GitHub at launch, every hour while running, and when you reconnect.
+        It verifies each app update against the signing key built into PassBook.</p>
+        <p>${d.automatic
+          ? "Updates wait until PassBook is in the background and idle. After it restarts, you may need to sign in again."
+          : "You choose when to install an update."}</p>
+        <p>The app includes its own command line. Use <span class="mono">passbook update</span>
+        for a separate terminal installation.</p>`, "How updates work")}`;
   }
 
   // ── where keys are, between devices ────────────────────────────────────

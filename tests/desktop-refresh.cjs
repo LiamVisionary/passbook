@@ -150,8 +150,10 @@ async function check() {
     assert.deepEqual(await page.evaluate(() => window.serviceActions), ["finish-update"]);
     const toggle = page.getByRole("switch", { name: "Automatic updates" });
     assert.equal(await toggle.getAttribute("aria-checked"), "true");
+    assert.match(await page.locator("main").textContent(), /Updates wait until PassBook is in the background and idle/);
     await toggle.click();
     assert.equal(await toggle.getAttribute("aria-checked"), "false");
+    assert.match(await page.locator("main").textContent(), /You choose when to install an update/);
     await page.evaluate(() => { window.foreground = false; window.idleCheck(); });
     assert.equal(await page.evaluate(() => window.updates.length), 0);
     await toggle.click();

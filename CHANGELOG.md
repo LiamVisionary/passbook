@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.87] — 2026-12-18
+
 ### Your own apps are linked, not asked
 
 - PassBook's own Balances no longer asks for every service key. A read that the signed PassBook app started is its owner's own, and nothing else that uses its name is.

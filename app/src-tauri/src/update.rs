@@ -131,12 +131,7 @@ async fn idle(app: &AppHandle) -> bool {
         return false;
     }
     let clear = tauri::async_runtime::spawn_blocking(|| {
-        let Ok(snapshot) = super::state() else { return false };
-        let broker = &snapshot["broker"];
-        if broker["running"] == false {
-            return broker["available"] == true && broker["pending"].as_array().is_some_and(Vec::is_empty);
-        }
-        super::run_json(&["grants", "--json"]).is_ok_and(|g| super::service_idle(broker, &g))
+        super::run_json(&["broker", "maintenance"]).is_ok_and(|s| s["idle"] == true)
     }).await.unwrap_or(false);
     clear && inactive() && automatic(app)
 }

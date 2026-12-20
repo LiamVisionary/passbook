@@ -593,74 +593,104 @@ fn opened_vault_at_login() -> bool {
     std::process::exit(i32::from(outcome.is_err()));
 }
 
-const SERVICE_BUSY: &str = "waiting for active calls";
-
-fn schedule_service_update(version: String) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SCHEDULED: AtomicBool = AtomicBool::new(false);
-    if SCHEDULED.swap(true, Ordering::AcqRel) { return; }
-    std::thread::spawn(move || {
-        while bring_service_to(&version) == SERVICE_BUSY {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        }
-        SCHEDULED.store(false, Ordering::Release);
-    });
-}
+// Manual recovery and automatic migration share one switch. Only the latter
+// waits for idle. The command runs in the newly installed app, so it always
+// starts the service from the same bundle the window is using.
+static SERVICE_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERVICE_NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 fn service_behind(running: &str, installed: &str) -> bool {
     let numbers = |v: &str| v.trim().split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>();
     matches!((numbers(running), numbers(installed)), (Ok(a), Ok(b)) if a < b)
 }
 
-fn service_idle(state: &Value, grants: &Value) -> bool {
-    state["pending"].as_array().is_some_and(Vec::is_empty)
-        && state.get("activeCalls").is_none_or(|count| count.as_u64() == Some(0))
-        && grants["grants"].as_array().is_some_and(Vec::is_empty)
+fn schedule_service_update(app: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if SCHEDULED.swap(true, Ordering::AcqRel) { return; }
+    std::thread::spawn(move || {
+        let version = app.package_info().version.to_string();
+        loop {
+            let (message, retry) = match bring_service_to(&app, &version) {
+                Ok(None) => ("Waiting for active calls and approvals to finish.".to_string(), true),
+                Ok(Some(result)) => (result, false),
+                Err(why) => (format!("Service update pending. {why}"), true),
+            };
+            if let Ok(mut note) = SERVICE_NOTE.lock() {
+                if *note != message {
+                    *note = message.clone();
+                    let _ = app.emit("passbook://service-update", &message);
+                }
+            }
+            if !retry { break; }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+        SCHEDULED.store(false, Ordering::Release);
+    });
+}
+
+fn collector_marker(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") { return None; }
+    app.path().app_config_dir().ok().map(|dir| dir.join("pending-collector-refresh"))
+}
+
+fn queue_collector_refresh(app: &tauri::AppHandle) {
+    if let Some(file) = collector_marker(app) {
+        if let Some(dir) = file.parent() { let _ = std::fs::create_dir_all(dir); }
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let _ = std::fs::write(file, since.as_millis().to_string());
+    }
+}
+
+fn bring_service_to(app: &tauri::AppHandle, version: &str) -> Result<Option<String>, String> {
+    let Ok(_switch) = SERVICE_SWITCH.try_lock() else { return Ok(None) };
+    let status = run_json(&["broker", "maintenance"])?;
+    let running = status["version"].as_str().unwrap_or_default();
+    if status["running"] == false && status["idle"] != true {
+        return Err("Could not reach the background service.".into());
+    }
+    let mut note = String::new();
+    if service_behind(running, version) {
+        if collector_marker(app).is_some_and(|p| !p.exists()) { queue_collector_refresh(app); }
+        if status["idle"] != true { return Ok(None); }
+        let Some(pid) = status["pid"].as_u64() else { return Ok(None) };
+        if !restart_service(Some(pid), version)? { return Ok(None); }
+        note = "Background service updated.".into();
+    }
+    drop(_switch);
+    // A busy collector retries on its own, without restarting the service again.
+    // Keep the marker across app exits, including the updater's own relaunch.
+    if let Some(file) = collector_marker(app).filter(|p| p.is_file()) {
+        if status["running"] == false {
+            // Preserve an intentionally stopped service. The collector picks
+            // up the next live session when the owner signs in.
+            std::fs::remove_file(file).map_err(|e| e.to_string())?;
+            return Ok(Some(note));
+        }
+        let since = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let result = run_json(&["broker", "maintenance", "--refresh-since", &since])?;
+        match result["collector"].as_str() {
+            Some("refreshed" | "current") => note = "Service updated. The local collector is running.".into(),
+            Some("off") => (),
+            Some("busy") => return Err("The collector will reconnect when idle.".into()),
+            _ => return Err("Could not verify the local collector. PassBook will retry.".into()),
+        }
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    Ok(Some(note))
 }
 
 #[test]
-fn service_upgrade_only_when_older_and_idle() {
-    use serde_json::json;
+fn service_upgrade_only_when_older() {
     assert!(service_behind("1.10.9", "1.10.10"));
     assert!(!service_behind("1.10.11", "1.10.10"));
+    assert!(!service_behind("1.10.10", "1.10.10"));
     assert!(!service_behind("", "1.10.10"));
-    let legacy = json!({"pending": []});
-    let clear = json!({"grants": []});
-    assert!(service_idle(&legacy, &clear));
-    assert!(!service_idle(&legacy, &json!({})));
-    assert!(!service_idle(&legacy, &json!({"grants": [{}]})));
-    assert!(!service_idle(&json!({"pending": [{}]}), &clear));
-    assert!(!service_idle(&json!({"pending": [], "activeCalls": 1}), &clear));
 }
 
-/// Bring the background service onto `version`, the app's own, and open again what it had open.
-///
-/// The service is a separate long-running process started from the app's bundled code, so a new app on disk
-/// left it answering with the old code until somebody restarted it by hand, and the restart closed the vault.
-/// Liam, 2026-12-11: "We shouldn't have to update the app and then update the service. It should just be one
-/// single updater." So the app does it: after its own update, and at every start (an update can arrive as a
-/// fresh download too). Nothing happens when the service already runs this version, is not running (it starts
-/// from the new code when next needed), or will not say its version.
-///
-/// Restarting drops the vault's key, which lives in the service's memory and nowhere else. Each workspace that
-/// was open is opened again with this Mac's device key: silently where the owner chose "open at login", which
-/// is the same consent for the same act, and otherwise with Touch ID, once. If that cannot be done, the window
-/// shows the vault locked, as it would after any restart. Returns what happened, for the update's answer.
-fn bring_service_to(version: &str) -> String {
-    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_switch) = SWITCH.try_lock() else { return SERVICE_BUSY.into() };
-    let Ok(status) = run_json(&["broker", "--json"]) else { return "not running".into() };
-    let running = status["version"].as_str().unwrap_or("").trim().to_string();
-    if !service_behind(&running, version) {
-        return "current".into();
-    }
-    // The updater also runs on launch. Defer the switch while a provider call,
-    // child process or owner review is in flight. A previous service may only
-    // expose grants and pending approvals, so check those independently.
-    let idle = |state: &Value| run_json(&["grants", "--json"]).ok().is_some_and(|g| service_idle(state, &g));
-    if !idle(&status) {
-        return SERVICE_BUSY.into();
-    }
+/// Keep the owner's existing device-key and Touch ID requirements. A vault
+/// that was locked stays locked. The window refreshes its lock state afterwards.
+fn restart_service(when_idle: Option<u64>, version: &str) -> Result<bool, String> {
     let open: Vec<String> = run_json(&["vault", "--json"])
         .ok()
         .filter(|vault| vault["unlocked"].as_bool().unwrap_or(false))
@@ -671,14 +701,18 @@ fn bring_service_to(version: &str) -> String {
             if listed.is_empty() { vec![ROOT_WORKSPACE.to_string()] } else { listed }
         })
         .unwrap_or_default();
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    if !run_json(&["broker", "--json"]).ok().is_some_and(|s| s["version"] == running && idle(&s)) {
-        return SERVICE_BUSY.into();
+    if let Some(pid) = when_idle {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if run(&["broker", "restart", "--when-idle", &pid.to_string()])?.trim() == "busy" {
+            return Ok(false);
+        }
+    } else {
+        run(&["broker", "restart"])?;
     }
-    if let Err(why) = run(&["broker", "restart"]) {
-        return format!("the service could not be restarted: {why}");
+    let fresh = run_json(&["broker", "maintenance"])?;
+    if fresh["running"] != true || (!cfg!(debug_assertions) && fresh["version"] != version) {
+        return Err("The new service did not report the installed version.".into());
     }
-    let mut shut = Vec::new();
     for workspace in &open {
         let silently = keychain::available()
             && device_factors(workspace).ok()
@@ -687,11 +721,9 @@ fn bring_service_to(version: &str) -> String {
                     .map(|held| (own.id, held)))
                 .map(|(id, held)| sign_in_with_key(&id, &held.key, workspace).is_ok())
                 .unwrap_or(false);
-        if !silently && sign_in_with_device(workspace).is_err() {
-            shut.push(workspace.clone());
-        }
+        if !silently { let _ = sign_in_with_device(workspace); }
     }
-    if shut.is_empty() { format!("moved from {running}") } else { format!("moved from {running}; still locked: {}", shut.join(", ")) }
+    Ok(true)
 }
 
 /// Run a PassBook subcommand and return its stdout.
@@ -1109,14 +1141,17 @@ async fn resolve(
 }
 
 #[tauri::command(async)]
-fn broker(action: String) -> Result<Value, String> {
+fn broker(app: tauri::AppHandle, action: String) -> Result<Value, String> {
     match action.as_str() {
         "start" => run(&["broker", "start"])?,
         "stop" => run(&["broker", "stop"])?,
-        // After an update: the service keeps running the version it was started from.
-        "restart" => run(&["broker", "restart"])?,
+        "restart" => {
+            let _switch = SERVICE_SWITCH.lock().map_err(|_| "Could not restart the service.")?;
+            restart_service(None, &app.package_info().version.to_string())?;
+            String::new()
+        }
         "finish-update" => {
-            schedule_service_update(env!("CARGO_PKG_VERSION").to_string());
+            schedule_service_update(app);
             String::new()
         }
         _ => return Err("Unknown broker action".into()),
@@ -3035,6 +3070,7 @@ async fn update_state(app: tauri::AppHandle) -> Result<Value, String> {
     let cli = cli_update_state().await;
     let found = update::check(&app).await;
     Ok(serde_json::json!({ "app": found, "cli": cli, "releases": update::RELEASES,
+        "serviceNote": SERVICE_NOTE.lock().map(|s| s.clone()).unwrap_or_default(),
         "automatic": cfg!(target_os = "macos").then(|| update::automatic(&app)) }))
 }
 
@@ -3085,22 +3121,16 @@ async fn update_install(app: tauri::AppHandle, app_only: Option<bool>, automatic
     if let Some(version) = update::install(&app, background).await? {
         // Keep the lock until the replacement process starts.
         std::mem::forget(guard);
-        if background {
-            // The new app performs the idle service migration on launch.
-            app.restart();
-        }
-        // The bundle on disk is the new one now: the service moves with it, in the same press.
-        let moved = version.clone();
-        let service = tauri::async_runtime::spawn_blocking(move || bring_service_to(&moved))
-            .await
-            .unwrap_or_else(|error| error.to_string());
+        queue_collector_refresh(&app);
+        // Both installation paths finish the same migration on launch.
+        if background { app.restart(); }
         // Answer first, so the page can say it is restarting, then restart into the new copy.
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(900));
             handle.restart();
         });
-        return Ok(serde_json::json!({ "restarting": true, "version": version, "service": service }));
+        return Ok(serde_json::json!({ "restarting": true, "version": version }));
     }
     if background { return Ok(serde_json::json!({"deferred": true})); }
     update_state(app).await
@@ -5285,10 +5315,7 @@ fn main() {
             // a keychain item only this app may read. Quiet, and off the main thread for the same reason.
             std::thread::spawn(move_keystore_keys);
             // An app updated some other way (a downloaded copy) still finds a service on the old code: move it.
-            {
-                let version = app.package_info().version.to_string();
-                schedule_service_update(version);
-            }
+            schedule_service_update(app.handle().clone());
             let port = ui::serve()?;
             // `localhost`, not `127.0.0.1`: the name is what a passkey binds to,
             // and an address is refused as "an invalid domain".

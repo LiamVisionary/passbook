@@ -5992,8 +5992,9 @@ def _service_program(package: Path) -> tuple[Path, dict[str, str], Path]:
 
 def start(*, root: Path | None = None, wait: float = 5.0) -> dict[str, Any]:
     """Start the broker in the background."""
-    if running(root=root):
-        return {"ok": True, "already": True, "path": endpoint(root)}
+    live = _ask({"op": "ping"}, root=root, timeout=1.0)
+    if live and live.get("ok"):
+        return {"ok": True, "already": True, "pid": live.get("pid"), "path": endpoint(root)}
     package = Path(__file__).resolve().parent
     # Outliving the command that started it is the entire point: the broker
     # holds the data key for the session that follows. `start_new_session` is
@@ -6009,18 +6010,24 @@ def start(*, root: Path | None = None, wait: float = 5.0) -> dict[str, Any]:
     # `start(root=X)` used to watch X while the child bound whatever the
     # environment said, which simply timed out; and a broker that names its own
     # store is a broker `strays()` can place later without process forensics.
-    store = Path(root) if root is not None else passbook.root()
+    store = store_root(root).absolute()
     python, environment, modules = _service_program(package)
+    # The updater replaces the entire bundle, including cli/. PYTHONPATH
+    # locates the modules. Keep the process in a stable, project-free folder
+    # even while an active call delays migration to the new interpreter.
+    environment["HIVE_HOME"] = str(store)
     process = subprocess.Popen(
         [str(python), "-m", "passbook_broker", SERVE_FLAG, f"{ROOT_FLAG}={store}"],
-        cwd=str(modules), **detach,
+        cwd=modules.anchor, **detach,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         env=environment,
     )
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        if running(root=root):
-            return {"ok": True, "already": False, "pid": process.pid, "path": endpoint(root)}
+        live = _ask({"op": "ping"}, root=root, timeout=1.0)
+        if live and live.get("ok"):
+            return {"ok": True, "already": live.get("pid") != process.pid,
+                    "pid": live.get("pid"), "path": endpoint(root)}
         if process.poll() is not None:
             detail = (process.stderr.read().decode("utf-8", "replace").strip() if process.stderr else "")
             return {"ok": False, "detail": detail.splitlines()[-1] if detail else "the broker exited at once"}
@@ -6045,33 +6052,72 @@ def _already_gone(root: Path | None) -> dict[str, Any]:
     return {"ok": True, "detail": "The broker was already gone; cleaned up after it."}
 
 
-def stop(*, root: Path | None = None) -> dict[str, Any]:
+def _listener_pid(root: Path | None) -> int | None:
+    """Ask the kernel. A stale pid file may now name an unrelated process."""
+    import passbook_lineage
+
     try:
-        pid = int(pid_path(root).read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        _forget_socket(root)
-        return {"ok": False, "detail": "No broker is running."}
+        with _dial(root, 1.0) as client:
+            pid = passbook_lineage.peer_pid(client)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    if not pid or pid <= 1 or pid == os.getpid():
+        raise OSError("could not identify the background service")
+    return pid
+
+
+def stop(*, root: Path | None = None, expected_pid: int | None = None) -> dict[str, Any]:
     try:
+        pid = _listener_pid(root)
+        if expected_pid and pid != expected_pid:
+            return {"ok": False, "detail": "The service already changed during the update."}
+        if pid is None:
+            return _already_gone(root)
+        try:
+            recorded = int(pid_path(root).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            recorded = None
+        if recorded != pid:
+            # Recover even with missing metadata, but never signal a process
+            # based on a pid supplied in a message alone.
+            live = _ask({"op": "ping"}, root=root, timeout=1.0) or {}
+            if not live.get("ok") or live.get("pid") != pid:
+                return {"ok": False, "detail": "Could not verify the service listening here."}
         os.kill(pid, 15)
+        if not _WINDOWS:
+            # A suspended service cannot run its SIGTERM cleanup until resumed.
+            import signal
+
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
     except ProcessLookupError:
         return _already_gone(root)
     except OSError as error:
-        # Windows does not raise ProcessLookupError here. `os.kill` opens the
-        # process first, and OpenProcess on a pid that is not running fails
-        # with ERROR_INVALID_PARAMETER, so a broker that had already exited
-        # came back as "Could not stop the broker: [WinError 87] The parameter
-        # is incorrect" — which reads like a bug in the caller rather than the
-        # ordinary case of a stale pid file.
         if getattr(error, "winerror", None) == _ERROR_INVALID_PARAMETER:
             return _already_gone(root)
         return {"ok": False, "detail": f"Could not stop the broker: {error}"}
-    for _ in range(40):
-        if not running(root=root):
+
+    # During shutdown the service stops answering pings *before* it has
+    # finished closing its children. Do not unlink a live or replacement
+    # socket. The service closes its own socket after the children exit.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if not _WINDOWS and not socket_path(root).exists():
             break
-        time.sleep(0.05)
-    _forget_socket(root)
-    pid_path(root).unlink(missing_ok=True)
-    return {"ok": True, "detail": "Stopped."}
+        try:
+            if _listener_pid(root) != pid:
+                break
+        except OSError:
+            pass  # a full listen backlog is not evidence the service exited
+        time.sleep(0.1)
+    else:
+        return {"ok": False, "detail": "The background service is still stopping. Try again shortly."}
+    try:
+        if pid_path(root).read_text(encoding="utf-8").strip() == str(pid):
+            pid_path(root).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"ok": True, "detail": "Stopped.", "pid": pid}
 
 
 # ── strays ─────────────────────────────────────────────────────────────────

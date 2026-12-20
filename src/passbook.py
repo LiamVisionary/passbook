@@ -203,9 +203,10 @@ def project(environ: Mapping[str, str] | None = None, *, cwd: Path | None = None
     declared = str(source.get(PROJECT_ENV_VAR, "")).strip()
     if declared:
         return declared if _PROJECT.match(declared) else ""
-    here = Path(cwd) if cwd is not None else Path.cwd()
     try:
-        here = here.resolve()
+        # The shell's checkout or a running service's old app bundle can
+        # disappear. No enclosing project can be established in that case.
+        here = (Path(cwd) if cwd is not None else Path.cwd()).resolve()
     except OSError:
         return ""
     for candidate in (here, *here.parents):

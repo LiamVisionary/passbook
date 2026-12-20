@@ -4801,7 +4801,7 @@ Use the copy button to put it on the clipboard."
   async function updateWhenIdle() {
     const v = updatesView;
     if (!v.data?.automatic || !v.data.app?.available || !v.data.app.can_install
-        || v.working || v.busy || Date.now() < autoRetryAfter || document.hasFocus()
+        || v.working || v.busy || restartingOwn || Date.now() < autoRetryAfter || document.hasFocus()
         || !state || busy || copyingKey || interacting() || queueError || state.broker?.pending?.length
         || focusReq.id || asking || !ask.hidden || !gate.hidden || pairView.busy || syncView.working
         || confirming || bulkConfirm || Object.keys(connecting).length || Object.keys(revealing).length
@@ -4820,6 +4820,7 @@ Use the copy button to put it on the clipboard."
   }
 
   async function installUpdate(appOnly) {
+    if (restartingOwn) return;
     updatesView.working = "install"; updatesView.error = ""; paint();
     try {
       const next = await invoke("update_install", { appOnly });
@@ -4835,7 +4836,7 @@ Use the copy button to put it on the clipboard."
    *  it is on, and one button that brings the first two to the newest release. */
   function updatesPage() {
     const v = updatesView, d = v.data;
-    if (!d) return `${settingsBack("Updates")}<p class="lede">${v.error ? esc(v.error) : "Checking…"}</p>`;
+    if (!d) return `${settingsBack("Updates")}<p class="lede">${v.error ? esc(v.error) : "Checking…"}</p>${serviceRecovery()}`;
     const a = d.app || {}, c = d.cli || {};
     const { app: needApp, cli: needCli } = updateNeeds();
     const working = v.working;
@@ -4866,7 +4867,7 @@ Use the copy button to put it on the clipboard."
         ${typeof d.automatic === "boolean" ? `<div class="row">
           <span class="statustile good">${icon("download")}</span>
           <div class="grow"><strong>Automatic updates</strong>
-            <div class="note">Install signed releases on this Mac when PassBook is in the background and idle. PassBook will reopen automatically.</div></div>
+            <div class="note">Install signed releases while PassBook is idle in the background. PassBook reopens, updates its service and reconnects the local HivemindOS collector if needed.</div></div>
           <button class="act" data-auto-updates role="switch" aria-label="Automatic updates" aria-checked="${d.automatic}" ${working || v.busy ? "disabled" : ""}>${d.automatic ? "On" : "Off"}</button>
         </div>` : ""}
         ${row("monitor", a.available ? "warn" : "good", "PassBook app", a.current || "", appNote, tagFor(a.available, !!a.error))}
@@ -4876,7 +4877,10 @@ Use the copy button to put it on the clipboard."
                              : "Running the installed version.",
             tagFor(c.service_behind, false),
             c.service_behind ? `<button class="act" data-service-update="1" ${working ? "disabled" : ""}>
-              ${working === "service" ? "Checking…" : "Finish when idle"}</button>` : "") : ""}
+              ${working === "service" ? "Checking…" : "Finish when idle"}</button>` : "")
+          : row("hub", "plain", "Background service", "", state?.broker?.running ? "Version unavailable." : "Not running. Restart to bring the service online.")}
+        ${d.serviceNote ? `<p class="note" role="status">${esc(d.serviceNote)}</p>` : ""}
+        ${serviceRecovery()}
         <div class="row">
           <div class="grow note">${working === "restarting" ? `Installed ${esc(v.restartingTo || "")}. Restarting PassBook…`
             : working === "install" || working === "automatic" ? "Downloading and checking the release…"
@@ -6716,6 +6720,7 @@ Use the copy button to put it on the clipboard."
           <span class="tag ${b.running ? "on" : "off"}">${b.running ? "On" : "Off"}</span>
           <button class="act ${b.running ? "" : "primary"}" data-broker="${b.running ? "stop" : "start"}"
             ${busy ? "disabled" : ""}>${icon("power")} ${b.running ? "Turn off" : "Turn on"}</button></div>
+        ${serviceRecovery()}
         ${b.limits ? aside(`<p>${esc(b.limits)}</p>`, "What this does not stop") : ""}
       </div>
       <div class="group">
@@ -6939,33 +6944,50 @@ Use the copy button to put it on the clipboard."
       </div>`;
   }
 
-  /** "Restart the service from PassBook", beside a refusal that says the service running here is not the app's.
-   *
-   *  The app's command line will not send a password, a recovery code or values to a background service it cannot
-   *  tell is its own (passbook_service.py): one any program of yours could have put in its place. The likeliest
-   *  reason by far is innocent, a service started from the terminal, and the cure is one press: it is stopped and
-   *  started again from the app. That closes the vault, which is no loss here, since signing in is what was refused. */
   const SERVICE_REFUSED = "PassBook did not send this to the background service";
-  const serviceFix = (text) => String(text || "").includes(SERVICE_REFUSED)
-    ? `<button class="act" data-service-own="1">Restart the service from PassBook</button>` : "";
   let restartingOwn = false;
+  const restartButton = () => `<button type="button" class="act" data-service-own="1"
+    ${restartingOwn || updateInstalling() ? "disabled" : ""}>${restartingOwn ? "Restarting…" : "Restart service"}</button>`;
+  const serviceFix = (text) => String(text || "").includes(SERVICE_REFUSED)
+    || /background service|broker|service (unavailable|restart|did not)/i.test(text || "") ? restartButton() : "";
+  function serviceRecovery() {
+    return `<div class="row">
+      <div class="grow note">Restarting ends active commands and approvals. You may need to sign in again.</div>
+      ${restartButton()}</div>`;
+  }
+
+  // One recovery path, including when initial state or the release check failed.
+  function bootFailure(error) {
+    main.innerHTML = `<h2>PassBook</h2><p class="lede err" role="alert">${esc(said(error))}</p>${serviceRecovery()}`;
+  }
   document.addEventListener("click", async (event) => {
     const button = event.target?.closest?.("[data-service-own]");
-    if (!button || restartingOwn) return;
+    if (!button || restartingOwn || updateInstalling()) return;
+    const failedBoot = !state;
+    const onGate = gate.contains(button), onAsk = ask.contains(button);
     restartingOwn = true;
     button.disabled = true; button.textContent = "Restarting…";
-    const again = "PassBook's service was restarted from this app. Sign in again.";
     try {
-      state = await invoke("broker", { action: "restart" });
+      const next = await invoke("broker", { action: "restart" });
+      if (!next?.broker?.running) throw new Error("The service did not come back online. Try restarting it again.");
+      if (failedBoot) { location.reload(); return; }
+      state = next;
       await refreshVault();
-      if (String(notice).includes(SERVICE_REFUSED)) sayWell(again);
-      if (String(gateView?.error || "").includes(SERVICE_REFUSED)) gateView.error = again;
-      if (String(askView?.error || "").includes(SERVICE_REFUSED)) askView.error = again;
+      const again = vault?.supported && !vault.unlocked
+        ? "Service restarted. Sign in to unlock the vault." : "Service restarted.";
+      sayWell(again);
+      if (onGate) gateView.error = again;
+      if (onAsk) askView.error = again;
+      void loadUpdates(true);
     } catch (e) {
-      notice = said(e);
+      const message = said(e);
+      if (onGate) gateView.error = message;
+      if (onAsk) askView.error = message;
+      notice = message;
     } finally {
       restartingOwn = false;
-      paint(); paintGate(); paintAsk();
+      if (failedBoot && notice) bootFailure(notice);
+      else { paint(); paintAsk(); }
     }
   });
 
@@ -8876,7 +8898,7 @@ Use the copy button to put it on the clipboard."
       updatesView.working = "service"; updatesView.error = ""; paint();
       try { state = await invoke("broker", { action: "finish-update" }); await refreshVault(); }
       catch (e) { updatesView.error = balanceError(e); }
-      finally { updatesView.working = ""; await loadUpdates(); }
+      finally { updatesView.working = ""; paint(); void loadUpdates(true); }
     });
     // Lock = put this window away. Agent access is a separate decision, made
     // on the screen this drops you on.
@@ -9793,6 +9815,7 @@ Use the copy button to put it on the clipboard."
       window.addEventListener("online", () => { void loadUpdates(true); });
       const events = window.__TAURI__?.event;
       if (events?.listen) {
+        events.listen("passbook://service-update", () => { void refreshVault(); void loadUpdates(true); });
         events.listen("passbook://ask", () => loadAsk());
         events.listen("passbook://authorize", () => authorization.load());
         events.listen("passbook://weblink", () => webLink.load());
@@ -9807,7 +9830,7 @@ Use the copy button to put it on the clipboard."
         });
       }
     }
-    catch (e) { main.innerHTML = `<h2>PassBook</h2><p class="lede err">${esc(String(e))}</p>`; }
+    catch (e) { state = null; bootFailure(e); }
   }
   // ── the palette, and the keyboard ──────────────────────────────────────
   //

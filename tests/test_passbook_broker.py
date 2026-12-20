@@ -1122,3 +1122,68 @@ def test_a_broker_ends_what_it_started_when_it_stops(broker):
     passbook_broker._end_live_children()
     started.wait(timeout=10)
     assert started.poll() is not None, "the broker left a child running"
+
+
+def test_restart_replaces_the_listener_even_without_its_pid_file(broker):
+    import passbook_cli
+    old = passbook_broker._ask({"op": "ping"})["pid"]
+    passbook_broker.pid_path().unlink()
+    assert passbook_cli.main(["broker", "restart"]) == 0
+    fresh = passbook_broker._ask({"op": "ping"})["pid"]
+    assert old != fresh == int(passbook_broker.pid_path().read_text())
+
+
+def test_restart_never_signals_a_stale_pid(broker):
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        passbook_broker.pid_path().write_text(str(bystander.pid))
+        assert passbook_broker.stop()["ok"]
+        assert bystander.poll() is None
+        assert not passbook_broker.running()
+    finally:
+        bystander.terminate()
+        bystander.wait()
+
+
+def test_idle_restart_from_stopped_and_running_service(broker, capsys):
+    import passbook_cli
+    assert passbook_broker.stop()["ok"]
+    assert passbook_cli.main(["broker", "restart"]) == 0
+    first = passbook_broker._ask({"op": "ping"})["pid"]
+    capsys.readouterr()
+    assert passbook_cli.main(["broker", "restart", "--when-idle", str(first + 1)]) == 0
+    assert capsys.readouterr().out.strip() == "busy"
+    assert passbook_broker._ask({"op": "ping"})["pid"] == first
+    assert passbook_cli.main(["broker", "restart", "--when-idle", str(first)]) == 0
+    assert passbook_broker._ask({"op": "ping"})["pid"] != first
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="POSIX process suspension")
+def test_manual_restart_reaches_a_suspended_broker(broker):
+    import passbook_cli
+    old = passbook_broker._ask({"op": "ping"})["pid"]
+    os.kill(old, signal.SIGSTOP)
+    try:
+        assert passbook_cli.main(["broker", "restart"]) == 0
+        assert passbook_broker._ask({"op": "ping"})["pid"] != old
+    finally:
+        if passbook_broker._listener_pid(None) == old:
+            os.kill(old, signal.SIGCONT)
+
+
+def test_service_working_folder_outlives_the_bundle(tmp_path, monkeypatch):
+    launch = subprocess.Popen
+    folders = []
+
+    def capture(*args, **kwargs):
+        folders.append(kwargs["cwd"])
+        return launch(*args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(subprocess, "Popen", capture)
+        home = tmp_path / "test-store"
+        try:
+            assert passbook_broker.start(root=home)["ok"]
+            assert folders[0] == PACKAGE.anchor
+        finally:
+            passbook_broker.stop(root=home)

@@ -4,6 +4,10 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- **Restart service** in Settings → Advanced or Updates works with a stopped or current service. PassBook checks that a new process answers and reports any failure in the window.
+- Desktop updates no longer wait on grant records left by completed commands. On Mac, PassBook refreshes the local HivemindOS collector when idle and leaves HivemindOS software updates separate.
+- Paired agents can keep listing authorized names when an update replaces the app folder. The service now starts in a stable working directory.
+
 ## [1.10.89] — 2026-12-19
 
 ### An update you can see, in the sidebar

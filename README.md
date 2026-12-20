@@ -1950,7 +1950,16 @@ login, the app uses the device key again. Otherwise it may ask for Touch ID
 or a sign-in. Automatic updates never enable unattended access.
 
 The desktop update includes the app's own command line and background
-service. A separate terminal installation has its own updater. Run
+service. On Mac, PassBook also refreshes the running HivemindOS collector's
+connection after the update. It waits for the collector's active chats and
+leaves a stopped collector off. HivemindOS software updates remain separate.
+
+**Restart service** is available in **Settings → Advanced** and
+**Settings → Updates**, even when the service is current or stopped. Use it
+if the service stops responding. A manual restart can interrupt commands
+and pending approvals. Existing pairings survive the restart.
+
+A separate terminal installation has its own updater. Run
 `passbook update --check` to check it or `passbook update` to update it.
 
 Manual updates remain available. On Linux, update a `.deb` through the

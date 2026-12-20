@@ -139,6 +139,8 @@ def _declare() -> None:
         ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
     k.WaitNamedPipeW.restype = wintypes.BOOL
     k.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    k.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     k.GetNamedPipeClientProcessId.restype = wintypes.BOOL
     k.GetNamedPipeClientProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     k.GetCurrentProcess.restype = wintypes.HANDLE
@@ -369,10 +371,10 @@ class PipeConnection:
 
     def peer_pid(self) -> int | None:
         """The process on the other end, from the kernel rather than a claim."""
-        if not self._server_side:
-            return None
+        identify = (_kernel32.GetNamedPipeClientProcessId if self._server_side
+                    else _kernel32.GetNamedPipeServerProcessId)
         pid = wintypes.DWORD()
-        if not _kernel32.GetNamedPipeClientProcessId(
+        if not identify(
             wintypes.HANDLE(self._handle), ctypes.byref(pid)
         ):
             return None

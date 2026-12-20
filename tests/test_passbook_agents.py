@@ -483,3 +483,25 @@ def test_lost_reply_retries_ciphertext_without_repeating_action(world, monkeypat
                                "reason": "list models"}, use=use)
     assert answer["ok"] and len(used) == 1
     assert len(replies) == 3 and len(set(replies)) == 1
+
+
+def test_paired_names_survive_a_replaced_working_folder(world, monkeypatch):
+    made, said, _ = _paired(world, keys=["OPENAI_API_KEY"])
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+    monkeypatch.delenv("PASSBOOK_PROJECT", raising=False)
+
+    def missing_folder(cls):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "cwd", classmethod(missing_folder))
+    answer = {}
+    worker = threading.Thread(target=lambda: answer.update(client.keys()), daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not pa.collect(run_async=False):
+        time.sleep(0.05)
+    worker.join(10)
+    assert answer.get("ok"), answer
+    assert [item["name"] for item in answer["credentials"]] == ["OPENAI_API_KEY"]
+    assert "sk-owner" not in str(answer)

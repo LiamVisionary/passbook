@@ -9393,6 +9393,41 @@ def cmd_broker_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maintenance_status(module) -> dict:
+    """A snapshot for the updater. Completed grants stay on record for 12h."""
+    import passbook_collector
+
+    live = module._ask({"op": "ping"}, timeout=1.0) or {}
+    if not live.get("ok"):
+        try:
+            return {"running": False, "idle": module._listener_pid(None) is None}
+        except OSError:
+            return {"running": False, "idle": False}
+    pid = live.get("pid")
+    status = module._ask({"op": "status"}) or {}
+    answer = module._ask({"op": "grants"}) or {}
+    grants = answer.get("grants") if answer.get("ok") else None
+    calls = status.get("activeCalls", 0)
+    collector = passbook_collector.managed_child(pid) if calls == 1 and pid else None
+    # A streaming command counts as an active call until its child exits.
+    # Only then is its grant recorded with a null pid. Detached children
+    # have a pid, and an older or ambiguous record still blocks migration.
+    idle = bool(pid and status.get("ok") and status.get("pending") == []
+                and (calls == 0 or collector) and isinstance(grants, list)
+                and all(isinstance(row, dict) and "pid" in row and row["pid"] is None for row in grants))
+    return {"running": True, "version": live.get("version"), "pid": pid, "idle": idle, "collector": collector}
+
+
+def cmd_broker_maintenance(args: argparse.Namespace) -> int:
+    import passbook_collector
+
+    if args.refresh_since:
+        print(json.dumps({"collector": passbook_collector.refresh(args.refresh_since)}))
+    else:
+        print(json.dumps(_maintenance_status(_broker())))
+    return 0
+
+
 def cmd_broker_restart(args: argparse.Namespace) -> int:
     """Stop it and start it again — after an upgrade, mostly.
 
@@ -9416,12 +9451,48 @@ def cmd_broker_restart(args: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001 — the restart matters more than the notice
         pass
 
-    module.stop()
-    result = module.start()
+    import contextlib
+    import passbook_collector
+
+    expected = getattr(args, "when_idle", None)
+    if expected:
+        snapshot = _maintenance_status(module)
+        if snapshot.get("pid") != expected or not snapshot["idle"]:
+            print("busy")
+            return 0
+        port = snapshot.get("collector")
+    else:
+        # An explicit recovery need not wait for a broken broker to answer.
+        try:
+            pid = module._listener_pid(None) if sys.platform == "darwin" else None
+        except OSError as error:
+            return _fail(f"Could not identify the background service. {error}")
+        port = passbook_collector.managed_child(pid) if pid else None
+    with passbook_collector.reserve(port) if port else contextlib.nullcontext(True) as ready:
+        if not ready:
+            if expected:
+                print("busy")
+                return 0
+            return _fail("The collector is handling a chat. Try again when it finishes.")
+        stopped = module.stop(expected_pid=expected) if expected else module.stop()
+        if not stopped.get("ok"):
+            return _fail(stopped.get("detail") or "Could not stop the background service.")
+        try:
+            result = module.start()
+            if not result.get("ok"):
+                # The previous process or its login agent may still be releasing resources.
+                time.sleep(0.3)
+                result = module.start()
+        except OSError as error:
+            return _fail(f"Could not start the replacement service. {error}")
     if not result.get("ok"):
         return _fail(result.get("detail") or "The broker did not come back up.",
                      "Start it by hand:  passbook broker start")
-    print(f"Broker restarted on {result['path']} (pid {result['pid']}).")
+    live = module._ask({"op": "ping"}, timeout=2.0) or {}
+    if (not live.get("ok") or not live.get("pid") or live["pid"] == stopped.get("pid")
+            or live["pid"] != result.get("pid")):
+        return _fail("The replacement service did not answer. Try restarting it again.")
+    print(f"Broker restarted on {result['path']} (pid {live['pid']}).")
     if was_open:
         print("\nThe vault was open, and the key it held did not survive the restart —")
         print("it lives in memory and nowhere else. Nothing on this machine can read a")
@@ -11271,7 +11342,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     broker_restart = broker_subs.add_parser(
         "restart", help="stop and start it again, e.g. after upgrading PassBook")
+    broker_restart.add_argument("--when-idle", type=int, metavar="PID", help=argparse.SUPPRESS)
     broker_restart.set_defaults(json=False, func=cmd_broker_restart)
+
+    maintenance = broker_subs.add_parser("maintenance", help="check readiness for a desktop update")
+    maintenance.add_argument("--refresh-since", type=int, help=argparse.SUPPRESS)
+    maintenance.set_defaults(func=cmd_broker_maintenance)
 
     broker_run = broker_subs.add_parser("run", help="run in the foreground, for launchd or systemd")
     broker_run.add_argument("--root", help="credential store used by this background service")

@@ -38,7 +38,9 @@ async function check() {
       window.__TAURI__ = {
         core: { invoke: async (command, args) => {
           switch (command) {
-            case "update_state": return {
+            case "update_state":
+              if (window.offline) throw new Error("Offline");
+              return {
               automatic: window.automatic,
               app: { current: "1.10.82", latest: "1.10.83", available: true, can_install: true },
               cli: { method: "bundled with the app", installed: "1.10.82", service: "1.10.81", service_behind: true },
@@ -47,8 +49,15 @@ async function check() {
             case "update_install": window.updates.push(args); return { deferred: true };
             case "broker":
               window.serviceActions.push(args.action);
+              if (window.failRestart) throw new Error("Service shutdown timed out");
+              if (args.action === "restart") {
+                state.broker.running = true;
+                sessionStorage.removeItem("failed-boot");
+              }
               return JSON.parse(JSON.stringify(state));
-            case "state": return JSON.parse(JSON.stringify(state));
+            case "state":
+              if (sessionStorage.getItem("failed-boot")) throw new Error("Service unavailable");
+              return JSON.parse(JSON.stringify(state));
             case "request_queue": return { pending: state.broker.pending.slice(), sync: JSON.parse(JSON.stringify(state.broker.sync)) };
             case "sync_status": return { pairing: { ready: true }, devices: [
               { host: "hivemindos-laptop", reachable: true, pairing: { ...card, pairedHere: false } },
@@ -160,6 +169,14 @@ async function check() {
     await page.click("[data-goto=updates]", { timeout: 4000 });
     await page.getByRole("button", { name: "Finish when idle" }).click({ timeout: 4000 });
     assert.deepEqual(await page.evaluate(() => window.serviceActions), ["finish-update"]);
+    const restart = page.getByRole("button", { name: "Restart service", exact: true });
+    await page.evaluate(() => { window.failRestart = true; });
+    await restart.click({ timeout: 4000 });
+    await page.getByText("Service shutdown timed out").waitFor({ timeout: 4000 });
+    await page.evaluate(() => { window.failRestart = false; });
+    await restart.click({ timeout: 4000 });
+    await page.getByText("Service restarted.").waitFor({ timeout: 4000 });
+    assert.deepEqual(await page.evaluate(() => window.serviceActions), ["finish-update", "restart", "restart"]);
     const toggle = page.getByRole("switch", { name: "Automatic updates" });
     assert.equal(await toggle.getAttribute("aria-checked"), "true");
     assert.match(await page.locator("main").textContent(), /Updates wait until PassBook is in the background and idle/);
@@ -177,13 +194,30 @@ async function check() {
       return window.updates.length > 0;
     }, null, { timeout: 3000 });
     assert.deepEqual(await page.evaluate(() => window.updates), [{ automatic: true, appOnly: true }]);
-    await page.click("[data-page=keys]");
     await page.evaluate(() => { window.foreground = true; });
+    await page.click("[data-page=settings]");
+    await page.click("[data-goto=broker]", { timeout: 4000 });
+    await restart.click({ timeout: 4000 });
+    assert.equal(await page.evaluate(() => window.serviceActions.length), 4);
+    await page.click("[data-page=keys]");
     await page.click('[data-copy="TEST_KEY_0"]');
     assert.deepEqual(await page.evaluate(() => window.copyRequest),
       { name: "TEST_KEY_0", workspace: "main", profile: "test" });
     await page.evaluate(() => { window.foreground = false; window.idleCheck(); });
     assert.equal(await page.evaluate(() => window.updates.length), 1);
+    // Recovery is independent of both the initial state fetch and GitHub.
+    await page.evaluate(() => sessionStorage.setItem("failed-boot", "1"));
+    await page.reload();
+    await page.getByText("Service unavailable", { exact: true }).waitFor({ timeout: 4000 });
+    await restart.click({ timeout: 4000 });
+    await page.waitForSelector(".navfoot", { timeout: 4000 });
+    await page.evaluate(() => { window.offline = true; window.fixture.broker.running = false; });
+    await page.click("[data-page=settings]");
+    await page.click("[data-goto=updates]", { timeout: 4000 });
+    await page.click("[data-update-check]", { timeout: 4000 });
+    await restart.click({ timeout: 4000 });
+    await page.getByText("Service restarted.").waitFor({ timeout: 4000 });
+    assert.deepEqual(await page.evaluate(() => window.serviceActions), ["restart"]);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

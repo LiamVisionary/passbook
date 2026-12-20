@@ -159,6 +159,7 @@ py-modules = [
     "passbook_capture",
     "passbook_catalog",
     "passbook_cli",
+    "passbook_collector",
     "passbook_connect",
     "passbook_fleet",
     "passbook_focus",

@@ -4,6 +4,12 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.91] — 2026-12-20
+
+### Reconnect the Mac collector after Restart service
+
+The collector can start before the vault reopens and run without a PassBook connection. Restart service and desktop updates now check the connection after sign-in, wait for active chats, and report whether the collector reconnected. Existing agent pairings stay in place.
+
 ## [1.10.90] — 2026-12-20
 
 ### Restart the service in Settings and keep paired agents connected through updates

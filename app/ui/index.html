@@ -6949,7 +6949,7 @@ Use the copy button to put it on the clipboard."
   const restartButton = () => `<button type="button" class="act" data-service-own="1"
     ${restartingOwn || updateInstalling() ? "disabled" : ""}>${restartingOwn ? "Restarting…" : "Restart service"}</button>`;
   const serviceFix = (text) => String(text || "").includes(SERVICE_REFUSED)
-    || /background service|broker|service (unavailable|restart|did not)/i.test(text || "") ? restartButton() : "";
+    || /background service|broker|service (unavailable|restart failed|did not)/i.test(text || "") ? restartButton() : "";
   function serviceRecovery() {
     return `<div class="row">
       <div class="grow note">Restarting ends active commands and approvals. You may need to sign in again.</div>
@@ -6974,7 +6974,8 @@ Use the copy button to put it on the clipboard."
       state = next;
       await refreshVault();
       const again = vault?.supported && !vault.unlocked
-        ? "Service restarted. Sign in to unlock the vault." : "Service restarted.";
+        ? "Service restarted. Sign in to unlock the vault."
+        : ["Service restarted.", next.collectorNote].filter(Boolean).join(" ");
       sayWell(again);
       if (onGate) gateView.error = again;
       if (onAsk) askView.error = again;

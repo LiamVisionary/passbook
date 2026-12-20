@@ -52,6 +52,7 @@ async function check() {
               if (window.failRestart) throw new Error("Service shutdown timed out");
               if (args.action === "restart") {
                 state.broker.running = true;
+                state.collectorNote = window.collectorNote;
                 sessionStorage.removeItem("failed-boot");
               }
               return JSON.parse(JSON.stringify(state));
@@ -197,7 +198,10 @@ async function check() {
     await page.evaluate(() => { window.foreground = true; });
     await page.click("[data-page=settings]");
     await page.click("[data-goto=broker]", { timeout: 4000 });
+    await page.evaluate(() => { window.collectorNote = "The local collector is connected to PassBook."; });
     await restart.click({ timeout: 4000 });
+    await page.getByText("Service restarted. The local collector is connected to PassBook.").waitFor({ timeout: 4000 });
+    assert.equal(await restart.count(), 1);
     assert.equal(await page.evaluate(() => window.serviceActions.length), 4);
     await page.click("[data-page=keys]");
     await page.click('[data-copy="TEST_KEY_0"]');

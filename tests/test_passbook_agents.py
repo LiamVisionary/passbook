@@ -505,3 +505,23 @@ def test_paired_names_survive_a_replaced_working_folder(world, monkeypatch):
     assert answer.get("ok"), answer
     assert [item["name"] for item in answer["credentials"]] == ["OPENAI_API_KEY"]
     assert "sk-owner" not in str(answer)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Mac service restart with a running paired agent")
+def test_same_paired_client_lists_through_the_replacement_service(world):
+    import passbook_broker as broker
+    import passbook_cli
+
+    owner = world["owner"]
+    made, said, _ = _paired(world, keys=["OPENAI_API_KEY"])
+    pa.approve(made["inviteId"], said["number"])
+    assert client.wait(5)["state"] == "connected"
+    try:
+        assert broker.start(root=owner)["ok"]
+        first = broker._ask({"op": "ping"}, root=owner)["pid"]
+        assert [item["name"] for item in client.keys()["credentials"]] == ["OPENAI_API_KEY"]
+        assert passbook_cli.main(["broker", "restart", "--when-idle", str(first)]) == 0
+        assert broker._ask({"op": "ping"}, root=owner)["pid"] != first
+        assert [item["name"] for item in client.keys()["credentials"]] == ["OPENAI_API_KEY"]
+    finally:
+        broker.stop(root=owner)

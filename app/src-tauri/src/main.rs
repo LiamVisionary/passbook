@@ -655,29 +655,35 @@ fn bring_service_to(app: &tauri::AppHandle, version: &str) -> Result<Option<Stri
         if status["idle"] != true { return Ok(None); }
         let Some(pid) = status["pid"].as_u64() else { return Ok(None) };
         if !restart_service(Some(pid), version)? { return Ok(None); }
+        queue_collector_refresh(app);
         note = "Background service updated.".into();
     }
-    drop(_switch);
-    // A busy collector retries on its own, without restarting the service again.
-    // Keep the marker across app exits, including the updater's own relaunch.
-    if let Some(file) = collector_marker(app).filter(|p| p.is_file()) {
-        if status["running"] == false {
-            // Preserve an intentionally stopped service. The collector picks
-            // up the next live session when the owner signs in.
-            std::fs::remove_file(file).map_err(|e| e.to_string())?;
-            return Ok(Some(note));
-        }
-        let since = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        let result = run_json(&["broker", "maintenance", "--refresh-since", &since])?;
-        match result["collector"].as_str() {
-            Some("refreshed" | "current") => note = "Service updated. The local collector is running.".into(),
-            Some("off") => (),
-            Some("busy") => return Err("The collector will reconnect when idle.".into()),
-            _ => return Err("Could not verify the local collector. PassBook will retry.".into()),
-        }
-        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    if let Some(message) = finish_collector_refresh(app, status["running"] == true)? {
+        note = message;
     }
     Ok(Some(note))
+}
+
+// Called under SERVICE_SWITCH. launchd may have replaced the collector
+// before the vault reopened. Check its parent, not just its health endpoint.
+fn finish_collector_refresh(app: &tauri::AppHandle, running: bool) -> Result<Option<String>, String> {
+    let Some(file) = collector_marker(app).filter(|p| p.is_file()) else { return Ok(None) };
+    if !running {
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+    let since = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let result = run_json(&["broker", "maintenance", "--refresh-since", &since])?;
+    let message = match result["collector"].as_str() {
+        Some("refreshed" | "current") => Some("The local collector is connected to PassBook.".into()),
+        Some("off") => None,
+        Some("standalone") => Some("The collector is running without a PassBook connection.".into()),
+        Some("locked") => return Err("The collector will reconnect after sign-in.".into()),
+        Some("busy") => return Err("The collector will reconnect when idle.".into()),
+        _ => return Err("Could not verify the local collector. PassBook will retry.".into()),
+    };
+    std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    Ok(message)
 }
 
 #[test]
@@ -1148,7 +1154,16 @@ fn broker(app: tauri::AppHandle, action: String) -> Result<Value, String> {
         "restart" => {
             let _switch = SERVICE_SWITCH.lock().map_err(|_| "Could not restart the service.")?;
             restart_service(None, &app.package_info().version.to_string())?;
-            String::new()
+            queue_collector_refresh(&app);
+            let result = finish_collector_refresh(&app, true);
+            drop(_switch);
+            let note = result.unwrap_or_else(|message| {
+                schedule_service_update(app.clone());
+                Some(message)
+            });
+            let mut next = state()?;
+            next["collectorNote"] = serde_json::json!(note);
+            return Ok(next);
         }
         "finish-update" => {
             schedule_service_update(app);

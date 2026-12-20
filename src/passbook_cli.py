@@ -9422,7 +9422,11 @@ def cmd_broker_maintenance(args: argparse.Namespace) -> int:
     import passbook_collector
 
     if args.refresh_since:
-        print(json.dumps({"collector": passbook_collector.refresh(args.refresh_since)}))
+        module = _broker()
+        live = module._ask({"op": "ping"}, timeout=1.0) or {}
+        vault = module._ask({"op": "vault"}) or {}
+        pid = live.get("pid") if live.get("ok") and vault.get("unlocked") else None
+        print(json.dumps({"collector": passbook_collector.refresh(args.refresh_since, broker_pid=pid or 0)}))
     else:
         print(json.dumps(_maintenance_status(_broker())))
     return 0

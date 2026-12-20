@@ -104,3 +104,42 @@ def test_failure_to_stop_is_not_reported_as_a_restart(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_broker", lambda: module)
     assert cli.main(["broker", "restart"]) == 1
     assert "still stopping" in capsys.readouterr().err
+
+
+def test_reconnect_after_launchd_started_while_vault_closed(local, monkeypatch):
+    state, calls = local
+    # During restart, launchd runs a healthy standalone collector. It must
+    # switch exactly once after the replacement broker restores the vault.
+    monkeypatch.setattr(collector.passbook_lineage, "table",
+                        lambda: {101: 1, 102: 200 if state["started"] == 30 else 101})
+    assert collector.refresh(20, broker_pid=0) == "locked"
+    state["busy"] = True
+    assert collector.refresh(20, broker_pid=200) == "busy"
+    state["busy"] = False
+    assert collector.refresh(20, broker_pid=200) == "refreshed"
+    assert collector.refresh(40, broker_pid=200) == "current"
+    assert calls == ["POST", "POST", "restart", "DELETE"]
+
+
+def test_healthy_without_a_grant_is_not_connected(local):
+    _, calls = local
+    assert collector.refresh(20, broker_pid=200) == "standalone"
+    assert collector.refresh(20, broker_pid=200) == "standalone"
+    assert calls == ["POST", "restart", "DELETE"]
+
+
+def test_wait_for_launchd_between_processes(local, monkeypatch):
+    _, calls = local
+    monkeypatch.setattr(collector, "_job", lambda: (0, 8787))
+    monkeypatch.setattr(collector.time, "time", lambda: 10)
+    assert collector.refresh(20, broker_pid=200) == "unavailable"
+    assert not calls
+
+
+def test_maintenance_checks_connection_even_with_other_active_calls(local, monkeypatch, capsys):
+    _, calls = local
+    responses = {"ping": {"ok": True, "pid": 101}, "vault": {"unlocked": True}}
+    monkeypatch.setattr(cli, "_broker", lambda: SimpleNamespace(_ask=lambda req, **kw: responses[req["op"]]))
+    assert cli.main(["broker", "maintenance", "--refresh-since", "20"]) == 0
+    assert '"current"' in capsys.readouterr().out
+    assert not calls

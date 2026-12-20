@@ -33,13 +33,13 @@ def _job() -> tuple[int, int] | None:
     listing = subprocess.check_output(["/bin/launchctl", "list"], text=True, timeout=3)
     for line in listing.splitlines():
         row = line.split()
-        if len(row) == 3 and row[2] == LABEL and row[0].isdigit():
+        if len(row) == 3 and row[2] == LABEL and (row[0].isdigit() or row[0] == "-"):
             port = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print :EnvironmentVariables:AGENT_TELEMETRY_PORT",
                                    str(plist)], check=False, capture_output=True, text=True, timeout=3)
             number = int(port.stdout.strip()) if port.returncode == 0 else 8787
             if not 0 < number < 65536:
                 raise ValueError("invalid local port")
-            return int(row[0]), number
+            return (int(row[0]) if row[0].isdigit() else 0), number
     return None
 
 
@@ -72,7 +72,7 @@ def managed_child(broker_pid: int) -> int | None:
     """Only discount a streaming call for the actual local collector."""
     try:
         job = _job()
-        if job:
+        if job and job[0]:
             _, port = job
             pid, _ = _identity(port)
             if passbook_lineage.table().get(pid) == broker_pid:
@@ -102,7 +102,7 @@ def reserve(port: int):
             _request(port, RESERVE, "DELETE", token)
 
 
-def refresh(since_ms: int) -> str:
+def refresh(since_ms: int, *, broker_pid: int | None = None) -> str:
     """Refresh once, even if launchd already replaced a broker-owned child."""
     if not 0 < since_ms <= time.time() * 1000:
         return "unavailable"
@@ -111,11 +111,23 @@ def refresh(since_ms: int) -> str:
         if not job:
             return "off"
         launcher, port = job
+        # launchd can briefly list a job without a pid between launches.
+        # Never start a stopped job ourselves.
+        if not launcher:
+            return "unavailable" if time.time() * 1000 - since_ms < 30000 else "off"
+        if broker_pid == 0:
+            return "locked"
         pid, started = _identity(port)
-        if started >= since_ms:
+        parents = passbook_lineage.table()
+        if broker_pid and parents.get(pid) == broker_pid:
             return "current"
-        if not passbook_lineage.inside(pid, launcher, passbook_lineage.table()):
+        if not passbook_lineage.inside(pid, launcher, parents):
             return "unverified"
+        # The app writes the timestamp AFTER restoring the vault. A collector
+        # launched during restart may be healthy but have no PassBook grant.
+        # Never loop on a launch that already tried with the vault open.
+        if started >= since_ms:
+            return "standalone" if broker_pid else "current"
         with reserve(port) as ready:
             if not ready or _job() != job or _identity(port) != (pid, started):
                 return "busy"
@@ -124,8 +136,13 @@ def refresh(since_ms: int) -> str:
         for _ in range(20):
             time.sleep(0.5)
             with contextlib.suppress(*_ERRORS):
-                if _identity(port)[1] >= since_ms:
-                    return "refreshed"
+                new_pid, new_start = _identity(port)
+                if new_start >= since_ms and new_start > started:
+                    if not broker_pid or passbook_lineage.table().get(new_pid) == broker_pid:
+                        return "refreshed"
+                    replacement = _job()
+                    if replacement and passbook_lineage.inside(new_pid, replacement[0], passbook_lineage.table()):
+                        return "standalone"
     except _ERRORS:
         pass
     return "unavailable"

@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.92] — 2026-12-21
+
 ### The open window shows every waiting request
 
 A request opened on its own card only when a notification had gone out while the window was in the background and the window then came forward. One that arrived with the window already in front changed nothing except a number in the sidebar. So did one that found the cursor in the search box: its single attempt to open was spent and never made again. On 2026-12-20 an agent paired at 18:48:32 UTC sent its first request eighteen seconds later, and it ran out behind the sheet that said the agent was connected.

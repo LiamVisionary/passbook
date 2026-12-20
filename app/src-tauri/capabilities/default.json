@@ -12,6 +12,7 @@
     "dialog:allow-open",
     "allow-state",
     "allow-request-queue",
+    "allow-request-attention",
     "allow-sync-live",
     "allow-set-mode",
     "allow-set-chat-answers",

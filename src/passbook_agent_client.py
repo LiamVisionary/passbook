@@ -269,9 +269,14 @@ def _collect(rid: str, wait_seconds: float, opener=None) -> dict[str, Any]:
             answer.pop("rid", None)
             return answer
         if time.monotonic() >= deadline:
+            # Which computer, because the card is on that one only and its owner may have several (2026-12-21: an
+            # agent said "approve it in PassBook on your Mac" to somebody sitting at a different Mac).
+            where = str(owner.get("ownerLabel") or "").strip()
             return {"ok": False, "state": "pending", "requestId": rid,
-                    "error": ("Still waiting for its owner to allow this in PassBook. Tell them, and check again "
-                              f"with credential_status (requestId {rid}).")}
+                    "error": ("Still waiting for its owner to allow this in PassBook"
+                              + (f" on {where}" if where else "") + ". The request shows on that computer only, "
+                              "and not for long: tell them which computer now, and check again with "
+                              f"credential_status (requestId {rid}).")}
         time.sleep(POLL)
 
 

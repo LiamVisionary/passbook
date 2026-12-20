@@ -540,8 +540,11 @@ async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<
       return answer;
     }
     if (Date.now() >= deadline) {
+      // Which computer, as passbook_agent_client._collect: the card is on that one only.
+      const where = String(owner.ownerLabel || "").trim();
       return { ok: false, state: "pending", requestId: rid,
-               error: `Still waiting for its owner to allow this in PassBook. Tell them, and check again with credential_status (requestId ${rid}).` };
+               error: `Still waiting for its owner to allow this in PassBook${where ? ` on ${where}` : ""}. The request shows on that computer only, `
+                 + `and not for long: tell them which computer now, and check again with credential_status (requestId ${rid}).` };
     }
     await sleep(timing.pollMs);
   }

@@ -22,6 +22,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
   // Why the request ended, when PassBook ended it itself (something that never read the message joined).
   let why = "";
   let poll = null, clock = null, checking = false, drawn = "";
+  let failed = 0, pollError = false;
 
   function fresh() { return { groups: new Set(), projects: new Set(), umbrellas: new Set(), keys: new Set() }; }
   const said = (caught) => String(caught?.message ?? caught).replace(/^Error:\s*/, "");
@@ -210,6 +211,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     stopPolling();
     step = "what"; busy = ""; error = ""; keysMode = "all"; tab = "groups"; search = ""; picked = fresh();
     invite = null; status = null; number = 0; usePassword = false; paired = null; copied = false; drawn = ""; why = "";
+    failed = 0; pollError = false;
   }
   function close() {
     reset(); open = false;
@@ -241,13 +243,30 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     finally { busy = ""; paint(true); }
   }
 
+  // Three checks in a row that could not reach the pairing are said, with the reason, instead of a screen that
+  // waits on nothing: every failure here used to be swallowed, so a relay or a command line that kept failing
+  // looked exactly like an agent that had not connected yet. It keeps trying, and the line goes when one works.
+  function stalled(message) {
+    failed += 1;
+    if (failed < 3 || pollError || busy || !open) return;
+    pollError = true;
+    error = `PassBook can't check this pairing right now, and keeps trying. ${message || ""}`.trim();
+    paint(true);
+  }
+  function reached() {
+    failed = 0;
+    if (!pollError) return;
+    pollError = false; error = ""; paint(true);
+  }
+
   async function check() {
     if (!invite || checking || step === "confirm" || busy) return;
     checking = true;
     try {
       const now = await invoke("agent_invite_status", { inviteId: invite.inviteId });
       if (!invite || step === "confirm") return;
-      if (!now || now.ok === false) return;
+      if (!now || now.ok === false) { stalled(now?.error); return; }
+      reached();
       status = now;
       const was = step;
       if (now.status === "matching" && (step === "prompt" || step === "wait")) {
@@ -260,7 +279,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
         step = "expired"; open = true; stopPolling(); invite = null;
       }
       if (step !== was) { paint(true); repaint(); }
-    } catch { /* the relay or the CLI hiccuped; the next tick asks again */ }
+    } catch (caught) { stalled(said(caught)); /* the next tick asks again */ }
     finally { checking = false; }
   }
 
@@ -486,6 +505,8 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     /** A message is still out: the buttons that open this sheet say so, and pressing one brings it back. */
     waiting: () => Boolean(invite && !open && ["prompt", "wait", "match"].includes(step)),
     resume: () => { if (invite) { open = true; paint(true); } else void start(); },
+    /** Showing only that an agent was paired: nothing here is lost if a request opens over it. */
+    settled: () => open && step === "done",
     listHtml,
     wireList,
     reloadList: () => void loadList(),

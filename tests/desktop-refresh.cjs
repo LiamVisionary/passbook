@@ -24,6 +24,7 @@ async function check() {
       const card = { fingerprint: "test", code: "sample", words: ["sun", "sea", "snow", "river"] };
       state.broker.sync = { listening: true, trusted: [], devices: { laptop: card } };
       window.notices = [];
+      window.attention = [];
       window.pairs = 0;
       window.serviceActions = [];
       window.updates = [];
@@ -78,6 +79,9 @@ async function check() {
               plaintext: ["TEST_KEY_1", "TEST_KEY_2"], readable_settings: ["TEST_KEY_1"],
               readable_rules: { TEST_KEY_1: "TEST_KEY_1" }, sealed: ["TEST_KEY_0"] };
             case "oauth_state": return [];
+            case "request_attention": window.attention.push(args); return null;
+            case "agent_invite": return { ok: true, inviteId: "invite", message: "Pair with PassBook", expiresIn: 600 };
+            case "agent_invite_status": return { ok: true, status: "answered", agent: { name: "Test agent" } };
             default: return null;
           }
         } },
@@ -209,6 +213,142 @@ async function check() {
       { name: "TEST_KEY_0", workspace: "main", profile: "test" });
     await page.evaluate(() => { window.foreground = false; window.idleCheck(); });
     assert.equal(await page.evaluate(() => window.updates.length), 1);
+    // A waiting request is opened by the window itself, wherever it finds the window. It used to open only
+    // after a banner went out with the window in the background (Liam, 2026-12-21: "I opened up the passbook
+    // app. There was no notification.").
+    const asks = id => ({ id, app: "codex", kind: "read", keys: ["TEST_KEY_1"],
+      asked: new Date().toISOString(), reason: "Check a test" });
+    const arrives = (...ids) => page.evaluate(async requests => {
+      window.fixture.broker.pending = requests; await window.pollQueue(); await window.pollQueue();
+    }, ids.map(asks));
+    const bar = () => page.evaluate(() => { const b = document.getElementById("waitbar"); return b.hidden ? "" : b.textContent; });
+    const cardShown = () => page.locator("#req [data-rok]").isVisible();
+    const answered = async () => { await arrives(); await page.locator("#req").waitFor({ state: "hidden" }); };
+    await answered();
+    // In front, on another page, nothing in the way: it opens.
+    await page.click("[data-page=keys]");
+    await page.evaluate(() => { window.foreground = true; });
+    await arrives("in-front");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    assert.equal(await bar(), "");
+    // Closed unanswered: it is not opened again, and a bar over the window says it is still waiting.
+    await page.keyboard.press("Escape");
+    await page.locator("#req").waitFor({ state: "hidden" });
+    await arrives("in-front");
+    assert.equal(await cardShown(), false);
+    assert.match(await bar(), /asking to use TEST_KEY_1\s*Show/);
+    await page.click("#waitbar");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    await answered();
+    assert.equal(await bar(), "");
+    // The cursor in the search box is not somebody typing a value.
+    await page.click("[data-page=keys]");
+    await page.locator("main input.search").focus();
+    await arrives("searching");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    await answered();
+    // A half-typed value is left alone: the bar says so at once, opens the card over it when pressed, and
+    // the next request opens by itself once the value is done with.
+    await page.click("[data-page=keys]");
+    await page.click("[data-addopen]");
+    await page.fill("#k", "HALF");
+    await page.fill("#v", "typed");
+    await arrives("typing");
+    assert.equal(await cardShown(), false);
+    assert.match(await bar(), /asking to use TEST_KEY_1\s*Show/);
+    await page.click("#waitbar");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    assert.equal(await page.inputValue("#v"), "typed");
+    await page.keyboard.press("Escape");
+    await page.locator("#req").waitFor({ state: "hidden" });
+    await page.click("[data-addopen]");
+    await arrives("typing", "after");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    assert.match(await page.locator("#req .rcount").textContent(), /Request 2 of 2/);
+    await answered();
+    // An agent paired a moment ago sends its first request while the sheet still says it is connected
+    // (2026-12-20 18:48 UTC: paired at :32, asked at :50, and the request ran out behind that sheet).
+    await page.click("[data-page=keys]");
+    await page.click("[data-add-agent]");
+    await page.click("[data-ag-continue]");
+    await page.getByText("is connected").waitFor({ timeout: 6000 });
+    await arrives("first-ask");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    assert.equal(await page.evaluate(() => {
+      const box = document.querySelector("#req [data-rok]").getBoundingClientRect();
+      return Boolean(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("#req"));
+    }), true);
+    await answered();
+    await page.click("[data-ag-done]");
+    // Any other sheet is left as it is, with the bar over it; pressing the bar opens the card over the sheet.
+    await page.click("[data-add-agent]");
+    await arrives("over-sheet");
+    assert.equal(await cardShown(), false);
+    assert.match(await bar(), /asking to use TEST_KEY_1\s*Show/);
+    await page.click("#waitbar");
+    await page.waitForSelector("#req [data-rok]", { timeout: 4000 });
+    assert.equal(await page.evaluate(() => {
+      const box = document.querySelector("#req [data-rok]").getBoundingClientRect();
+      return Boolean(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("#req"));
+    }), true);
+    await answered();
+    assert.equal(await page.locator("#ask").isVisible(), true);
+    await page.click("[data-ag-close]");
+    // Arriving with the window in the background, it is already open when the window is next looked at.
+    await page.click("[data-page=keys]");
+    await page.evaluate(() => { window.foreground = false; });
+    await arrives("background");
+    assert.equal(await cardShown(), true);
+    await page.evaluate(() => { window.foreground = true; });
+    await answered();
+
+    // A request nobody has looked at is shown by PassBook itself, because macOS may mute the banner:
+    // attention at once, the window put forward if it stays unseen, and everything undone afterwards.
+    const waitingRequest = id => ({ id, app: "codex", kind: "read", keys: ["TEST_KEY_1"],
+      asked: new Date().toISOString(), reason: "Check a test" });
+    const attention = () => page.evaluate(() => window.attention.splice(0));
+    await page.evaluate(async () => { window.fixture.broker.pending = []; await window.pollQueue(); });
+    await attention();
+    await page.evaluate(async request => {
+      window.foreground = false;
+      window.fixture.broker.pending = [request];
+      await window.pollQueue();
+      await window.pollQueue();
+    }, waitingRequest("b"));
+    assert.deepEqual(await attention(), [{ waiting: 1, unseen: 1, forward: false }]);
+    await page.evaluate(async () => {
+      window.realNow = Date.now;
+      Date.now = () => window.realNow() + 13000;
+      await window.pollQueue();
+    });
+    assert.deepEqual(await attention(), [{ waiting: 1, unseen: 1, forward: true }]);
+    // A hidden app's page still claims the focus. That is not its owner looking.
+    await page.evaluate(async () => {
+      window.foreground = true;
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => window.shownState || "visible" });
+      window.shownState = "hidden";
+      await window.pollQueue();
+      window.shownState = "visible";
+      window.foreground = false;
+    });
+    assert.deepEqual(await attention(), []);
+    // Its owner looks at the window, then goes back to their work: that request is not asked about again.
+    await page.evaluate(async () => { window.foreground = true; await window.pollQueue(); });
+    assert.deepEqual(await attention(), [{ waiting: 1, unseen: 0, forward: false }]);
+    await page.evaluate(async () => { window.foreground = false; await window.pollQueue(); });
+    assert.deepEqual(await attention(), []);
+    // A second request that arrives while the first still waits is asked about by itself.
+    await page.evaluate(async request => {
+      window.fixture.broker.pending = [...window.fixture.broker.pending, request];
+      await window.pollQueue();
+    }, waitingRequest("c"));
+    assert.deepEqual(await attention(), [{ waiting: 2, unseen: 1, forward: false }]);
+    await page.evaluate(async () => {
+      window.fixture.broker.pending = [];
+      await window.pollQueue();
+      Date.now = window.realNow;
+    });
+    assert.deepEqual(await attention(), [{ waiting: 0, unseen: 0, forward: false }]);
     // Recovery is independent of both the initial state fetch and GitHub.
     await page.evaluate(() => sessionStorage.setItem("failed-boot", "1"));
     await page.reload();

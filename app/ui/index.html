@@ -1179,6 +1179,20 @@
     transition: opacity .38s ease, background-color .38s ease;
   }
   #req[hidden] { display: none; }
+  /* Opened from the waiting bar while a sheet is up: over that sheet (z 120), which stays as it was underneath. */
+  #req.over { z-index: 125; }
+  /* A request is waiting and its card is not on the screen. Over every sheet, so it is never out of sight. */
+  #waitbar {
+    all: unset; box-sizing: border-box; position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    z-index: 130; max-width: min(560px, calc(100% - 32px)); display: flex; gap: 10px; align-items: center;
+    padding: 9px 12px 9px 14px; border-radius: 999px; cursor: pointer; font: 600 12.5px inherit;
+    background: var(--accent); color: var(--accent-ink); box-shadow: 0 10px 30px rgba(0, 0, 0, .28);
+  }
+  #waitbar[hidden] { display: none; }
+  #waitbar:disabled { cursor: default; }
+  #waitbar .wsay { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #waitbar .wgo { flex: none; padding: 3px 10px; border-radius: 999px; background: color-mix(in srgb, var(--accent-ink) 18%, transparent); }
+  #waitbar:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
   #req .rcard {
     width: min(500px, 100%); background: var(--card); border: 1px solid var(--line);
     border-radius: 16px; padding: 24px 26px 20px; display: grid; gap: 16px;
@@ -1777,6 +1791,7 @@
 <div id="req" hidden data-tauri-drag-region></div>
 <div id="gate" hidden data-tauri-drag-region></div>
 <div id="ask" hidden data-tauri-drag-region></div>
+<button id="waitbar" hidden></button>
 <div id="drop" hidden></div>
 
 <script src="/authorize.js"></script>
@@ -1793,6 +1808,7 @@
   const gate = document.getElementById("gate");
   const reqLayer = document.getElementById("req");
   const ask = document.getElementById("ask");
+  const waitBar = document.getElementById("waitbar");
   const drop = document.getElementById("drop");
   const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 
@@ -2392,13 +2408,79 @@ Use the copy button to put it on the clipboard."
 
   function openFocusedRequest(id, span = "") {
     focusReq = { id, span, busy: false, error: "", fresh: true };
+    for (const each of state?.broker?.pending || []) presented.add(each.id);
     reqLayer.classList.remove("leaving");
+    reqLayer.classList.toggle("over", !ask.hidden);
     paintFocusedRequest();
+    paintWaitBar();
   }
+
+  /** Every waiting request is put in front of its owner by the window itself, whether or not a banner was
+   *  seen, clicked or ever shown.
+   *
+   *  Liam, 2026-12-21: "it wasn't just the banner. I opened up the passbook app. There was no notification."
+   *  A request opened in focus only when a banner had gone out while the window was in the background and the
+   *  window then came forward. One that arrived with the window already in front (the first request of an
+   *  agent paired a moment ago, with the pairing sheet still up) changed nothing but a digit in the sidebar,
+   *  and so did one whose single attempt to open met a cursor in the search box: the attempt was spent and
+   *  never made again. Both reproduced in tests/desktop-refresh.cjs.
+   *
+   *  So it is asked on every read of the queue: a request that has not been on the screen opens as soon as
+   *  opening it costs nothing. While something is in the way (a half-typed value, a sheet, the sign-in screen)
+   *  a bar over everything says who is asking and opens the card when pressed, and the card opens by itself
+   *  when the way clears. A card that was closed unanswered is not opened again; the bar stays for it. */
+  const presented = new Set();
+
+  function waitingBlocked() {
+    const el = document.activeElement;
+    return Boolean(focusReq.id || settling || busy || !gate.hidden
+      || (!ask.hidden && !addAgent.settled())
+      || (typing(el) && !el.classList.contains("search"))
+      || main.querySelector(".addrow, .valedit"));
+  }
+
+  function presentWaiting() {
+    const pending = state?.broker?.pending || [];
+    const live = new Set(pending.map((p) => p.id));
+    for (const id of [...presented]) if (!live.has(id)) presented.delete(id);
+    const owed = pending.find((p) => !presented.has(p.id));
+    if (owed && !waitingBlocked()) {
+      unseenAnnounced = 0;
+      if (ask.hidden) { page = "requests"; notice = ""; paint(); }
+      openFocusedRequest(owed.id, owed.touch_id || "");
+    }
+    paintWaitBar();
+  }
+
+  function paintWaitBar() {
+    const pending = state?.broker?.pending || [];
+    const first = pending.find((p) => !presented.has(p.id)) || pending[0];
+    if (!first || focusReq.id) { waitBar.hidden = true; return; }
+    const who = askerOf(first) || "A program";
+    const names = first.keys || [];
+    const what = names.length === 1 ? names[0] : `${names.length} keys`;
+    const say = pending.length > 1 ? `${pending.length} requests are waiting` : `${who} is asking to use ${what}`;
+    const locked = !gate.hidden;
+    const drawn = `${say}|${locked}`;
+    waitBar.hidden = false;
+    if (waitBar.dataset.drawn === drawn) return;
+    waitBar.dataset.drawn = drawn;
+    waitBar.disabled = locked;
+    waitBar.innerHTML = `<span class="wsay">${esc(say)}</span><span class="wgo">${locked ? "Sign in to answer" : "Show"}</span>`;
+  }
+  waitBar.onclick = () => {
+    const pending = state?.broker?.pending || [];
+    const target = pending.find((p) => !presented.has(p.id)) || pending[0];
+    if (!target || focusReq.id || !gate.hidden) return;
+    // Over whatever is open, which is left as it is: the page changes only when nothing would be lost by it.
+    if (ask.hidden && !main.querySelector(".addrow, .valedit")) { page = "requests"; notice = ""; paint(); }
+    openFocusedRequest(target.id, target.touch_id || "");
+  };
 
   function closeFocusedRequest(animate) {
     if (!focusReq.id) return;
     focusReq.id = "";
+    paintWaitBar();
     if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
       reqLayer.hidden = true; reqLayer.innerHTML = ""; return;
     }
@@ -2521,9 +2603,40 @@ Use the copy button to put it on the clipboard."
     if (event.key === "Escape" && focusReq.id && !focusReq.busy) closeFocusedRequest(true);
   });
 
+  /** A waiting request, shown by PassBook itself (attention.rs), because the banner below may never appear.
+   *  macOS takes a notification and shows nothing while the display is shared or captured, while a Focus is
+   *  on, or with notifications off, and none of that can be read from here. 2026-12-21: five hours of banners
+   *  muted on two Macs, and every request made in them expired unanswered with its owner at the keyboard.
+   *
+   *  A request counts as unseen until this window has had the focus while it waited. Unseen ones make the
+   *  Dock icon bounce at once; one still unseen after FORWARD_AFTER_MS has the window put in front, without
+   *  taking the keyboard. Said again only when something changed, so a quiet queue costs nothing. */
+  const FORWARD_AFTER_MS = 12000;
+  const waitingSince = new Map();
+  const seenWaiting = new Set();
+  let attentionSaid = "";
+  function drawAttention(pending) {
+    const now = Date.now();
+    const live = new Set((pending || []).map((p) => p.id));
+    for (const id of [...waitingSince.keys()]) if (!live.has(id)) { waitingSince.delete(id); seenWaiting.delete(id); }
+    for (const id of live) if (!waitingSince.has(id)) waitingSince.set(id, now);
+    // Focus alone is not "looked at": a hidden app's page keeps answering true to hasFocus() (measured in
+    // WKWebView 2026-12-21), so it must also be on the screen.
+    const looking = typeof document !== "undefined" && document.hasFocus() && document.visibilityState === "visible";
+    if (looking) for (const id of live) seenWaiting.add(id);
+    const unseen = [...live].filter((id) => !seenWaiting.has(id));
+    const forward = unseen.some((id) => now - waitingSince.get(id) >= FORWARD_AFTER_MS);
+    const say = `${live.size}:${unseen.length}:${forward}`;
+    if (say === attentionSaid) return;
+    attentionSaid = say;
+    Promise.resolve(invoke("request_attention", { waiting: live.size, unseen: unseen.length, forward }))
+      .catch(() => { attentionSaid = ""; });
+  }
+
   function announce(pending) {
     const live = new Set((pending || []).map((p) => p.id));
     for (const id of [...announced]) if (!live.has(id)) announced.delete(id);
+    drawAttention(pending);
     if (!canNotify) return;
     const api = window.__TAURI__?.notification;
     for (const request of pending || []) {
@@ -10164,7 +10277,7 @@ Use the copy button to put it on the clipboard."
       if (!Array.isArray(pending) || settling || focusReq.busy) return;
       queueError = false;
       announce(pending);
-      if (!previous && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) return;
+      if (!previous && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) { presentWaiting(); return; }
       state.broker = { ...state.broker, pending, running: true };
       queueVersion++;
     } catch { queueError = true; if (previous) return; }
@@ -10172,6 +10285,7 @@ Use the copy button to put it on the clipboard."
     const badge = nav.querySelector(".inbox .navcount");
     if (badge) badge.textContent = queueError ? "!" : (state.broker.pending.length || "");
     if (focusReq.id && !focusReq.done && !queueError && !state.broker.pending.some((r) => r.id === focusReq.id)) closeFocusedRequest(false);
+    if (!queueError) presentWaiting();
     if (interacting()) { lastSeen = ""; return; }
     if (focusReq.id) paintFocusedRequest();
     if (["access", "requests", "attention"].includes(page)) paint();

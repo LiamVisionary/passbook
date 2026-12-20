@@ -1553,7 +1553,14 @@ one that hides it and also leaves its ancestry (a job handed to `launchd` or
 `cron`) can still answer. And a key that is not encrypted can be read from the
 file without asking anyone: `passbook secure` closes that.
 
-**Make sure the question reaches you.** A request arrives as a notification, and
+**Make sure the question reaches you.** An open PassBook window puts a waiting
+request on its own card, or under a bar at the top while you are typing a value.
+A request also makes the Dock icon bounce and
+show the number waiting, and one still unseen after twelve seconds puts the PassBook
+window in front of your other apps without taking the keyboard. That does not depend
+on macOS, which shows no banner while the display is shared, mirrored or recorded
+(System Settings, Notifications, "Allow notifications when mirroring or sharing the
+display" changes that). A request also arrives as a notification, and
 a Focus mode that does not let PassBook through hides it in Notification Center.
 PassBook reads your Focus settings and says which modes would: right after you
 sign in, when one would, and always under Settings, Permissions. Its buttons open

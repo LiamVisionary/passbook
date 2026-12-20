@@ -1330,10 +1330,12 @@ def test_scan_banners_explain_the_request_before_a_long_key_list():
                  "keys": [f"SAMPLE_KEY_{i}" for i in range(n)]} for n in (3, 15)]
     requests.append({"id": "other", "kind": "read", "asker": "Claude Code (not verified)",
                      "reason": access.SCAN_PURPOSE, "keys": ["ANOTHER_KEY"]})
-    ui = _window_source("announce", "askerOf", "plainReason", "splitReason")
+    ui = _window_source("announce", "drawAttention", "askerOf", "plainReason", "splitReason")
     banners = _run_in_node(ui + """
         const sent = [], announced = new Set(), canNotify = true;
-        let unseenAnnounced = 0, lastAnnounced = "";
+        let unseenAnnounced = 0, lastAnnounced = "", attentionSaid = "";
+        const FORWARD_AFTER_MS = 12000, waitingSince = new Map(), seenWaiting = new Set();
+        const invoke = async () => null;
         const window = {__TAURI__: {notification: {sendNotification: n => sent.push(n.body)}}};
         announce(%s);
         console.log(JSON.stringify(sent));

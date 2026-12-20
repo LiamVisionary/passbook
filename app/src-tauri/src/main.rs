@@ -950,6 +950,14 @@ fn request_queue() -> Result<Value, String> {
     run_json(&["approve", "--json", "--with-sync"])
 }
 
+/// `waiting` requests are in the queue and `unseen` of them have not been looked at: say so in a way macOS
+/// does not mute (attention.rs). `forward` is the page saying one has gone unseen long enough to put the
+/// window in front.
+#[tauri::command(async)]
+fn request_attention(app: tauri::AppHandle, waiting: u32, unseen: u32, forward: bool) {
+    attention::set(&app, waiting, unseen, forward);
+}
+
 #[tauri::command(async)]
 fn state() -> Result<Value, String> {
     run_json(&["state"])
@@ -4402,6 +4410,7 @@ exit 1
 /// the store is read over IPC by the process that needs it, never over this.
 mod answer;
 mod ask;
+mod attention;
 mod authorize;
 mod keychain;
 mod signin;
@@ -5405,7 +5414,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            state, request_queue, sync_live, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
+            state, request_queue, request_attention, sync_live, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
             forget_reveal, copy_key, capture_protection,
             key_history, vault_state, vault_signin, vault_signout, vault_create_profile,
             vault_use_profile, vault_seal, vault_unseal, vault_secure, set_key_group, set_key_audience, set_key_scope, set_keys_scope, remove_keys,

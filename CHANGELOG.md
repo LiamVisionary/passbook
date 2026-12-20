@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### The open window shows every waiting request
+
+A request opened on its own card only when a notification had gone out while the window was in the background and the window then came forward. One that arrived with the window already in front changed nothing except a number in the sidebar. So did one that found the cursor in the search box: its single attempt to open was spent and never made again. On 2026-12-20 an agent paired at 18:48:32 UTC sent its first request eighteen seconds later, and it ran out behind the sheet that said the agent was connected.
+
+The window now asks on every read of the queue. A request that has not been on the screen opens as soon as nothing would be lost by it, including over the sheet that says an agent is connected. While a half-typed value, another sheet or the sign-in screen is in the way, a bar over everything says who is asking; pressing it opens the card over what is there, and the card opens by itself when the way clears. A card closed without an answer is not opened again, and the bar stays for it.
+
+### A waiting request no longer depends on a macOS banner
+
+PassBook told its owner about a new request with a macOS notification and nothing else. macOS shows no banner and plays no sound while the display is shared, mirrored or being captured, while a Focus is on, or with notifications off, and PassBook cannot read any of those. On 2026-12-21, with an agent capturing the screen, every banner on two Macs was muted for five hours and every request made in that time expired unanswered with its owner at the keyboard.
+
+A request nobody has looked at now makes the Dock icon bounce and carry the number waiting. If it is still unseen after twelve seconds, the PassBook window is put in front of other apps without being made active, so the keyboard stays where it was. When the request is answered or expires, a window that was hidden or minimised and never touched goes back to that. On Windows and Linux the taskbar button asks for attention.
+
+A paired agent told to wait is now told which computer the request is on. The pairing screen says when its checks keep failing instead of waiting silently.
+
 ## [1.10.91] — 2026-12-20
 
 ### Reconnect the Mac collector after Restart service

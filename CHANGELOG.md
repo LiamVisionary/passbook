@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.93] — 2026-12-21
+
 ### A paired agent always gets an answer, however long it is
 
 On 2026-12-21 an agent paired with a PassBook of 668 keys asked for their names and never heard back. PassBook's relay carries at most 64 KB at a time, which is about 36 KB of answer. PassBook sent more, the relay refused it, and PassBook counted that as delivered. The agent then told its owner to allow a request that was never on the screen. API responses over that size were lost the same way.

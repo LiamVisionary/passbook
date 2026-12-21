@@ -23,7 +23,7 @@ If `pair` says the code expired or was used, ask the user for a new message.
 ## Calling an API
 
 - `list_credentials` gives the names (and the user's notes) of the keys you may use. Read a key's note first
-  and follow it.
+  and follow it. When there are many keys the notes are left out: call it again with `search` (part of a name).
 - `credential_use` with `url` (full https address), `method`, `headers` holding the key as a placeholder, an
   optional JSON `body`, and a short `reason` the user will see. Examples:
   - OpenAI: `{"Authorization": "Bearer {{OPENAI_API_KEY}}"}`

@@ -594,8 +594,10 @@ export const TOOLS = [
       "Whether the user allowed the pairing in PassBook yet. Waits up to wait_seconds (default 60)."),
     inputSchema: { type: "object", properties: { wait_seconds: { type: "number" } } } },
   { name: "list_credentials", description: (
-      "Names and notes of the keys you may use. Never values. Read a key's note before using it."),
-    inputSchema: { type: "object", properties: {} } },
+      "Names and notes of the keys you may use. Never values. Read a key's note before using it. A long list comes "
+      + "without its notes: search for part of a name to read them."),
+    inputSchema: { type: "object", properties: {
+      search: { type: "string", description: "Only keys whose name contains this." } } } },
   { name: "credential_use", description: (
       "Make one HTTPS request with the user's key filled in by PassBook. Put the key as {{KEY_NAME}} in an "
       + "authentication header, e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}. You get the response; "
@@ -651,7 +653,10 @@ async function tool(ctx: Context, name: string, args: Record<string, unknown>): 
     return pair(ctx, String(args.code || ""), String(args.name || state.client || ""));
   }
   if (name === "pair_status") return wait(ctx, waitArg(args.wait_seconds, 60));
-  if (name === "list_credentials") return send(ctx, { kind: "list" }, 60);
+  if (name === "list_credentials") {
+    const search = String(args.search || "").trim();
+    return send(ctx, { kind: "list", ...(search ? { search } : {}) }, 60);
+  }
   if (name === "credential_use") return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
   if (name === "credential_status") return collect(ctx, String(args.requestId || ""), waitArg(args.wait_seconds, 30));
   if (name === "unpair") return unpair(ctx);

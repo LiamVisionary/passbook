@@ -198,6 +198,13 @@ def test_the_connector_pairs_with_a_real_passbook_and_its_request_runs_as_passbo
     assert listed["ok"] and {row["name"] for row in listed["credentials"]} == {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
     assert "sk-owner-secret-1" not in json.dumps(listed) and "sk-ant-secret-2" not in json.dumps(listed)
 
+    thread, out = _in_thread(lambda: app.tool("list_credentials", search="openai"))
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not pa.collect(use=use, run_async=False):
+        time.sleep(0.05)
+    thread.join(40)
+    assert [row["name"] for row in out["answer"]["credentials"]] == ["OPENAI_API_KEY"]
+
 
 def test_a_wrong_number_ends_the_connectors_pairing(world):
     app, made, said = _paired(world)

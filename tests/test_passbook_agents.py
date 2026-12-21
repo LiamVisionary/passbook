@@ -507,6 +507,121 @@ def test_paired_names_survive_a_replaced_working_folder(world, monkeypatch):
     assert "sk-owner" not in str(answer)
 
 
+# 2026-12-21: an agent paired with a PassBook of 668 keys asked for their names and never heard back. The relay
+# refuses a box over MAX_BOX, PassBook took that refusal as delivered, and the agent was told to wait for a card
+# that never existed. The same went for any API answer over about 36,000 characters.
+
+
+def test_passbook_and_the_relay_agree_on_the_longest_box():
+    source = (REPO / "relay" / "src" / "agents.ts").read_text(encoding="utf-8")
+    assert int(re.search(r"const MAX_BOX = ([\d_]+);", source).group(1)) == pa.MAX_BOX
+
+
+def _rows(count, note="Use this one for the hosted service only. " * 3):
+    return [{"name": f"SERVICE_{index:04d}_PRODUCTION_API_KEY", "note": note, "group": "Services"}
+            for index in range(count)]
+
+
+LONG_ANSWERS = {
+    "names": {"ok": True, "credentials": _rows(668), "scope": "all"},
+    "more names than fit": {"ok": True, "credentials": _rows(5000), "scope": "all"},
+    "plain text": {"ok": True, "result": {"status": 200, "body": "a" * 250_000}},
+    "just over": {"ok": True, "result": {"status": 200, "body": "a" * 38_000}},
+    "quotes": {"ok": True, "result": {"status": 200, "body": '"\\' * 100_000}},
+    "not latin": {"ok": True, "result": {"status": 200, "body": "日本😀" * 60_000}},
+    "json": {"ok": True, "result": {"status": 200, "body": {"rows": ["x" * 50] * 4000}}},
+    "headers": {"ok": True, "result": {"status": 200, "headers": {"x": "y" * 90_000}, "body": "ok"}},
+    "an error": {"ok": False, "error": "e" * 90_000},
+}
+
+
+@pytest.mark.parametrize("answer", LONG_ANSWERS.values(), ids=LONG_ANSWERS.keys())
+def test_every_answer_fits_the_box_the_relay_carries(tmp_path, answer):
+    owner, agent = (passbook_link.identity(root=tmp_path / name) for name in ("owner", "agent"))
+    seal = pa.b64(agent["seal_public"])
+    box = pa.seal_answer(answer, me=owner, to_did=agent["did"], to_seal=seal, rid="r1")
+    assert len(box) <= pa.MAX_BOX
+    opened = pa.open_box(box, seal_private=agent["_seal_private"], my_seal=seal, from_did=owner["did"],
+                         to_did=agent["did"], rid="r1")
+    assert opened["kind"] == "result" and opened["rid"] == "r1"
+    if "credentials" in answer:
+        assert opened["total"] == len(answer["credentials"]) and opened["notesLeftOut"] is True and opened["say"]
+        if len(answer["credentials"]) == 668:
+            assert [row["name"] for row in opened["credentials"]] == [row["name"] for row in answer["credentials"]]
+    elif isinstance(answer.get("result"), dict):
+        # The status always arrives: told a call failed when it went through, an agent may make it twice.
+        assert opened["ok"] and opened["result"]["truncated"] is True and opened["result"]["status"] == 200
+        if "headers" in answer["result"]:
+            assert opened["result"]["body"] == "ok" and "headers" not in opened["result"]
+        else:  # as much as fits, not a token amount
+            assert len(box) > pa.MAX_BOX * 0.95
+    else:
+        assert opened["ok"] is False and opened["code"] == "too-long"
+
+
+def test_a_pairing_with_thousands_of_keys_still_connects(tmp_path):
+    owner, agent = (passbook_link.identity(root=tmp_path / name) for name in ("owner", "agent"))
+    seal, names = pa.b64(agent["seal_public"]), [row["name"] for row in _rows(5000)]
+    box = pa.seal_answer({"kind": "paired", "owner": owner["did"], "scope": "all", "keys": names}, me=owner,
+                         to_did=agent["did"], to_seal=seal, rid="r1")
+    opened = pa.open_box(box, seal_private=agent["_seal_private"], my_seal=seal, from_did=owner["did"],
+                         to_did=agent["did"], rid="r1")
+    assert len(box) <= pa.MAX_BOX and opened["kind"] == "paired" and opened["owner"] == owner["did"]
+    assert opened["scope"] == "all" and opened["keys"] == names[:len(opened["keys"])] and opened["keys"]
+
+
+def test_an_answer_that_fits_is_sent_as_it_is(tmp_path):
+    owner, agent = (passbook_link.identity(root=tmp_path / name) for name in ("owner", "agent"))
+    seal = pa.b64(agent["seal_public"])
+    for answer in ({"ok": True, "credentials": _rows(20), "scope": "all"},
+                   {"ok": True, "result": {"status": 200, "body": "a" * 30_000}}):
+        box = pa.seal_answer(answer, me=owner, to_did=agent["did"], to_seal=seal, rid="r1")
+        assert pa.open_box(box, seal_private=agent["_seal_private"], my_seal=seal, from_did=owner["did"],
+                           to_did=agent["did"], rid="r1") == {"kind": "result", "rid": "r1", **answer}
+
+
+def _answered(ask):
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.setdefault("answer", ask()), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not pa.collect(run_async=False):
+        time.sleep(0.05)
+    thread.join(10)
+    return result.get("answer") or {"ok": False, "error": "never answered"}
+
+
+def test_an_owner_with_hundreds_of_keys_can_have_them_listed_and_searched(world, monkeypatch):
+    import passbook_mcp
+    passbook.set_values({row["name"]: "sk-many" for row in _rows(668)}, overwrite=True)
+    monkeypatch.setattr(passbook_mcp, "_key_notes", lambda names: {name: "For the hosted service only. " * 5
+                                                                   for name in names})
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+
+    listed = _answered(client.keys)
+    assert listed["ok"], listed
+    assert len(listed["credentials"]) == listed["total"] == 670 and listed["notesLeftOut"] is True
+    assert "sk-many" not in str(listed)
+
+    found = _answered(lambda: client.keys("openai"))
+    assert [row["name"] for row in found["credentials"]] == ["OPENAI_API_KEY"]
+    assert found["credentials"][0]["note"].startswith("For the hosted service only.") and "notesLeftOut" not in found
+
+
+def test_a_long_api_answer_reaches_the_agent_cut_short_and_says_so(world):
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+    answer = _send_and_answer(
+        {"url": "https://api.openai.com/v1/files", "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"},
+         "reason": "a long answer"}, wait=3,
+        use=lambda *args, **kwargs: {"ok": True, "result": {"status": 200, "body": "b" * 200_000}})
+    assert answer["ok"], answer
+    assert answer["result"]["truncated"] is True and answer["result"]["body"].startswith("bbb")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Mac service restart with a running paired agent")
 def test_same_paired_client_lists_through_the_replacement_service(world):
     import passbook_broker as broker

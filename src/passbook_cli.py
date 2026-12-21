@@ -7616,7 +7616,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
         elif action == "status":
             answer = client.status(args.request_id, wait_seconds=args.wait_seconds)
         elif action == "keys":
-            answer = client.keys()
+            answer = client.keys(args.search)
         elif action == "unpair":
             answer = client.unpair()
         else:
@@ -11006,7 +11006,8 @@ def build_parser() -> argparse.ArgumentParser:
            (("--wait-seconds",), {"type": float, "default": 170}))
     _agent("status", "agent side: the answer to a request that was waiting", (("request_id",), {}),
            (("--wait-seconds",), {"type": float, "default": 30}))
-    _agent("keys", "agent side: names of the keys this agent may use")
+    _agent("keys", "agent side: names of the keys this agent may use",
+           (("search",), {"nargs": "?", "default": "", "help": "only keys whose name contains this"}))
     _agent("unpair", "agent side: end this agent's access")
     _agent("mcp", "agent side: the same as MCP tools over stdio")
 

@@ -10,7 +10,7 @@ protocol; this file is the other half of it.
     passbook agent wait               until its owner allows or declines
     passbook agent use                one HTTPS request, JSON on stdin; PassBook fills the key in
     passbook agent status <id>        the answer to a request that was still waiting
-    passbook agent keys               key names (and notes) this agent may use, never values
+    passbook agent keys [search]      key names (and notes) this agent may use, never values
     passbook agent unpair             end it from this side
     passbook agent mcp                the same as MCP tools over stdio, for the Claude plugin
 """
@@ -299,8 +299,8 @@ def use(request: Mapping[str, Any], *, wait_seconds: float = pa.DEFAULT_WAIT, op
     return _send(payload, wait_seconds, opener=opener)
 
 
-def keys(*, opener=None) -> dict[str, Any]:
-    return _send({"kind": "list"}, 60, opener=opener)
+def keys(search: str = "", *, opener=None) -> dict[str, Any]:
+    return _send({"kind": "list", **({"search": search.strip()} if search.strip() else {})}, 60, opener=opener)
 
 
 def status(request_id: str, *, wait_seconds: float = 30, opener=None) -> dict[str, Any]:
@@ -337,8 +337,10 @@ TOOLS = [
         "Whether the user allowed the pairing in PassBook yet. Waits up to wait_seconds (default 60)."),
      "inputSchema": {"type": "object", "properties": {"wait_seconds": {"type": "number"}}}},
     {"name": "list_credentials", "description": (
-        "Names and notes of the keys you may use. Never values. Read a key's note before using it."),
-     "inputSchema": {"type": "object", "properties": {}}},
+        "Names and notes of the keys you may use. Never values. Read a key's note before using it. A long list comes "
+        "without its notes: search for part of a name to read them."),
+     "inputSchema": {"type": "object", "properties": {
+         "search": {"type": "string", "description": "Only keys whose name contains this."}}}},
     {"name": "credential_use", "description": (
         "Make one HTTPS request with the user's key filled in by PassBook. Put the key as {{KEY_NAME}} in an "
         "authentication header, e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}. You get the response; "
@@ -389,7 +391,7 @@ def _tool(name: str, arguments: Mapping[str, Any], state: Mapping[str, Any]) -> 
     if name == "pair_status":
         return wait(float(arguments.get("wait_seconds") or 60))
     if name == "list_credentials":
-        return keys()
+        return keys(str(arguments.get("search") or ""))
     if name == "credential_use":
         return use(arguments, wait_seconds=float(arguments.get("wait_seconds") or pa.DEFAULT_WAIT))
     if name == "credential_status":

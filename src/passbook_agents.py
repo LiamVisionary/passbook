@@ -65,7 +65,9 @@ BOX_PREFIX = "pbbox1."
 STATE_FILENAME = "passbook-agents.json"
 PAIRED_PREFIX = "paired "
 REQUEST_SKEW_SECONDS = 600
-MAX_ANSWER_BODY = 40_000
+# The longest box the relay carries: relay/src/agents.ts MAX_BOX, and a test holds the two together. Sealing encodes
+# twice, so about 36,000 bytes of answer fill one.
+MAX_BOX = 65_536
 DEFAULT_WAIT = 170
 RECENT_SEEN = 500
 
@@ -225,6 +227,56 @@ def open_box(box: str, *, seal_private, my_seal: str, from_did: str, to_did: str
     if not isinstance(body, dict):
         raise AgentError("That message could not be read.", "bad-box")
     return body
+
+
+def _most(count: int, fits: Callable[[int], bool]) -> int:
+    """The largest n up to `count` that `fits`, or 0."""
+    low, high = 0, count
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle - 1)
+    return low
+
+
+def fit_answer(answer: Mapping[str, Any], fits: Callable[[Mapping[str, Any]], bool]) -> dict[str, Any]:
+    """The fullest version of `answer` that `fits`, saying what was left out. Key names lose their notes before any
+    name is dropped, and a response loses the end of its body, then its headers, but never its status: an agent that
+    is told a call failed when it went through may make it twice. What still does not fit is an error it reads."""
+    if fits(answer):
+        return dict(answer)
+    result = answer.get("result")
+    if isinstance(answer.get("credentials"), list):
+        rows = [{"name": row.get("name")} for row in answer["credentials"]]
+        short = {**answer, "total": len(rows), "notesLeftOut": True,
+                 "say": ("The notes are left out because the whole list is too long to send. Search for part of a key's "
+                         "name to read its note, and before using it. If there are fewer names here than `total`, "
+                         "search finds the rest.")}
+        kept = _most(len(rows), lambda count: fits({**short, "credentials": rows[:count]}))
+        if kept:
+            return {**short, "credentials": rows[:kept]}
+    elif isinstance(answer.get("keys"), list):  # a pairing's names are a courtesy: the scope is kept by PassBook
+        names = answer["keys"]
+        return {**answer, "keys": names[:_most(len(names), lambda count: fits({**answer, "keys": names[:count]}))]}
+    elif isinstance(result, Mapping):
+        body = result.get("body")
+        text = body if isinstance(body, str) else "" if body is None else canonical(body)
+        for left_out in ((), ("headers",)):
+            kept = {name: value for name, value in result.items() if name not in left_out}
+            cut = lambda count: {**answer, "result": {**kept, "body": text[:count], "truncated": True}}  # noqa: B023, E731
+            if fits(cut(0)):
+                return cut(_most(len(text), lambda count: fits(cut(count))))  # noqa: B023
+    return {"ok": False, "code": "too-long",
+            "error": ("PassBook has an answer to this, but it is too long to send to you. If the request changes "
+                      "anything, it may have gone through: check before you send it again.")}
+
+
+def seal_answer(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str, rid: str) -> str:
+    """Seal PassBook's answer to an agent, in a box the relay carries. Every answer goes through here: the relay
+    refuses a longer box, and the agent would then wait for an answer that never comes."""
+    def seal(version: Mapping[str, Any]) -> str:
+        return seal_box({"kind": "result", "rid": rid, **version}, sign_private=me["_sign_private"],
+                        from_did=me["did"], to_did=to_did, to_seal=to_seal, rid=rid)
+    return seal(fit_answer(answer, lambda version: len(seal(version)) <= MAX_BOX))
 
 
 # ── talking to the relay ───────────────────────────────────────────────────
@@ -485,8 +537,7 @@ def approve(invite_id: str, number: int, *, root: Path | None = None, opener=Non
     names = _scope_names(record.get("keys", "all"), root)
     payload = {"kind": "paired", "owner": me["did"], "ownerLabel": record.get("label", "PassBook"),
                "scope": record.get("keys", "all"), "keys": names, "at": _stamp(_now())}
-    box = seal_box(payload, sign_private=me["_sign_private"], from_did=me["did"], to_did=record["agentDid"],
-                   to_seal=record["agentSeal"], rid=invite_id)
+    box = seal_answer(payload, me=me, to_did=record["agentDid"], to_seal=record["agentSeal"], rid=invite_id)
     status, answer = relay_call(record["relay"], "POST", f"/api/passbook/agent-invites/{invite_id}/answer",
                                 {"answer": box}, me, opener=opener)
     if status != 200 or not answer.get("ok"):
@@ -538,9 +589,9 @@ def paired_name(agent: Mapping[str, Any]) -> str:
     return access.agent_name(PAIRED_PREFIX + str(agent.get("name") or "agent"))
 
 
-def _list_answer(agent: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
+def _list_answer(agent: Mapping[str, Any], root: Path | None, search: str = "") -> dict[str, Any]:
     import passbook_mcp
-    entries = passbook_mcp._tool_list_credentials({}, {"root": root, "client": paired_name(agent)})
+    entries = passbook_mcp._tool_list_credentials({"search": search}, {"root": root, "client": paired_name(agent)})
     allowed = set(_scope_names(agent.get("keys", "all"), root))
     keep = []
     for entry in entries.get("credentials") or []:
@@ -611,22 +662,15 @@ def _authorize_here(operation: Mapping[str, Any], wait_seconds: float, *, vouche
 
 
 def _trim(answer: Mapping[str, Any]) -> dict[str, Any]:
-    """What goes back to the agent: the result, never PassBook's own bookkeeping, and not more than a box holds."""
-    out = {name: answer[name] for name in ("ok", "state", "error", "code", "result") if name in answer}
-    result = out.get("result")
-    if isinstance(result, Mapping):
-        body = result.get("body")
-        text = body if isinstance(body, str) else canonical(body) if body is not None else ""
-        if len(text) > MAX_ANSWER_BODY:
-            out["result"] = {**result, "body": text[:MAX_ANSWER_BODY], "truncated": True}
-    return out
+    """What goes back to the agent: the result, never PassBook's own bookkeeping. `seal_answer` makes it fit."""
+    return {name: answer[name] for name in ("ok", "state", "error", "code", "result") if name in answer}
 
 
 def answer_request(agent: Mapping[str, Any], payload: Mapping[str, Any], *, root: Path | None = None,
                    use: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     kind = payload.get("kind")
     if kind == "list":
-        return _list_answer(agent, root)
+        return _list_answer(agent, root, str(payload.get("search") or "")[:100])
     if kind == "use":
         return _use_answer(agent, payload, root, use=use)
     return {"ok": False, "error": "PassBook does not know that kind of request."}
@@ -734,8 +778,7 @@ def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, A
             result = answer_request(agent, payload, root=root, use=use)
         except Exception as error:  # noqa: BLE001 - the agent is told no, never left waiting on a crash
             result = failure_answer(error, agent, root)
-    sealed = seal_box({"kind": "result", "rid": rid, **result}, sign_private=me["_sign_private"], from_did=me["did"],
-                      to_did=agent["did"], to_seal=agent["seal"], rid=rid)
+    sealed = seal_answer(result, me=me, to_did=agent["did"], to_seal=agent["seal"], rid=rid)
     # A lost POST used to strand the agent forever: its request id is
     # already consumed. Retry only the same sealed answer, never the action.
     for delay in (0, .5, 1, 2, 4, 8):

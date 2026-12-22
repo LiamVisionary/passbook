@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.95] — 2026-12-22
+
 ### A long answer reaches a paired agent whole
 
 On 2026-12-22 an agent asked PostHog a question. PostHog put 34 KB of notes before the rows, PassBook cut the answer to the 36 KB its relay carried, and the agent got the notes without the rows. An answer now arrives with everything PassBook reads from a service, which is up to 256 KB.

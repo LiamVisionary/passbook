@@ -31,6 +31,10 @@ import { json, readSigned, DID_SHAPE, DID_IN_PATH, ID_SHAPE, b64, unb64, randomI
 const INVITE_TTL_MS = 15 * 60 * 1000;
 const MAX_OPEN_INVITES = 10;
 const MAX_BOX = 65_536;
+// The answer to an agent's request, and only that, may be longer: everything PassBook reads from a service, sealed. The
+// database keeps at most 2,000,000 bytes in a row, and this row also holds the request.
+const MAX_ANSWER = 1_500_000;
+const MAX_LONG_ANSWERS = 20;  // over MAX_BOX and not read yet, for one PassBook; the next is asked for shorter
 const MAX_PENDING = 50;
 const REQUEST_TTL_MS = 60 * 60 * 1000;
 const TAKEN_RETRY_MS = 120 * 1000;
@@ -39,7 +43,8 @@ const COMMIT_PREFIX = "passbook-agent-commit:v1\n";
 const B64_32 = /^[A-Za-z0-9_-]{43}$/;
 const BOX_SHAPE = /^pbbox1\.[A-Za-z0-9_-]{40,}$/;
 
-const isBox = (value: unknown): value is string => typeof value === "string" && value.length <= MAX_BOX && BOX_SHAPE.test(value);
+const isBox = (value: unknown, longest = MAX_BOX): value is string => typeof value === "string" && value.length <= longest && BOX_SHAPE.test(value);
+const ANSWER_PATH = /^\/api\/passbook\/agents\/[^/]+\/requests\/[^/]+\/answer\/*$/;
 const is32 = (value: unknown): value is string => typeof value === "string" && B64_32.test(value);
 
 /** base64url(SHA-256("passbook-agent-commit:v1\n" || nonce)), the commitment an agent joins with. */
@@ -64,7 +69,8 @@ const changes = (result: { meta?: { changes?: number } }) => Number(result.meta?
 const ended = () => json({ ok: false, ended: true, error: "PassBook ended this agent's access." }, 410);
 
 export async function handleAgentRoute(request: Request, database: D1Database, now = new Date()): Promise<Response | null> {
-  const read = await readSigned(request, ["/api/passbook/agent-invites", "/api/passbook/agents"], MAX_BOX + 4096, now);
+  const longest = ANSWER_PATH.test(new URL(request.url).pathname) ? MAX_ANSWER : MAX_BOX;
+  const read = await readSigned(request, ["/api/passbook/agent-invites", "/api/passbook/agents"], longest + 4096, now);
   if (!read || read instanceof Response) return read;
   const { signer, path, url, body, nowIso } = read;
   const notFound = json({ ok: false, error: "Not found." }, 404);
@@ -257,7 +263,13 @@ export async function handleAgentRoute(request: Request, database: D1Database, n
       const row = await database.prepare("SELECT * FROM passbook_agent_requests WHERE agent_did = ?1 AND id = ?2 LIMIT 1")
         .bind(agentDid, rid).first<RequestRow>();
       if (!row || row.owner_did !== signer) return unknown;
-      if (!isBox(body.answer)) return json({ ok: false, error: "That answer could not be read." }, 400);
+      if (!isBox(body.answer, MAX_ANSWER)) return json({ ok: false, error: "That answer could not be read." }, 400);
+      if (body.answer.length > MAX_BOX) {
+        const long = await database.prepare(
+          "SELECT COUNT(*) AS n FROM passbook_agent_requests WHERE owner_did = ?1 AND status = 'answered' AND LENGTH(answer) > ?2",
+        ).bind(signer, MAX_BOX).first<{ n: number }>();
+        if (Number(long?.n ?? 0) >= MAX_LONG_ANSWERS) return json({ ok: false, error: "Too many long answers are waiting to be read. Send a shorter one." }, 413);
+      }
       const moved = await database.prepare(
         "UPDATE passbook_agent_requests SET status = 'answered', answer = ?4, answered_at = ?5 WHERE agent_did = ?1 AND id = ?2 AND owner_did = ?3 AND status != 'answered'",
       ).bind(agentDid, rid, signer, body.answer, nowIso).run();

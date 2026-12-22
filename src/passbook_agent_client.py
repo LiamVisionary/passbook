@@ -239,7 +239,8 @@ def _post(kind_payload: Mapping[str, Any], owner: Mapping[str, Any], wait_second
           opener=None) -> tuple[str, int, dict[str, Any]]:
     """Seal one request to PassBook and leave it on the relay: (its id, the relay's status, the relay's answer)."""
     rid = pa.b64(os.urandom(16))
-    payload = {**kind_payload, "rid": rid, "at": _now(), "wait": int(min(wait_seconds, pa.DEFAULT_WAIT))}
+    payload = {**kind_payload, "rid": rid, "at": _now(), "wait": int(min(wait_seconds, pa.DEFAULT_WAIT)),
+               "room": pa.MAX_ANSWER}
     box = pa.seal_box(payload, sign_private=me["_sign_private"], from_did=me["did"], to_did=owner["owner"],
                       to_seal=owner["ownerSeal"], rid=rid)
     status, sent = pa.relay_call(owner["relay"], "POST", f"/api/passbook/agents/{me['did']}/requests?owner={owner['owner']}",

@@ -194,6 +194,43 @@ test("a linked agent's request is taken by its owner, answered, and read once", 
   assert.equal((await agent("GET", read)).status, 404, "an answer is read once");
 });
 
+test("an answer may be as long as PassBook makes one, a request may not, and unread long answers are limited", async () => {
+  const { as } = fixture();
+  const ownerM = machine(), agentM = machine();
+  const owner = as(ownerM), agent = as(agentM);
+  await linked(owner, agent);
+  const long = (length: number) => "pbbox1." + "A".repeat(length - 7);
+  const ask = async (box = long(100)) => {
+    const id = requestId();
+    const sent = await agent("POST", `/api/passbook/agents/${agentM.did}/requests?owner=${ownerM.did}`, { id, box });
+    return { id, status: sent.status };
+  };
+  const answer = (id: string, box: string) => owner("POST", `/api/passbook/agents/${agentM.did}/requests/${id}/answer`, { answer: box });
+  const read = (id: string) => agent("GET", `/api/passbook/agents/${agentM.did}/requests/${id}?owner=${ownerM.did}`);
+
+  assert.equal((await ask(long(65_536))).status, 200);
+  assert.equal((await ask(long(65_537))).status, 400);
+  assert.equal((await ask(long(80_000))).status, 413);
+
+  const first = await ask();
+  assert.equal((await answer(first.id, long(1_500_001))).status, 400);
+  assert.equal((await answer(first.id, long(1_600_000))).status, 413);
+  assert.equal((await answer(first.id, long(1_500_000))).status, 200);
+  assert.equal(((await read(first.id)).body.answer as string).length, 1_500_000);
+
+  const unread: string[] = [];
+  for (let n = 0; n < 20; n++) {
+    const { id } = await ask();
+    unread.push(id);
+    assert.equal((await answer(id, long(70_000))).status, 200);
+  }
+  const next = await ask();
+  assert.equal((await answer(next.id, long(70_000))).status, 413);
+  assert.equal((await answer(next.id, long(65_536))).status, 200);
+  await read(unread[0]);
+  assert.equal((await answer((await ask()).id, long(70_000))).status, 200);
+});
+
 test("requests older than an hour are dropped", async () => {
   const { as, later } = fixture();
   const ownerM = machine(), agentM = machine();

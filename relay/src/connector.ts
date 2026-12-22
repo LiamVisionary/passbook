@@ -28,6 +28,9 @@ const CODE_SHAPE = /^pba1\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{22})(?:\.([A-Za-z
 const DID_SHAPE = /^did:key:z[1-9A-HJ-NP-Za-km-z]{40,60}$/;
 const B64_32 = /^[A-Za-z0-9_-]{43}$/;
 const BOX_PREFIX = "pbbox1.";
+// The longest answer to ask PassBook for (passbook_agents._room), about 70,000 characters of a service's response: a
+// chat app puts all of it in the conversation, and may refuse a longer one whole.
+const ANSWER_ROOM = 130_000;
 const STATE_PREFIX = "pbcs1.";
 const DEFAULT_WAIT = 170;
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -512,7 +515,7 @@ const ENDED = {
 async function post(ctx: Context, state: State, link: Link, kindPayload: Record<string, unknown>, waitSeconds: number) {
   const { signKey } = await keysOf(ctx, state);
   const rid = b64(random(16));
-  const payload = { ...kindPayload, rid, at: stamp(ctx), wait: Math.trunc(Math.min(waitSeconds, DEFAULT_WAIT)) };
+  const payload = { ...kindPayload, rid, at: stamp(ctx), wait: Math.trunc(Math.min(waitSeconds, DEFAULT_WAIT)), room: ANSWER_ROOM };
   const box = await sealBox(payload, signKey, state.did, link.owner, link.ownerSeal, rid);
   const sent = await relayCall(ctx, state, "POST", `/api/passbook/agents/${state.did}/requests?owner=${link.owner}`, { id: rid, box });
   return { rid, sent };

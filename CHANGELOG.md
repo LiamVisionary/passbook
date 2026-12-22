@@ -4,6 +4,17 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A long answer reaches a paired agent whole
+
+On 2026-12-22 an agent asked PostHog a question. PostHog put 34 KB of notes before the rows, PassBook cut the answer to the 36 KB its relay carried, and the agent got the notes without the rows. An answer now arrives with everything PassBook reads from a service, which is up to 256 KB.
+
+- **An agent says how long an answer it can read.** One that does not, which is every agent before this version, gets about 110 KB: three times what it got.
+- **Chat apps get about 70 KB.** They put the whole answer in the conversation.
+- **A relay that is older, or a slow connection, still delivers an answer.** It is the short one, marked as cut, and the request does not run again.
+- **The list of keys stays short**, with search for the notes, because an agent reads all of it.
+
+This needs both the relay and PassBook to be updated. With only one of them, answers are as they were.
+
 ## [1.10.94] — 2026-12-22
 
 ### A paired agent's request never goes quiet

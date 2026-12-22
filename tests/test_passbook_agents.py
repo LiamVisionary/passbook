@@ -515,6 +515,7 @@ def test_paired_names_survive_a_replaced_working_folder(world, monkeypatch):
 def test_passbook_and_the_relay_agree_on_the_longest_box():
     source = (REPO / "relay" / "src" / "agents.ts").read_text(encoding="utf-8")
     assert int(re.search(r"const MAX_BOX = ([\d_]+);", source).group(1)) == pa.MAX_BOX
+    assert int(re.search(r"const MAX_ANSWER = ([\d_]+);", source).group(1)) == pa.MAX_ANSWER
 
 
 def _rows(count, note="Use this one for the hosted service only. " * 3):
@@ -610,16 +611,98 @@ def test_an_owner_with_hundreds_of_keys_can_have_them_listed_and_searched(world,
     assert found["credentials"][0]["note"].startswith("For the hosted service only.") and "notesLeftOut" not in found
 
 
-def test_a_long_api_answer_reaches_the_agent_cut_short_and_says_so(world):
-    made, said, _ = _paired(world)
-    pa.approve(made["inviteId"], said["number"])
-    client.wait(5)
-    answer = _send_and_answer(
-        {"url": "https://api.openai.com/v1/files", "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"},
-         "reason": "a long answer"}, wait=3,
-        use=lambda *args, **kwargs: {"ok": True, "result": {"status": 200, "body": "b" * 200_000}})
+# 2026-12-22: PostHog put 34 KB of notes before the rows, PassBook cut the answer to the 36 KB the relay carried, and
+# the agent got the notes without the rows.
+
+FILES = {"url": "https://api.openai.com/v1/files", "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"},
+         "reason": "a long answer"}
+NOTES_THEN_ROWS = '{"notes": "' + 'n"\\' * 11_000 + '", "rows": [' + '["\u65e5\u672c", 1234],' * 12_000 + '"last"]}'
+
+
+def _long(*_args, **_kwargs):
+    return {"ok": True, "result": {"status": 200, "body": NOTES_THEN_ROWS, "truncated": False}}
+
+
+def _answers_through(monkeypatch, change):
+    """Every answer PassBook posts goes through `change(box)`: None sends it, anything else is what comes back."""
+    real, sizes = pa.relay_call, []
+
+    def call(relay, method, path, body, me, *, opener=None):
+        if method == "POST" and path.endswith("/answer") and "/requests/" in path:
+            sizes.append(len(body["answer"]))
+            said = change(body["answer"])
+            if isinstance(said, Exception):
+                raise said
+            if said is not None:
+                return said, {"ok": False}
+        return real(relay, method, path, body, me, opener=opener)
+
+    monkeypatch.setattr(pa, "relay_call", call)
+    return sizes
+
+
+def test_a_long_api_answer_reaches_the_agent_whole(world):
+    _connected(world)
+    answer = _send_and_answer(FILES, wait=5, use=_long)
     assert answer["ok"], answer
-    assert answer["result"]["truncated"] is True and answer["result"]["body"].startswith("bbb")
+    assert answer["result"] == {"status": 200, "body": NOTES_THEN_ROWS, "truncated": False}
+
+
+def test_all_passbook_reads_from_a_service_fits_one_answer(tmp_path):
+    import passbook_grant
+    owner, agent = (passbook_link.identity(root=tmp_path / name) for name in ("owner", "agent"))
+    seal = pa.b64(agent["seal_public"])
+    for piece in ("a", '"', "\\", "\n", "\u65e5"):  # a body is cut in bytes, and JSON doubles the middle three
+        body = piece * (passbook_grant.MAX_OUTPUT // len(piece.encode()))
+        box = pa.seal_answer({"ok": True, "result": {"status": 200, "body": body}}, me=owner, to_did=agent["did"],
+                             to_seal=seal, rid="r1", most=pa.MAX_ANSWER)
+        opened = pa.open_box(box, seal_private=agent["_seal_private"], my_seal=seal, from_did=owner["did"],
+                             to_did=agent["did"], rid="r1")
+        assert opened["result"]["body"] == body and "truncated" not in opened["result"]
+
+
+def test_an_agent_that_does_not_say_its_room_gets_what_it_can_open(world, monkeypatch):
+    _connected(world)
+    told = pa._room
+    monkeypatch.setattr(pa, "_room", lambda payload: told({k: v for k, v in payload.items() if k != "room"}))
+    sizes = _answers_through(monkeypatch, lambda box: None)
+    answer = _send_and_answer(FILES, wait=5, use=_long)
+    assert 190_000 < sizes[-1] <= 200_000  # what every agent before 1.10.95 opens
+    assert answer["result"]["truncated"] is True and len(answer["result"]["body"]) > 60_000
+
+
+@pytest.mark.parametrize("said, room", [
+    ({}, 200_000), ({"room": 130_000}, 130_000), ({"room": 10**9}, pa.MAX_ANSWER), ({"room": 5}, pa.MAX_BOX),
+    ({"room": "9"}, 200_000), ({"room": True}, 200_000), ({"kind": "list", "room": 10**6}, pa.MAX_BOX)])
+def test_the_room_an_agent_says_is_kept_within_what_the_relay_carries(said, room):
+    assert pa._room({"kind": "use", **said}) == room
+
+
+def test_a_relay_that_takes_only_short_answers_still_delivers_one(world, quick, monkeypatch):
+    _connected(world)
+    sizes = _answers_through(monkeypatch, lambda box: 413 if len(box) > pa.MAX_BOX else None)
+    answer = _while_serving(lambda: client.use(FILES, wait_seconds=8), use=_long)
+    assert answer["ok"] and answer["result"]["status"] == 200 and answer["result"]["truncated"] is True, answer
+    assert NOTES_THEN_ROWS.startswith(answer["result"]["body"]) and len(answer["result"]["body"]) > 15_000
+    assert len(sizes) == 2 and sizes[1] <= pa.MAX_BOX
+
+
+def test_a_connection_too_slow_for_a_long_answer_delivers_a_short_one(world, quick, monkeypatch):
+    _connected(world)
+    slow = pa.AgentError("too slow", "relay-unreachable")
+    sizes = _answers_through(monkeypatch, lambda box: slow if len(box) > pa.MAX_BOX else None)
+    ran = []
+    answer = _while_serving(lambda: client.use(FILES, wait_seconds=12), use=lambda *a, **k: ran.append(1) or _long())
+    assert answer["ok"] and answer["result"]["truncated"] is True and len(ran) == 1, answer
+    assert [size > pa.MAX_BOX for size in sizes] == [True, True, False]
+
+
+def test_long_answers_kept_for_an_agent_do_not_fill_the_memory(monkeypatch):
+    monkeypatch.setattr(pa, "_ANSWERS", {})
+    for index in range(40):
+        pa._keep_answer(("did", str(index)), {"n": index}, pa.MAX_ANSWER, 1_400_000)
+    assert sum(held[3] for held in pa._ANSWERS.values()) <= pa.KEPT_ANSWERS_SIZE
+    assert pa._kept_answer(("did", "39")) == {"n": 39} and pa._kept_answer(("did", "0")) is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Mac service restart with a running paired agent")
@@ -693,7 +776,7 @@ def quick(monkeypatch):
 
 def test_an_answer_the_relay_refuses_is_followed_by_one_it_takes(world, quick, monkeypatch):
     _connected(world)
-    monkeypatch.setattr(pa, "MAX_BOX", 10_000_000)  # PassBook and the relay disagree again
+    _answers_through(monkeypatch, lambda box: 400 if len(box) > 5_000 else None)  # the two disagree again
     answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5),
                             use=lambda *a, **k: {"ok": True, "result": {"status": 200, "body": "b" * 100_000}})
     assert answer["code"] == "answer-refused" and "may have gone through" in answer["error"]

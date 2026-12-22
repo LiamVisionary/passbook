@@ -66,9 +66,13 @@ BOX_PREFIX = "pbbox1."
 STATE_FILENAME = "passbook-agents.json"
 PAIRED_PREFIX = "paired "
 REQUEST_SKEW_SECONDS = 600
-# The longest box the relay carries: relay/src/agents.ts MAX_BOX, and a test holds the two together. Sealing encodes
-# twice, so about 36,000 bytes of answer fill one.
+# The longest boxes the relay carries, relay/src/agents.ts MAX_BOX and MAX_ANSWER, and a test holds them together: any
+# box, and the answer to an agent's request. Sealing encodes twice, so 36,000 bytes of answer fill the first. The second
+# has room for all PassBook reads from a service (passbook_grant MAX_OUTPUT).
 MAX_BOX = 65_536
+MAX_ANSWER = 1_500_000
+# The longest answer an agent opens when its request does not say (`room`): every agent before 1.10.95, and chat apps.
+AGENT_ROOM = 200_000
 DEFAULT_WAIT = 170
 # How long PassBook keeps a paired agent's card up, however short the agent's own wait is. The agent is not a command
 # held open: it hears "waiting" and reads the answer later (`credential_status`). Under the ten minutes a saved request
@@ -78,6 +82,7 @@ RECENT_SEEN = 500
 # The relay drops a request after an hour (relay/src/agents.ts REQUEST_TTL_MS): an answer is worth delivering until then.
 ANSWER_SECONDS = 55 * 60
 KEPT_ANSWERS = 200
+KEPT_ANSWERS_SIZE = 32_000_000  # as sealed, all of them together
 
 
 class AgentError(link.LinkError):
@@ -219,7 +224,7 @@ def seal_box(payload: Mapping[str, Any], *, sign_private, from_did: str, to_did:
 
 def open_box(box: str, *, seal_private, my_seal: str, from_did: str, to_did: str, rid: str) -> dict[str, Any]:
     crypto = _crypto()
-    if not isinstance(box, str) or not box.startswith(BOX_PREFIX) or len(box) > 200_000:
+    if not isinstance(box, str) or not box.startswith(BOX_PREFIX) or len(box) > MAX_ANSWER:
         raise AgentError("That message could not be read.", "bad-box")
     try:
         outer = json.loads(unb64(box[len(BOX_PREFIX):]))
@@ -278,23 +283,24 @@ def fit_answer(answer: Mapping[str, Any], fits: Callable[[Mapping[str, Any]], bo
                       "anything, it may have gone through: check before you send it again.")}
 
 
-def seal_answer(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str, rid: str) -> str:
+def seal_answer(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str, rid: str,
+                most: int = MAX_BOX) -> str:
     """Seal PassBook's answer to an agent, in a box the relay carries. Every answer goes through here: the relay
     refuses a longer box, and the agent would then wait for an answer that never comes."""
-    return fit_and_seal(answer, me=me, to_did=to_did, to_seal=to_seal, rid=rid)[1]
+    return fit_and_seal(answer, me=me, to_did=to_did, to_seal=to_seal, rid=rid, most=most)[1]
 
 
 def fit_and_seal(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str,
-                 rid: str) -> tuple[dict[str, Any], str]:
-    """(the answer as it was made to fit, that answer sealed)."""
+                 rid: str, most: int = MAX_BOX) -> tuple[dict[str, Any], str]:
+    """(the answer as it was made to fit a box of `most` characters, that answer sealed)."""
     def seal(version: Mapping[str, Any]) -> str:
         return seal_box({"kind": "result", "rid": rid, **version}, sign_private=me["_sign_private"],
                         from_did=me["did"], to_did=to_did, to_seal=to_seal, rid=rid)
     try:
-        fitted = fit_answer(answer, lambda version: len(seal(version)) <= MAX_BOX)
+        fitted = fit_answer(answer, lambda version: len(seal(version)) <= most)
     except UnicodeEncodeError:  # half of a character pair, which an API's JSON can carry and UTF-8 cannot
         whole = json.loads(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace"))
-        fitted = fit_answer(whole, lambda version: len(seal(version)) <= MAX_BOX)
+        fitted = fit_answer(whole, lambda version: len(seal(version)) <= most)
     return fitted, seal(fitted)
 
 
@@ -761,7 +767,7 @@ def _fresh(payload: Mapping[str, Any]) -> bool:
 
 _WORK_LOCK = threading.Lock()
 _WORKING: dict[tuple[str, str], str] = {}
-_ANSWERS: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_ANSWERS: dict[tuple[str, str], tuple[float, dict[str, Any], int, int]] = {}  # when, what, the room it has, its size
 _HERE = threading.local()
 
 
@@ -780,13 +786,15 @@ def _now_doing(what: str, root: Path | None) -> None:
                 state["open"]["|".join(key)]["sent"] = True
 
 
-def _keep_answer(key: tuple[str, str], answer: Mapping[str, Any]) -> None:
+def _keep_answer(key: tuple[str, str], answer: Mapping[str, Any], room: int, size: int) -> None:
     with _WORK_LOCK:
-        _ANSWERS[key] = (time.time(), dict(answer))
+        _ANSWERS.pop(key, None)  # kept again, it is the newest
+        _ANSWERS[key] = (time.time(), dict(answer), room, size)
         old = time.time() - 3600
-        for stale in [name for name, (at, _) in _ANSWERS.items() if at < old]:
+        for stale in [name for name, held in _ANSWERS.items() if held[0] < old]:
             _ANSWERS.pop(stale)
-        while len(_ANSWERS) > KEPT_ANSWERS:
+        while len(_ANSWERS) > KEPT_ANSWERS or (len(_ANSWERS) > 1
+                                               and sum(held[3] for held in _ANSWERS.values()) > KEPT_ANSWERS_SIZE):
             _ANSWERS.pop(next(iter(_ANSWERS)))
 
 
@@ -794,6 +802,15 @@ def _kept_answer(key: tuple[str, str]) -> dict[str, Any] | None:
     with _WORK_LOCK:
         held = _ANSWERS.get(key)
     return dict(held[1]) if held else None
+
+
+def _room(payload: Mapping[str, Any]) -> int:
+    """The longest answer to send this agent: what its request says it opens. A list of keys stays short, because
+    every name fits without the notes and an agent reads the whole of it."""
+    if payload.get("kind") == "list":
+        return MAX_BOX
+    said = payload.get("room")
+    return min(MAX_ANSWER, max(MAX_BOX, said)) if type(said) is int else AGENT_ROOM
 
 
 def _take(did: str, rid: str, root: Path | None) -> dict[str, Any] | None:
@@ -960,19 +977,22 @@ def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, A
         if key in _WORKING:
             return  # offered again while its card is still up, or its answer is still on its way
         _WORKING[key] = "working"
-    _HERE.request, _HERE.sent = key, False
+    _HERE.request, _HERE.sent, _HERE.room = key, False, AGENT_ROOM
     try:
         with passbook_broker.active_call():
             result = _kept_answer(key)
             if result is None:
                 result = _result_of(agent, rid, box, me, root=root, use=use)
-            result, sealed = _sealed(result, agent, rid, me, root)
-            _keep_answer(key, result)
-            # A lost POST used to strand the agent for ever. Only the same sealed answer is retried, never the action.
-            delivered = _deliver(sealed, agent, rid, me, relay, (0, .5, 1, 2, 4, 8), root=root, opener=opener)
+            else:
+                with _WORK_LOCK:
+                    _HERE.room = _ANSWERS[key][2] if key in _ANSWERS else AGENT_ROOM
+            result, sealed = _sealed(result, agent, rid, me, root, _HERE.room)
+            _keep_answer(key, result, _HERE.room, len(sealed))
+            # A lost POST used to strand the agent for ever. Only the same answer is retried, never the action.
+            delivered = _deliver(result, sealed, agent, rid, me, relay, (0, .5, 1, 2, 4, 8), root=root, opener=opener)
         if not delivered:  # away from the network: keep trying, without holding up an update of PassBook
             delays = [30.0] * int(ANSWER_SECONDS // 30)
-            delivered = _deliver(sealed, agent, rid, me, relay, delays, root=root, opener=opener)
+            delivered = _deliver(result, sealed, agent, rid, me, relay, delays, root=root, opener=opener)
         if delivered:
             _finished(key, root)
     except Exception as error:  # noqa: BLE001 - the relay offers it again in two minutes, and the answer is kept
@@ -990,6 +1010,7 @@ def _result_of(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, An
                            to_did=me["did"], rid=rid)
         if payload.get("rid") != rid:
             raise AgentError("That message was not sealed by the party it claims to be from.", "bad-box")
+        _HERE.room = _room(payload)
     except AgentError:
         _log(root, paired_name(agent), "a request could not be opened")
         return {"ok": False, "code": "unreadable",
@@ -1010,37 +1031,49 @@ def _result_of(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, An
 
 
 def _sealed(result: Mapping[str, Any], agent: Mapping[str, Any], rid: str, me: Mapping[str, Any],
-            root: Path | None) -> tuple[dict[str, Any], str]:
-    where = {"me": me, "to_did": agent["did"], "to_seal": agent["seal"], "rid": rid}
+            root: Path | None, most: int = MAX_BOX) -> tuple[dict[str, Any], str]:
+    where = {"me": me, "to_did": agent["did"], "to_seal": agent["seal"], "rid": rid, "most": most}
     try:
         return fit_and_seal(result, **where)
     except Exception as error:  # noqa: BLE001 - an answer that cannot be sealed is still answered
         return fit_and_seal(failure_answer(error, agent, root), **where)
 
 
-def _deliver(sealed: str, agent: Mapping[str, Any], rid: str, me: Mapping[str, Any], relay: str,
-             delays: Iterable[float], *, root: Path | None, opener=None) -> bool:
+def _deliver(result: Mapping[str, Any], sealed: str, agent: Mapping[str, Any], rid: str, me: Mapping[str, Any],
+             relay: str, delays: Iterable[float], *, root: Path | None, opener=None) -> bool:
     """Give the relay an answer, trying again after each of `delays`. True once there is nothing more to do."""
     path = f"/api/passbook/agents/{agent['did']}/requests/{rid}/answer"
-    for delay in delays:
+
+    def post(box: str) -> int:
+        try:
+            return int(relay_call(relay, "POST", path, {"answer": box}, me, opener=opener)[0])
+        except AgentError:
+            return 0
+
+    for turn, delay in enumerate(delays):
         if delay:
             time.sleep(delay)
-        try:
-            status, _ = relay_call(relay, "POST", path, {"answer": sealed}, me, opener=opener)
-        except AgentError:
-            continue
+        # A slow connection can fail to carry a long answer in the time one call has, so every third try is a short one.
+        box = _sealed(result, agent, rid, me, root)[1] if len(sealed) > MAX_BOX and turn % 3 == 2 else sealed
+        status = post(box)
+        if status in (400, 413) and len(box) > MAX_BOX:
+            # A relay older than this PassBook, or one keeping many long answers for it already: the start of the
+            # answer, marked as cut short, is what it takes.
+            _log(root, paired_name(agent), "the relay takes only short answers, so a long one was cut", every=3600)
+            sealed = _sealed(result, agent, rid, me, root)[1]
+            status = post(sealed)
         if status in (200, 404, 409, 410):
             return True  # delivered, already answered, or nobody is left to read it
         if status in (400, 413):
             # The relay will never take this one. Seen 2026-12-22: counted as delivered, it left the agent telling
             # its owner to allow a request that had been allowed and had run.
             _log(root, paired_name(agent), f"the relay refused an answer of {len(sealed)} characters (HTTP {status})")
-            refused = {"ok": False, "code": "answer-refused",
-                       "error": "PassBook has an answer to this and its relay would not carry it. If the request changes "
-                                "anything, it may have gone through: check before you send it again."}
-            sealed = seal_answer(refused, me=me, to_did=agent["did"], to_seal=agent["seal"], rid=rid)
-        else:
-            _log(root, paired_name(agent), f"the relay did not take an answer (HTTP {int(status)})", every=300)
+            result = {"ok": False, "code": "answer-refused",
+                      "error": "PassBook has an answer to this and its relay would not carry it. If the request changes "
+                               "anything, it may have gone through: check before you send it again."}
+            sealed = _sealed(result, agent, rid, me, root)[1]
+        elif status:
+            _log(root, paired_name(agent), f"the relay did not take an answer (HTTP {status})", every=300)
     return False
 
 

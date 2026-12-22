@@ -9,6 +9,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 - An agent keeps sending a request for 28 seconds while the relay fails, up from 8. The relay's database refused everyone
   for at least 11 seconds at a time on 2026-12-22.
 
+### A yes to one AWS request is for that request
+
+Nearly every AWS request goes to one address, so the address does not say what it does. In 1.10.97 that let one yes
+cover more than its card said.
+
+- **A yes to one risky AWS request no longer runs another.** Two sent together shared a card: allowing `TagUser` also
+  ran `CreateAccessKey`. Each has its own card now, and the yes is for exactly that request.
+- **A card can no longer name the wrong action.** A request could say `DescribeInstances` where AWS does not look and
+  `TerminateInstances` where it does. PassBook reads the name where AWS reads it, and refuses a request that says two
+  or none.
+- **Risky actions are asked about every time at every AWS service**, not at nine of them: buying something, making a
+  key, handing out a token, changing who has access, running commands on a server. The rest go by a standing yes.
+- **More AWS addresses are signed for rightly**: buckets named like a region, private addresses and `api.aws`.
+
 ## [1.10.97] — 2026-12-22
 
 ### Agents can use AWS keys

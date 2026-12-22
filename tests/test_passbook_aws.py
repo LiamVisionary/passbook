@@ -144,11 +144,11 @@ def test_the_address_is_sent_as_it_was_signed():
     # A slash inside a name stays inside it.
     assert go("https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/arn%3Aaws%2Fx") == (
         "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/arn%3Aaws%2Fx")
-    assert go("https://iam.amazonaws.com") == "https://iam.amazonaws.com/"
+    assert go("https://iam.amazonaws.com?Action=ListUsers") == "https://iam.amazonaws.com/?Action=ListUsers"
 
 
 def test_a_session_token_is_sent_and_signed(sent):
-    template = {"Authorization": SIGNED["Authorization"] + " {{FARM_TOKEN}}"}
+    template = {**RENT, "Authorization": SIGNED["Authorization"] + " {{FARM_TOKEN}}"}
     for answer in _both(FARM, template, {}, values={**VALUES, "FARM_TOKEN": "token-of-a-session"}):
         assert answer["ok"] and "token-of-a-session" not in answer["body"]
     for request in sent:

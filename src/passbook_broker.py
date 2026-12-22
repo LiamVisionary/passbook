@@ -450,8 +450,8 @@ def _open_request(app: str, agent: str, keys: list[str], workspace: str, project
     """A request to use exactly these keys (or, for `send`, to send them to this host; for `run`, to put them
     into this command), from the same asker, not yet answered. Called with the lock held.
 
-    `detail` is a `send`'s method and path when its answer depends on them (a risky request, or a key its
-    owner allows one endpoint at a time): such a request joins only a card for the same endpoint, so a yes
+    `detail` is the endpoint when the answer depends on it (a risky request, or a key its owner allows one
+    endpoint at a time; `_endpoint_detail`): such a request joins only a card for the same endpoint, so a yes
     is never given to a request its card did not show."""
     wanted = sorted(keys)
     for item in _PENDING.values():
@@ -685,8 +685,9 @@ def _queue(app: str, keys: list[str], reason: str,
     workspace = workspace or _here(root)
     with _PENDING_LOCK:
         _sweep_late(time.time())
-        same = (_open_request(app, agent, keys, workspace, project, kind, host, command,
-                              str((send or {}).get("detail") or ""))
+        # A `passbook use` card asks about the endpoint too, so what its yes covers is held to that as well.
+        detail = str((send or also_send or {}).get("detail") or "")
+        same = (_open_request(app, agent, keys, workspace, project, kind, host, command, detail)
                 if kind in ("read", "send") else None)
         if same is not None:
             # The same agent asking again for the same keys: one request, not a second card.
@@ -769,9 +770,9 @@ def _queue(app: str, keys: list[str], reason: str,
             # in which case a yes lets this one request through and keeps nothing; and `keeps`, what a yes adds
             # to the keys' guards (the host, or `METHOD host/path` for a key allowed one endpoint at a time).
             **({"method": str((send or {}).get("method") or ""), "path": str((send or {}).get("path") or ""),
-                "risky": str((send or {}).get("risky") or ""), "keeps": str((send or {}).get("keeps") or ""),
-                "_detail": str((send or {}).get("detail") or "")}
+                "risky": str((send or {}).get("risky") or ""), "keeps": str((send or {}).get("keeps") or "")}
                if kind == "send" else {}),
+            "_detail": detail,
             # A guarded key's question: the command it would go into, which its guard does not name.
             **({"command": command} if command else {}),
         }
@@ -3857,7 +3858,9 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
             # Bind a late answer or a joined request to exactly these bytes.
             action = "Evidence Lab SHA-256 " + hashlib.sha256(operation["parameters"]["body"].encode()).hexdigest()
             reason = f"Sign bee-self-test locally. {said}"[:400]
-        also_send = None if local_sign else _send_question(keys, url, method, policy)
+        sent = operation.get("parameters") or {}
+        aws = _aws_request(method, url, sent.get("headers") or {}, sent.get("body"))
+        also_send = None if local_sign else _send_question(keys, url, method, policy, aws=aws)
         if not refused:
             allowed, refused = _decide_many(keys, app=app, policy=policy, root=root, workspace=workspace,
                                             project="", reason=reason, caller=caller, agent=agent,
@@ -3869,7 +3872,7 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
             allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                              project="", root=root, caller=caller, agent=agent,
                                              policy=read_policy(root), method=method, once=once,
-                                             answered=answered)
+                                             answered=answered, aws=aws)
         if not refused and set(allowed) == set(keys):
             outcome, detail = "approve", ""
             if once:
@@ -3917,7 +3920,30 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
                     workspace=workspace, root=root)
 
 
-def _send_question(keys: Iterable[str], url: str, method: str, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+def _aws_request(method: str, url: str, headers: Mapping[str, Any], body: Any) -> dict[str, str] | None:
+    """What a card needs to know of a request PassBook signs for AWS, or None for any other.
+
+    What it does is in its header or body and nearly all of them go to one path, so its address says neither why to
+    ask (`risk`) nor which request a yes is for (`exact`)."""
+    import passbook_aws
+    from passbook_managed_store import canonical
+
+    if not passbook_aws.asked(headers):
+        return None
+    return {"risk": passbook_aws.risk(method, url, headers, body),
+            "exact": hashlib.sha256(canonical([method, url, dict(headers), body]).encode()).hexdigest()}
+
+
+def _endpoint_detail(method: str, path: str, risk: str, scoped: Iterable[str], aws: Mapping[str, str] | None) -> str:
+    """Which requests may share a card, and so one yes (`_open_request`): any to this host when "", else only
+    those to this endpoint, and for a risky AWS request only that very request."""
+    if not (risk or scoped):
+        return ""
+    return f"{method} {path}" + (f" {aws['exact']}" if risk and aws else "")
+
+
+def _send_question(keys: Iterable[str], url: str, method: str, policy: Mapping[str, Any], *,
+                   aws: Mapping[str, str] | None = None) -> dict[str, Any] | None:
     """What `_decide_hosts` would ask about a `passbook use` request, so its first card can ask it too.
 
     Seen 2026-12-14: a paired agent's request put up the card for the key (with how long), and the moment that was
@@ -3932,7 +3958,7 @@ def _send_question(keys: Iterable[str], url: str, method: str, policy: Mapping[s
         return None
     if not site or not url.lower().startswith("https://"):
         return None
-    risk = passbook_grant.risky_endpoint(method, url)
+    risk = passbook_grant.risky_endpoint(method, url) or (aws or {}).get("risk", "")
     unbound, host = [], ""
     for key in keys:
         verdict = passbook_grant.host_allowed(key, url, policy, method=method)
@@ -3948,7 +3974,7 @@ def _send_question(keys: Iterable[str], url: str, method: str, policy: Mapping[s
     return {"keys": sorted(unbound), "host": host, "method": method, "path": path, "risky": risk,
             "keeps": keeps, "matches": {key: str(passbook_grant.name_matches_host(key, host) or "")
                                         for key in sorted(unbound)},
-            "answered": False}
+            "detail": _endpoint_detail(method, path, risk, scoped, aws), "answered": False}
 
 
 def _sends_shown(also_send: Mapping[str, Any]) -> dict[str, Any]:
@@ -3961,7 +3987,8 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
                   agent: str, account: str = "", face: Mapping[str, str] | None = None,
                   policy: Mapping[str, Any], method: str | None = None,
                   once: set[str] | None = None,
-                  answered: Iterable[str] = ()) -> tuple[list[str], list[tuple[str, str]]]:
+                  answered: Iterable[str] = (),
+                  aws: Mapping[str, str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
     """Which of the keys already allowed may go to this URL's host. Returns (allowed, refused).
 
     One decision for a proxied request and a `passbook use` operation (`_proxy`, `_review_operation`): a key
@@ -3973,6 +4000,7 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
     allowed, and the card says why. A yes to it lets this one request through and is never saved
     (`_send_allowed`). The keys let through that way are added to `once`, when given, for a caller that
     acts on the yes later (`_review_operation`).
+    `aws`: what the address of a signed AWS request does not say (`_aws_request`).
     """
     import passbook_grant
 
@@ -3983,7 +4011,7 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
     except ValueError:
         site, path = "", ""
     verb = str(method).upper() if method else ""
-    risk = passbook_grant.risky_endpoint(method, url) if site else ""
+    risk = (passbook_grant.risky_endpoint(method, url) or (aws or {}).get("risk", "")) if site else ""
     answered = set(answered)
     keeping, unbound, host, said = [], [], "", {}
     for key in allowed:
@@ -4016,7 +4044,7 @@ def _decide_hosts(allowed: list[str], refused: list[tuple[str, str]], url: str, 
             keeps = "" if risk else _kept_entry(scoped[0] if scoped else unbound[0],
                                                 {"host": host, "method": verb, "path": path}, policy)
             send = {"method": verb, "path": path, "risky": risk, "keeps": keeps,
-                    "detail": f"{verb} {path}" if risk or scoped else ""}
+                    "detail": _endpoint_detail(verb, path, risk, scoped, aws)}
             request_id, event = _queue(app, unbound, reason, kind="send", workspace=workspace, project=project,
                                        root=root, caller=caller, agent=agent,
                                        account=account, face=face,
@@ -4093,7 +4121,8 @@ def _proxy(payload: Mapping[str, Any], root: Path | None,
     allowed, refused = _decide_hosts(allowed, refused, url, app=app, reason=reason, workspace=workspace,
                                      project=project, root=root, caller=caller, agent=_agent_of(payload),
                                      account=_account_of(payload), face=_face_of(payload), policy=policy,
-                                     method=str(payload.get("method") or "GET").upper())
+                                     method=str(payload.get("method") or "GET").upper(),
+                                     aws=_aws_request(str(payload.get("method") or "GET").upper(), url, headers, body))
 
     if refused:
         _record("denied", [key for key, _ in refused], app=app, granted=False,

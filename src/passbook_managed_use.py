@@ -229,8 +229,13 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
             passbook_aws.HOW if any("SECRET_ACCESS_KEY" in key.upper() for key in keys) else "")
         if wrong:
             raise ManagedError(wrong, "aws-signing")
-        does = passbook_aws.action(destination, headers, params.get("body"))
-        if does and does not in operation:
+        try:
+            does = passbook_aws.action(destination, headers, params.get("body")) if passbook_aws.asked(headers) else ""
+        except passbook_aws.AwsError as error:
+            raise ManagedError(str(error), "aws-signing") from None
+        operation_risk = operation_risk or passbook_aws.risk(method, destination, headers, params.get("body"))
+        # Always in the same place: an agent's own words can hold any name ("ListUsers, not CreateAccessKey").
+        if does and operation != does and not operation.endswith(f"({does})"):
             operation = f"{operation[:97 - len(does)]} ({does})"
     elif passbook_aws.asked(headers):
         raise ManagedError(passbook_aws.problem(destination, headers) or passbook_aws.HOW, "aws-signing")

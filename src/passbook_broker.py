@@ -373,7 +373,7 @@ def _phone_round(request_id: str, item: Mapping[str, Any], root: Path) -> None:
     try:
         import passbook_phone
         seconds = float(item.get("wait") or _approval_timeout())  # as long as its card is up
-        name = item["asker"] if item.get("scan_purpose") else item["app"]
+        name = item["app"]
         sent = passbook_phone.ask(rid=request_id, app=name, keys=list(item["keys"]), reason=item["reason"],
                                   kind=item["kind"], workspace=item["workspace"], seconds=seconds, root=root)
         if not sent:
@@ -720,8 +720,7 @@ def _queue(app: str, keys: list[str], reason: str,
                     workspace=workspace, root=root)
             _ask_touch_id(joined[0], wish["span"])
         if revived:
-            notify(kind, access.agent_label(agent) if agent else app, sorted(keys),
-                   scan=agent == access.SCAN_AGENT, host=host)
+            notify(kind, access.agent_label(agent) if agent else app, sorted(keys), host=host)
             _ask_phones(joined[0])
         return joined
     request_id = secrets.token_hex(4)
@@ -738,7 +737,6 @@ def _queue(app: str, keys: list[str], reason: str,
             # should allow or what we should not allow."
             "signed_by": (signed_by := _signer_of(agent, caller)),
             "signed_logo": _publisher_logo(signed_by, root),
-            **({"scan_purpose": access.SCAN_PURPOSE} if agent == access.SCAN_AGENT else {}),
             # The account the agent says it is signed in to (its word), and what the
             # system reports about the asking process: its folder, the app it runs
             # under, whether it came in over SSH (passbook_lineage.where_from).
@@ -786,8 +784,7 @@ def _queue(app: str, keys: list[str], reason: str,
                 reason=f"{wish['said']} picked in {wish['where']}: PassBook asked for Touch ID at once",
                 workspace=workspace, root=root)
         _ask_touch_id(request_id, wish["span"])
-    notify(kind, access.agent_label(agent) if agent else app, sorted(keys), scan=agent == access.SCAN_AGENT,
-           host=host)
+    notify(kind, access.agent_label(agent) if agent else app, sorted(keys), host=host)
     _ask_phones(request_id)
     return request_id, event
 
@@ -1049,7 +1046,7 @@ def _wake_the_window() -> bool:
         return False
 
 
-def notify(kind: str, app: str, keys: list[str], *, scan: bool = False, host: str = "") -> None:
+def notify(kind: str, app: str, keys: list[str], *, host: str = "") -> None:
     """Put the request in front of the person, outside the app window.
 
     The PassBook window is usually not the one you are looking at, and a
@@ -1073,8 +1070,6 @@ def notify(kind: str, app: str, keys: list[str], *, scan: bool = False, host: st
     verb = {"add": "wants to add", "modify": "wants to change",
             "delete": "wants to remove", "send": "wants to send"}.get(kind, "is asking to use")
     body = f"{app} {verb} {named or 'a credential'}" + (f" to {host}" if kind == "send" and host else "")
-    if scan:
-        body = f"{app} needs {len(keys)} {'key' if len(keys) == 1 else 'keys'} to {access.SCAN_PURPOSE}.\n{named}"
     try:
         if sys.platform == "darwin":
             if _wake_the_window():
@@ -3169,7 +3164,20 @@ def _signed_agent_of(pid: int) -> str | None:
     return ""
 
 
-# Only children the service started with its own fixed scan command can use the scan's approvals.
+# ── the scan for old copies of replaced keys: PassBook's own upkeep, never a card ──
+#
+# Liam, 2026-12-22, after changing one key in PassBook's window put "PassBook background scan wants to use these 61
+# keys" in front of him: "if it's like an internal passbook thing, it should just run internally". The service knew
+# its own scan and still held it to the rule for agents.
+#
+# It is not enough to let it through. The scan is a process of its own, and what it works from (retired.json, the
+# env files) can be written by anything running as the owner: a made-up "old value of STRIPE_KEY" there, and a line
+# holding it in some file, would have had an unasked scan write the real Stripe key into that file. So the scan is
+# handed no keys. This service hashes the values itself and vouches for each hash (`mark`), and gives a current
+# value back only for a hash it vouched for as that key's own (`open`): only for a real copy of a real old value.
+#
+# `open` is for a child this service started with its own fixed command, told by its pid, and nothing else. `mark` is
+# for any caller: it answers with what retired.json already holds, and a rotation needs it before it writes.
 _SCAN_LOCK = threading.Lock()
 _SCAN_CHILDREN: dict[tuple[str, str], subprocess.Popen] = {}
 
@@ -3208,8 +3216,73 @@ def _schedule_scan(payload: Mapping[str, Any], root: Path | None) -> dict[str, A
             if child.poll() is not None:
                 del _SCAN_CHILDREN[key]
         if slot not in _SCAN_CHILDREN:
-            _SCAN_CHILDREN[slot] = passbook_stale.launch_background(env, target, cwd=target)
+            _SCAN_CHILDREN[slot] = passbook_stale.launch_background(env, target, cwd=target, service=True)
     return {"ok": True}
+
+
+def _is_own_scan(caller: Mapping[str, Any] | None) -> bool:
+    """Whether the caller is a scan this service started and that is still running."""
+    pid = (caller or {}).get("pid")
+    with _SCAN_LOCK:
+        return bool(pid) and any(child.pid == pid and child.poll() is None for child in _SCAN_CHILDREN.values())
+
+
+def _scan_voucher(dek: bytes, workspace: str, salt: str, key: str, hashed: str) -> str:
+    """This service's word that `hashed` is a value `key` really had. Made only from the vault's data key, so no
+    program can write one for itself, and one for another key, workspace or salt does not fit."""
+    import hmac as _hmac
+
+    secret = _hmac.new(bytes(dek), b"passbook/v1/stale-copy", hashlib.sha256).digest()
+    said = json.dumps([workspace, salt, key, hashed], separators=(",", ":"))
+    return _hmac.new(secret, said.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _scan_step(payload: Mapping[str, Any], root: Path | None, caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Hash the values of `keys` (`mark`), or give the scan the current value for old copies it found (`open`).
+
+    Never asks: a key its owner refuses is left out, and a locked vault opens nothing and calls for no sign-in."""
+    import hmac as _hmac
+
+    import passbook_stale
+
+    step = payload.get("step")
+    if step not in ("mark", "open"):
+        return {"ok": False, "error": "unknown step"}
+    if step == "open" and not _is_own_scan(caller):
+        return {"ok": False, "error": "only PassBook's own scan may do this"}
+    workspace = str(payload["workspace"])
+    dek, _ = _held_dek(workspace)
+    if dek is None:
+        return {"ok": False, "code": "locked", "error": "PassBook is locked"}
+    salt = str(payload.get("salt") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", salt):
+        return {"ok": False, "error": "invalid salt"}
+    known: list[tuple[str, str]] = []
+    if step == "open":
+        for item in payload.get("copies") or []:
+            key, hashed, said = (str(item.get(field) or "") for field in ("key", "h", "v"))
+            if _hmac.compare_digest(said.encode("utf-8"),
+                                    _scan_voucher(dek, workspace, salt, key, hashed).encode("utf-8")):
+                known.append((key, hashed))
+    wanted = sorted({key for key, _ in known} if step == "open"
+                    else {str(key) for key in payload.get("keys") or []} - passbook_stale.RECORDS)
+    policy, app = read_policy(root), "passbook-stale"
+    # A bound its owner set (this workspace, project or app only; never) holds for PassBook too. Being asked does not.
+    allowed = [key for key in wanted if access.decide_key(
+        app, key, policy, root=root, workspace=workspace, project=str(payload.get("project") or ""))["outcome"] != "refuse"]
+    values = _resolve_values(allowed, workspace=workspace, root=root, app=app, owner_allowed=allowed)
+    if values:
+        _record("use", sorted(values), app=app, granted=True,
+                reason=("put the current value in old copies on this device" if step == "open"
+                        else "remember replaced keys, as hashes") + " [PassBook's own]", workspace=workspace, root=root)
+    if step == "open":
+        # Which copies too, not only which keys: beside a real old value of a key, a made-up one is still made up.
+        return {"ok": True, "values": values, "known": [hashed for key, hashed in known if key in values]}
+    marks = {}
+    for key, value in values.items():
+        hashed = passbook_stale.mark({"salt": salt}, value) if passbook_stale.retirable(value) else ""
+        marks[key] = {"h": hashed, "v": _scan_voucher(dek, workspace, salt, key, hashed) if hashed else ""}
+    return {"ok": True, "marks": marks}
 
 
 # Who publishes each agent PassBook checks by signature (passbook_peer.AGENT_SIGNERS), in words for a card.
@@ -3270,13 +3343,6 @@ def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | Non
     and is whatever the default rule makes of an ordinary program. Closing that is the default's to do.
     """
     claimed = access.agent_name(payload.get("agent"))
-    if payload.get("app") == "passbook-stale" and payload.get("op") in {"request", "spawn"}:
-        pid = (caller or {}).get("pid")
-        with _SCAN_LOCK:
-            own_scan = any(child.pid == pid and child.poll() is None for child in _SCAN_CHILDREN.values())
-        if own_scan:
-            return {**payload, "agent": access.SCAN_AGENT, "reason": access.SCAN_PURPOSE,
-                    "account": "", "picture": "", "agent_kind": ""}
     display_claim = claimed or str(payload.get("app") or "").strip()
     if display_claim.casefold() in {access.SCAN_AGENT, access.SCAN_NAME.casefold()}:
         payload = {**payload, "agent": access.unvouched(access.SCAN_AGENT)}
@@ -4898,6 +4964,9 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
             return _schedule_scan(payload, root)
         except (ValueError, OSError) as error:
             return {"ok": False, "error": str(error)}
+    if operation in {"request", "spawn", "proxy"} and _is_own_scan(caller):
+        # PassBook's own upkeep has one way to a key (`_scan_step`), and it is not one that asks.
+        return {"ok": False, "error": "PassBook's own scan does not ask for keys"}
     if operation == "agent_approve":
         return _agent_approve(payload, root, caller)
     if operation == "managed":
@@ -4915,7 +4984,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
                 payload["vouchedAgent"] = signed
         return passbook_integrations.handle(payload, store_root(root), sys.modules[__name__])
     if operation in {"status", "unlock", "seal_values", "confirm", "signin", "vault",
-                     "spawn", "proxy", "request", "chat_offer"}:
+                     "spawn", "proxy", "request", "chat_offer", "scan"}:
         try:
             selected = _workspace_environ(str(payload.get("workspace") or ""), root)
         except ValueError:
@@ -4929,6 +4998,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
                 "keys": passbook.key_names(selected), "workspace": selected["HIVE_WORKSPACE"],
                 "sessions": access.sessions(root=root), "pending": pending(), "activeCalls": _active_calls(),
                 "sync": _LIVE.status() if _LIVE else {}}
+    if operation == "scan":
+        return _scan_step(payload, root, caller)
     if operation == "guardsync":
         return _guardsync(payload, root, caller)
     if operation == "pending":

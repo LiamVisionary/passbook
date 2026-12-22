@@ -98,8 +98,45 @@ fn text<'a>(item: &'a Value, key: &str) -> &'a str {
     item.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// What an Allow has to show before it counts as the owner's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Proof {
+    TouchId,
+    /// The vault's password, checked by the service.
+    Password,
+    /// This device and this vault have neither, so the press in PassBook's window is all there is.
+    Press,
+}
+
+/// The one rule, for every Allow of every request: whichever surface it was pressed on, whatever is asked and for
+/// however long. Until 1.10.99 the window asked for Touch ID only from a week up while a link asked every time, and
+/// with Touch ID unavailable (a closed lid) the window took "Until I end it" on a press alone. Liam, 2026-12-22: "if
+/// I press allow, there's no touch ID even needed. Like it just bypasses it ... All of it should be one single source
+/// of truth logic."
+pub fn proof(touch: bool, has_password: bool) -> Proof {
+    if touch { Proof::TouchId } else if has_password { Proof::Password } else { Proof::Press }
+}
+
+/// What allowing this waiting request from the window takes, and what Touch ID says. None when it is not waiting.
+pub fn owner_check(snapshot: &Value, id: &str, span: &str, touch: bool) -> Option<(Proof, String)> {
+    let item = find(snapshot, id)?;
+    let workspace = match text(item, "workspace") { "" => "main", named => named };
+    let rows = snapshot.pointer("/catalog/workspace_rows").and_then(Value::as_array);
+    let row = rows.and_then(|rows| {
+        rows.iter().find(|row| text(row, "id") == workspace)
+            .or_else(|| rows.iter().find(|row| row.get("active").and_then(Value::as_bool) == Some(true)))
+    });
+    let has_password = row.and_then(|row| row.get("has_password")).and_then(Value::as_bool).unwrap_or(false);
+    Some((proof(touch, has_password), prompt(item, span, wide_limit(snapshot))))
+}
+
+/// More keys than this is a wide request: the service's own number, or the shipped one when it sent none.
+fn wide_limit(snapshot: &Value) -> usize {
+    snapshot.pointer("/access/wide_request").and_then(Value::as_u64).unwrap_or(10) as usize
+}
+
 /// One readable line, as Touch ID shows it: no control or format characters, and short.
-fn clean(raw: &str, limit: usize) -> String {
+pub fn clean(raw: &str, limit: usize) -> String {
     let kept: String = raw.chars()
         .map(|c| if c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}') { ' ' } else { c })
         .collect();
@@ -118,12 +155,17 @@ pub fn prompt(item: &Value, span: &str, wide_limit: usize) -> String {
         2 => format!("{} and {}", clean(keys[0], 40), clean(keys[1], 40)),
         n => format!("{}, {} and {} more", clean(keys[0], 40), clean(keys[1], 40), n - 2),
     };
-    // A send's yes is kept: that key may go to that site from now on (passbook_broker._send_allowed),
-    // so "this once" would be false. The host is the asker's, from its URL, and is cleaned like any of its words.
+    // A send's yes is kept: that key may go to that site, or that part of it, from now on
+    // (passbook_broker._send_allowed), so "this once" would be false. A risky one lets one request through. The host is the asker's, from its URL, and is cleaned like any of its words.
     if text(item, "kind") == "send" {
         let host = clean(text(item, "host"), 60);
         let host = if host.is_empty() { "a website".to_string() } else { host };
-        return format!("let {who} send {what} to {host} from now on");
+        let risky = clean(text(item, "risky"), 80);
+        if !risky.is_empty() {
+            return format!("let {who} send {what} to {host} for one request that {risky}");
+        }
+        let keeps = clean(text(item, "keeps"), 80);
+        return format!("let {who} send {what} to {} from now on", if keeps.is_empty() { host } else { keeps });
     }
     let verb = match text(item, "kind") { "add" => "add", "modify" => "change", "delete" => "remove", _ => "use" };
     let label = item.get("choices").and_then(Value::as_array)
@@ -139,10 +181,6 @@ pub fn prompt(item: &Value, span: &str, wide_limit: usize) -> String {
     let count = distinct_keys(item).len();
     if kind_is_read(item) && count > wide_limit {
         return format!("let {who} use {count} keys at once ({what}) {how_long}");
-    }
-    let purpose = clean(text(item, "scan_purpose"), 90);
-    if !purpose.is_empty() {
-        return format!("let the {who} {purpose} {how_long} using {what}");
     }
     // A guarded key asked for in a command its guard does not name: the span covers that command only
     // (passbook_broker._guard_commands), so the prompt names it.
@@ -179,12 +217,12 @@ pub fn plan(snapshot: &Value, link: &AnswerLink, touch: bool) -> Plan {
     if !link.span.is_empty() && (!read || !offered.contains(&link.span.as_str())) {
         return Plan::Window("a span this request does not offer");
     }
-    let limit = snapshot.pointer("/access/wide_request").and_then(Value::as_u64).unwrap_or(10) as usize;
+    let limit = wide_limit(snapshot);
     // Many keys: ticked where the warning was shown, here or in the asking app (`wide=1`).
     if distinct_keys(item).len() > limit && !link.wide {
         return Plan::Window("a request for many keys is ticked in the window");
     }
-    if !touch {
+    if proof(touch, false) != Proof::TouchId {
         return Plan::Window("no Touch ID on this Mac");
     }
     let mut args = vec!["approve".to_string(), link.id.clone()];
@@ -253,14 +291,63 @@ mod tests {
         }
     }
 
+    /// The window as `state` describes it: a request, and whether its workspace's vault opens with a password.
+    fn window(change: impl Fn(&mut Value), has_password: bool) -> Value {
+        let mut state = snapshot(json!(["A_KEY"]), "read");
+        change(&mut state["broker"]["pending"][0]);
+        state["catalog"] = json!({"workspace_rows": [
+            {"id": "main", "active": true, "has_password": has_password},
+            {"id": "work", "active": false, "has_password": !has_password}]});
+        state
+    }
+
     #[test]
-    fn the_scan_confirmation_names_its_purpose_before_the_keys() {
-        let mut scan = snapshot(json!(["A_KEY", "B_KEY", "C_KEY"]), "read");
-        let item = &mut scan["broker"]["pending"][0];
-        item["asker"] = json!("PassBook background scan");
-        item["scan_purpose"] = json!("find and update old copies of replaced keys on this device");
-        let Plan::TouchId { prompt, .. } = plan(&scan, &link("47196afb", "7d"), true) else { panic!() };
-        assert_eq!(prompt, "let the PassBook background scan find and update old copies of replaced keys on this device for 1 week using A_KEY, B_KEY and 1 more");
+    fn the_window_and_a_link_ask_for_the_same_proof_whatever_is_allowed() {
+        let kinds: [fn(&mut Value); 6] = [
+            |_| {}, |item| item["operation"] = json!(true), |item| item["app"] = json!("hive-brain"),
+            |item| { item["kind"] = json!("send"); item["host"] = json!("api.example.com"); item["choices"] = json!([]) },
+            |item| { item["kind"] = json!("modify"); item["choices"] = json!([]) },
+            |item| item["keys"] = json!((0..61).map(|n| format!("KEY_{n}")).collect::<Vec<_>>()),
+        ];
+        for kind in kinds {
+            let state = window(kind, true);
+            let read = kind_is_read(&state["broker"]["pending"][0]);
+            for span in if read { vec!["", "1h", "7d", "30d", "forever"] } else { vec![""] } {
+                let (proof, said) = owner_check(&state, "47196afb", span, true).unwrap();
+                assert_eq!(proof, Proof::TouchId, "{span:?} {said}");
+                let Plan::TouchId { prompt, .. } = plan(&state, &ticked("47196afb", span), true) else { panic!("{span:?}") };
+                assert_eq!(prompt, said, "one sentence, wherever Allow was pressed");
+                // A closed lid: the window takes the password, and a link opens the window for it.
+                assert_eq!(owner_check(&state, "47196afb", span, false).unwrap().0, Proof::Password);
+                assert!(matches!(plan(&state, &ticked("47196afb", span), false), Plan::Window(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_password_asked_for_is_the_requests_own_vaults() {
+        let proof = |state: &Value| owner_check(state, "47196afb", "", false).unwrap().0;
+        assert_eq!(proof(&window(|_| {}, false)), Proof::Press, "neither exists here: nothing to ask for");
+        assert_eq!(proof(&window(|item| item["workspace"] = json!("work"), false)), Proof::Password);
+        assert_eq!(proof(&window(|item| item["workspace"] = json!("gone"), true)), Proof::Password, "the active one's");
+    }
+
+    #[test]
+    fn a_request_that_is_not_waiting_cannot_be_allowed() {
+        assert_eq!(owner_check(&window(|_| {}, true), "00000000", "", true), None);
+        assert_eq!(owner_check(&json!({}), "47196afb", "", true), None);
+    }
+
+    #[test]
+    fn a_risky_send_is_said_as_one_request_and_a_kept_one_as_what_is_kept() {
+        let send = |more: fn(&mut Value)| {
+            let state = window(|item| { item["kind"] = json!("send"); item["host"] = json!("iam.amazonaws.com"); more(item) }, true);
+            owner_check(&state, "47196afb", "", true).unwrap().1
+        };
+        assert_eq!(send(|item| item["risky"] = json!("makes a key")),
+                   "let Claude Code send A_KEY to iam.amazonaws.com for one request that makes a key");
+        assert_eq!(send(|item| item["keeps"] = json!("GET iam.amazonaws.com/users")),
+                   "let Claude Code send A_KEY to GET iam.amazonaws.com/users from now on");
     }
 
     #[test]

@@ -1323,28 +1323,26 @@ def _run_in_node(script: str):
     return json.loads(done.stdout)
 
 
-def test_scan_banners_explain_the_request_before_a_long_key_list():
-    import passbook_access as access
-
-    requests = [{"id": str(n), "kind": "read", "asker": access.SCAN_NAME, "scan_purpose": access.SCAN_PURPOSE,
-                 "keys": [f"SAMPLE_KEY_{i}" for i in range(n)]} for n in (3, 15)]
-    requests.append({"id": "other", "kind": "read", "asker": "Claude Code (not verified)",
-                     "reason": access.SCAN_PURPOSE, "keys": ["ANOTHER_KEY"]})
-    ui = _window_source("announce", "drawAttention", "askerOf", "plainReason", "splitReason")
-    banners = _run_in_node(ui + """
-        const sent = [], announced = new Set(), canNotify = true;
-        let unseenAnnounced = 0, lastAnnounced = "", attentionSaid = "";
-        const FORWARD_AFTER_MS = 12000, waitingSince = new Map(), seenWaiting = new Set();
-        const invoke = async () => null;
-        const window = {__TAURI__: {notification: {sendNotification: n => sent.push(n.body)}}};
-        announce(%s);
-        console.log(JSON.stringify(sent));
-    """ % json.dumps(requests))
-    for n, banner in zip((3, 15), banners):
-        assert banner.splitlines()[0] == f"{access.SCAN_NAME} needs {n} keys to {access.SCAN_PURPOSE}."
-        assert "SAMPLE_KEY_0" in banner.splitlines()[1]
-    assert "12 more" in banners[1]
-    assert banners[2].startswith("Claude Code (not verified) is asking to use ANOTHER_KEY")
+def test_every_allow_on_the_page_shows_the_proof_the_app_will_ask_for():
+    """The window drew a plain Allow for "Just once" and "1 hour", and the app took it with no proof (Liam, 2026-12-22).
+    The rule is answer.rs `proof`; the page draws it, for one key as for sixty."""
+    shown = _run_in_node(_window_source("allowProof", "passwordFrom") + """
+        let biometry = {available: true}, needsPassword = {};
+        const state = {catalog: {workspace_rows: [{id: "main", has_password: true}, {id: "bare", has_password: false}]}};
+        const activeRow = () => state.catalog.workspace_rows[0];
+        const one = {id: "a", keys: ["A"]}, bare = {id: "b", keys: ["A"], workspace: "bare"};
+        const drawn = [allowProof(one), allowProof(bare)];
+        biometry = {available: false};
+        drawn.push(allowProof(one), allowProof(bare));
+        console.log(JSON.stringify(drawn));
+    """)
+    assert shown == ["touch", "touch", "password", ""]
+    page = (REPO / "app/ui/index.html").read_text(encoding="utf-8")
+    assert page.count("${passwordBox(") == 2, "both cards draw the box"
+    main = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    resolve = main[main.index("async fn resolve("):]
+    resolve = resolve[:resolve.index("\n}\n")]
+    assert resolve.index("answer::owner_check") < resolve.index("run(&args)"), "proved before it is answered"
 
 
 def test_the_chevron_opens_a_row_whatever_is_selected():

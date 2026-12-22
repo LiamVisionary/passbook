@@ -166,7 +166,7 @@ def test_a_scan_approval_cannot_be_used_by_a_caller_naming_the_scan(machine, tmp
     access.open_session(duration="7d", keys=["ALPHA"], agent=access.SCAN_AGENT, root=tmp_path, workspace="main")
     for name in (access.SCAN_AGENT, access.SCAN_NAME):
         reply = _as(501, op=operation, app="passbook-stale", agent=name,
-                    scan_purpose=access.SCAN_PURPOSE, reason=access.SCAN_PURPOSE)
+                    reason="find and update old copies of replaced keys on this device")
         assert reply["agent"] == access.unvouched(access.SCAN_AGENT)
         assert not access.session_covers("passbook-stale", "ALPHA", root=tmp_path,
                                          workspace="main", agent=reply["agent"])

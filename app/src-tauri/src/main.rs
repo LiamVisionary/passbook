@@ -1026,116 +1026,35 @@ fn lock(id: Option<String>) -> Result<Value, String> {
     state()
 }
 
-/// Whether an approval lasts long enough that it should take a person, not a click.
-///
-/// Once, or an hour, is answered with one press: it is the common answer and it
-/// ends by itself. A week, a month, or until ended keeps working long after the
-/// window is closed, so where this device can verify its owner it does.
-fn is_standing_grant(remember: &str) -> bool {
-    !matches!(remember.trim(), "" | "15m" | "1h")
-}
-
-/// What Touch ID says it is for. The system puts "PassBook is trying to" in front.
-fn approval_prompt(asking: Option<&str>) -> String {
-    let said: String = asking
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
-    if said.trim().is_empty() { "allow this use of a key".to_string() } else { said.trim().to_string() }
-}
-
-/// What the window must ask before a request for many keys at once is allowed
-/// (`WIDE_REQUEST` in passbook_access.py, 10).
-///
-/// Liam, 2026-12-01: past ten keys the owner ticks that this is not ordinary, and
-/// "they must use their touch ID ... That's a hard requirement ... If they only
-/// have password, then that's fine." The tick is the page's; the proof is here,
-/// and here decides on its own whether a request is wide: from the broker's list,
-/// never from what the page said about it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct WideRequest {
-    /// More keys than an agent that names what it needs asks for.
-    wide: bool,
-    /// The request's vault opens with a password, so a device without Touch ID can still prove its owner.
-    has_password: bool,
-    /// A key's first trip to a website. Its yes is kept for that key and site (passbook_broker._send_allowed),
-    /// so it is a standing answer whatever span the page sent, and is proved like one.
-    send: bool,
-    /// A one-time operation on the request card, also offered by the authorization sheet.
-    operation: bool,
-}
-
-/// Fewer than this is never wide, whatever the state says: a CLI that sent no number gets the shipped one.
-const WIDE_REQUEST_DEFAULT: u64 = 10;
-
-fn wide_request_in(snapshot: &Value, id: &str) -> WideRequest {
-    let limit = snapshot
-        .pointer("/access/wide_request")
-        .and_then(Value::as_u64)
-        .unwrap_or(WIDE_REQUEST_DEFAULT);
-    let item = snapshot
-        .pointer("/broker/pending")
-        .and_then(Value::as_array)
-        .and_then(|items| items.iter().find(|item| item.get("id").and_then(Value::as_str) == Some(id)));
-    let Some(item) = item else {
-        // Not waiting any more: `approve` says so in its own words.
-        return WideRequest::default();
-    };
-    let keys: std::collections::BTreeSet<&str> = item
-        .get("keys")
-        .and_then(Value::as_array)
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let workspace = item.get("workspace").and_then(Value::as_str).unwrap_or("main");
-    let rows = snapshot.pointer("/catalog/workspace_rows").and_then(Value::as_array);
-    let row = rows.and_then(|rows| {
-        rows.iter()
-            .find(|row| row.get("id").and_then(Value::as_str) == Some(workspace))
-            .or_else(|| rows.iter().find(|row| row.get("active").and_then(Value::as_bool) == Some(true)))
-    });
-    WideRequest {
-        wide: keys.len() as u64 > limit,
-        has_password: row.and_then(|row| row.get("has_password")).and_then(Value::as_bool).unwrap_or(false),
-        send: item.get("kind").and_then(Value::as_str) == Some("send"),
-        operation: item.get("operation").and_then(Value::as_bool) == Some(true),
-    }
-}
-
-/// Said when a request for many keys is allowed on a device without Touch ID and no password was typed.
+/// Said when a request is allowed on a device without Touch ID and no password was typed.
 /// The page matches on its start to draw the password box, so the words are fixed.
-const WIDE_NEEDS_PASSWORD: &str = "Type your PassBook password to allow this many keys.";
+const NEEDS_PASSWORD: &str = "Type your PassBook password to allow this.";
 
+/// Answer a waiting request from the window. What an Allow has to prove, and what Touch ID says, are decided in
+/// answer.rs, for this window and for the apps that hand a request over alike: from the service's own list, never
+/// from what the page said about the request.
 #[tauri::command(async)]
-async fn resolve(
-    id: String,
-    approve: bool,
-    remember: String,
-    asking: Option<String>,
-    password: Option<String>,
-) -> Result<Value, String> {
+async fn resolve(id: String, approve: bool, remember: String, password: Option<String>) -> Result<Value, String> {
     let password = Zeroizing::new(password.unwrap_or_default());
-    let wide = if approve {
-        let id = id.clone();
-        tauri::async_runtime::spawn_blocking(move || state().map(|snapshot| wide_request_in(&snapshot, &id)))
-            .await
-            .map_err(|error| format!("Could not wait for {error}"))??
-    } else {
-        WideRequest::default()
-    };
-    let touch = passbook_biometric::status().available;
     let mut proved_by_password = false;
-    if approve && (wide.wide || wide.send || (wide.operation && remember.is_empty()) || is_standing_grant(&remember)) && touch {
-        let prompt = approval_prompt(asking.as_deref());
-        tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
-            .await
-            .map_err(|error| format!("Could not wait for {error}"))??;
-    } else if approve && wide.wide && wide.has_password {
-        if password.is_empty() {
-            return Err(WIDE_NEEDS_PASSWORD.into());
+    if approve {
+        let (asked, span) = (id.clone(), remember.clone());
+        let (proof, prompt) = tauri::async_runtime::spawn_blocking(move || {
+            state().map(|snapshot| answer::owner_check(&snapshot, &asked, &span, passbook_biometric::status().available))
+        })
+        .await
+        .map_err(|error| format!("Could not wait for {error}"))??
+        .ok_or("That request is not waiting any more.")?;
+        match proof {
+            answer::Proof::TouchId => {
+                tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
+                    .await
+                    .map_err(|error| format!("Could not wait for {error}"))??;
+            }
+            answer::Proof::Password if password.is_empty() => return Err(NEEDS_PASSWORD.into()),
+            answer::Proof::Password => proved_by_password = true,
+            answer::Proof::Press => {}
         }
-        proved_by_password = true;
     }
     // `--by window` is recorded beside the answer, so the record says where it was given.
     let mut args = vec!["approve", id.as_str(), "--by", "PassBook window"];
@@ -1358,8 +1277,8 @@ async fn agent_approve(invite_id: String, number: u32) -> Result<Value, String> 
     if waiting["status"].as_str() != Some("matching") {
         return Err("This request is no longer waiting for a number. Start again.".into());
     }
-    let name = approval_prompt(waiting["agentName"].as_str());
-    let prompt = if name == approval_prompt(None) { "let an agent use your keys".to_string() }
+    let name = answer::clean(waiting["agentName"].as_str().unwrap_or(""), 120);
+    let prompt = if name.is_empty() { "let an agent use your keys".to_string() }
                  else { format!("let {name} use your keys") };
     tauri::async_runtime::spawn_blocking(move || passbook_biometric::authenticate(&prompt))
         .await
@@ -1819,82 +1738,6 @@ mod describing_a_sign_in {
         assert!(oauth_add_args("google", "", "  ", false, "", "", "").unwrap_err().contains("client ID"));
         assert!(oauth_add_args("custom", "", "id", false, "https://a", "", "").unwrap_err().contains("token address"));
         assert!(oauth_add_args("google", "work\nx", "id", false, "", "", "").unwrap_err().contains("line break"));
-    }
-}
-
-#[cfg(test)]
-mod answering_many_keys {
-    use super::*;
-    use serde_json::json;
-
-    fn snapshot(keys: usize, limit: Option<u64>, has_password: bool) -> Value {
-        let names: Vec<String> = (0..keys).map(|n| format!("KEY_{n}")).collect();
-        let mut access = json!({});
-        if let Some(limit) = limit {
-            access["wide_request"] = json!(limit);
-        }
-        json!({
-            "access": access,
-            "broker": { "pending": [ { "id": "abc", "keys": names, "workspace": "main" } ] },
-            "catalog": { "workspace_rows": [ { "id": "main", "active": true, "has_password": has_password } ] },
-        })
-    }
-
-    #[test]
-    fn ten_keys_are_ordinary_and_eleven_are_not() {
-        assert!(!wide_request_in(&snapshot(10, Some(10), true), "abc").wide);
-        assert!(wide_request_in(&snapshot(11, Some(10), true), "abc").wide);
-        assert!(wide_request_in(&snapshot(500, Some(10), true), "abc").wide);
-    }
-
-    #[test]
-    fn one_time_operations_are_identified_from_the_waiting_request() {
-        let mut state = snapshot(1, Some(10), true);
-        assert!(!wide_request_in(&state, "abc").operation);
-        state["broker"]["pending"][0]["operation"] = json!(true);
-        assert!(wide_request_in(&state, "abc").operation);
-        assert!(!wide_request_in(&state, "other").operation);
-    }
-
-    #[test]
-    fn a_send_is_known_from_the_brokers_list_not_the_page() {
-        let mut state = snapshot(1, Some(10), true);
-        assert!(!wide_request_in(&state, "abc").send);
-        state["broker"]["pending"][0]["kind"] = json!("send");
-        let send = wide_request_in(&state, "abc");
-        assert!(send.send && !send.wide, "one key going to a new site is a standing answer, not a wide one");
-        assert!(!wide_request_in(&state, "zzz").send, "a request no longer waiting asks for nothing");
-    }
-
-    #[test]
-    fn a_state_that_names_no_limit_gets_the_shipped_one_not_none() {
-        assert!(wide_request_in(&snapshot(11, None, true), "abc").wide);
-    }
-
-    #[test]
-    fn a_key_named_twice_is_one_key() {
-        let mut state = snapshot(6, Some(10), true);
-        let twice: Vec<Value> = (0..12).map(|n| json!(format!("KEY_{}", n % 6))).collect();
-        state["broker"]["pending"][0]["keys"] = json!(twice);
-        assert!(!wide_request_in(&state, "abc").wide);
-    }
-
-    #[test]
-    fn whether_a_password_can_prove_the_owner_comes_from_the_requests_own_vault() {
-        assert!(wide_request_in(&snapshot(20, Some(10), true), "abc").has_password);
-        assert!(!wide_request_in(&snapshot(20, Some(10), false), "abc").has_password);
-        let mut state = snapshot(20, Some(10), false);
-        state["broker"]["pending"][0]["workspace"] = json!("work");
-        state["catalog"]["workspace_rows"] = json!([
-            { "id": "main", "active": true, "has_password": false },
-            { "id": "work", "active": false, "has_password": true },
-        ]);
-        assert!(wide_request_in(&state, "abc").has_password);
-    }
-
-    #[test]
-    fn a_request_that_is_not_waiting_is_left_to_approve_to_refuse() {
-        assert_eq!(wide_request_in(&snapshot(500, Some(10), true), "gone"), WideRequest::default());
     }
 }
 

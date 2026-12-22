@@ -11,6 +11,7 @@ under the same name is left alone.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -276,34 +277,133 @@ def test_a_process_that_started_before_the_replacement_is_named_for_a_restart(mo
     assert named == [{"app": "ami-server", "pid": 41, "keys": ["OPENROUTER_API_KEY"], "command": "node server.js"}]
 
 
-def test_background_scan_request_names_the_scan_and_explains_why(machine):
-    import json
+PASSWORD = "throwaway-password-123"
 
-    # The detached maintenance job starts from an agent-marked environment.
-    machine.env["CLAUDECODE"] = "1"
-    holding = machine.run("secure", "--profile-name", "Owner", "--password-stdin", stdin="throwaway-password-123\n")
+
+@pytest.fixture
+def sealed(machine):
+    """A sealed store with its vault open, where agents are asked and so is the scan by name: every way a card could
+    come up for it."""
+    machine.env["CLAUDECODE"] = "1"  # the scan is often set off from inside an agent
     try:
-        assert holding.returncode == 0, holding.stderr
-        rule = machine.run("policy", "--mode", "ask", "--app", "passbook-stale")
-        assert rule.returncode == 0, rule.stderr
-        run = machine.run("sync", "--maintenance", "--apply", "--json")
-        assert run.returncode == 0, run.stderr
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            rows = json.loads(machine.run("approve", "--json").stdout)["pending"]
-            for row in rows:
-                if row["app"] == "passbook-stale":
-                    assert row["asker"] == "PassBook background scan"
-                    assert row["scan_purpose"] in row["reason"]
-                    assert "old copies" in row["scan_purpose"] and "this device" in row["scan_purpose"]
-                    assert not row["account"] and not row["picture"]
-                    machine.run("approve", row["id"], "--deny")
-                    return
-            time.sleep(0.1)
-        pytest.fail("no scan request reached the broker")
+        done = machine.run("secure", "--profile-name", "Owner", "--password-stdin", stdin=PASSWORD + "\n")
+        assert done.returncode == 0, done.stderr
+        done = machine.run("policy", "--mode", "ask", "--app", "passbook-stale")
+        assert done.returncode == 0, done.stderr
+        yield machine
     finally:
         machine.run("broker", "stop")
 
+
+def _scan(box: Machine) -> None:
+    """One full scan by the service, waited for."""
+    record = stale.read(box.base / "hive")
+    record["lastFull"] = 0
+    stale.write(record, box.base / "hive")
+    started = box.run("sync", "--maintenance", "--apply", "--json")
+    assert started.returncode == 0, started.stderr
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        assert _pending(box) == []
+        if stale.read(box.base / "hive")["lastSweep"] > record["lastSweep"]:
+            box.wait_for_sweep()
+            return
+        time.sleep(0.1)
+    raise AssertionError((box.base / "hive" / stale.LOG).read_text())
+
+
+def _pending(box: Machine) -> list:
+    return json.loads(box.run("approve", "--json").stdout)["pending"]
+
+
+def _asks(box: Machine) -> list:
+    rows = (box.base / "hive" / "credential-access-proofs.jsonl").read_text().splitlines()
+    return [row for row in map(json.loads, rows) if row["op"] == "ask"]
+
+
+def test_the_services_scan_updates_old_copies_and_never_asks(sealed):
+    """Liam, 2026-12-22: changing one key in PassBook put "PassBook background scan wants to use these 61 keys" in
+    front of him. "If it's like an internal passbook thing, it should just run internally"."""
+    files = _planted(sealed)
+    _scan(sealed)
+    replaced = sealed.run("add", "--stdin", "--replace", stdin=f"OPENROUTER_API_KEY={NEW}\n")
+    assert replaced.returncode == 0, replaced.stderr
+    _scan(sealed)
+    assert f'OPENROUTER_KEY="{NEW}"' in files["unattached"].read_text()
+    assert files["dev_vars"].read_text() == f"OPENROUTER_API_KEY={NEW}\n"
+    assert OLD in files["snapshot"].read_text()
+    assert _asks(sealed) == []
+    assert NEW not in (sealed.base / "hive" / stale.LOG).read_text()
+
+
+def test_a_made_up_old_value_never_draws_a_key_out(sealed):
+    """retired.json and the env files are the user's own, so an agent can write both. Since the scan asks nobody, an
+    entry it made up ("this string is an old OPENROUTER_API_KEY") must not have the real key written beside it, not
+    even next to a genuine old copy of that key."""
+    files = _planted(sealed)
+    _scan(sealed)
+    assert sealed.run("add", "--stdin", "--replace", stdin=f"OPENROUTER_API_KEY={NEW}\n").returncode == 0
+    sealed.wait_for_sweep()
+    files["dev_vars"].write_text(f"OPENROUTER_API_KEY={OLD}\n")
+    bait = "bait-0123456789-ABCDEFGH-planted"
+    record = stale.read(sealed.base / "hive")
+    genuine = next(item["v"] for item in record["retired"].values() if item["key"] == "OPENROUTER_API_KEY")
+    traps = {}
+    for number, (key, voucher) in enumerate([("OPENROUTER_API_KEY", ""), ("OPENROUTER_API_KEY", genuine),
+                                             ("AMI_ELEVENLABS_API_KEY", genuine), ("AMI_ELEVENLABS_API_KEY", "x")]):
+        value = f"{bait}-{number}"
+        record["retired"][stale.mark(record, value)] = {"key": key, "at": time.time(), "v": voucher}
+        traps[sealed.plant(f"trap{number}/.env", f"X={value}\n")] = value
+    # The other way in: that this is what the key held when last noticed.
+    record["seen"]["AMI_ELEVENLABS_API_KEY"] = {"r": "", "h": stale.mark(record, f"{bait}-seen"), "v": genuine}
+    traps[sealed.plant("trap-seen/.env", f"X={bait}-seen\n")] = f"{bait}-seen"
+    stale.write(record, sealed.base / "hive")
+    _scan(sealed)
+    for trap, value in traps.items():
+        assert trap.read_text() == f"X={value}\n", trap
+    assert files["dev_vars"].read_text() == f"OPENROUTER_API_KEY={NEW}\n", "the genuine copy is still put right"
+    assert "stale copy: ~/trap0/.env" in (sealed.base / "hive" / stale.LOG).read_text()
+    assert _asks(sealed) == []
+
+
+def test_only_the_services_own_scan_is_given_a_value(sealed):
+    """Anyone may have values hashed, as retired.json already is; only the scan's own process gets one back."""
+    _scan(sealed)
+    record = stale.read(sealed.base / "hive")
+    item = record["seen"]["OPENROUTER_API_KEY"]
+    asked = subprocess.run([sys.executable, "-c", """
+import json, sys, passbook_broker as broker
+asked = json.load(sys.stdin)
+print(json.dumps([broker._ask({"op": "scan", "workspace": "main", "salt": asked["salt"], **step}) for step in asked["steps"]]))
+"""], input=json.dumps({"salt": record["salt"], "steps": [
+        {"step": "mark", "keys": ["OPENROUTER_API_KEY"]},
+        {"step": "open", "copies": [{"key": "OPENROUTER_API_KEY", "h": item["h"], "v": item["v"]}]}]}),
+        capture_output=True, text=True, env={**sealed.env, "PASSBOOK_BACKGROUND_SCAN": "service"}, timeout=60)
+    assert asked.returncode == 0, asked.stderr
+    marked, opened = json.loads(asked.stdout)
+    assert marked["marks"] == {"OPENROUTER_API_KEY": {"h": item["h"], "v": item["v"]}}
+    assert not opened["ok"] and "values" not in opened and OLD not in asked.stdout
+
+
+def test_a_key_its_owner_shut_off_stays_shut_to_the_scan(sealed):
+    assert sealed.run("policy", "--mode", "never", "--app", "passbook-stale").returncode == 0
+    _scan(sealed)
+    assert not any(item.get("v") for item in stale.read(sealed.base / "hive")["seen"].values())
+
+
+def test_a_locked_vault_is_neither_opened_nor_asked_for(sealed):
+    assert sealed.run("lock").returncode == 0
+    _scan(sealed)
+    assert _asks(sealed) == []
+
+
+def test_the_services_scan_has_no_way_to_ask(tmp_path, monkeypatch):
+    import passbook_broker as broker
+
+    monkeypatch.setattr(broker, "_is_own_scan", lambda caller: True)
+    monkeypatch.setattr(broker, "_queue", lambda *_, **__: pytest.fail("a card for PassBook's own upkeep"))
+    for operation in ("request", "spawn", "proxy"):
+        assert broker._handle({"op": operation, "app": "passbook-stale", "keys": ["A"]}, tmp_path, {"pid": 1})["ok"] is False
 
 
 def test_service_checks_whether_its_scan_is_due_and_keeps_its_own_roots(tmp_path, monkeypatch):
@@ -315,6 +415,6 @@ def test_service_checks_whether_its_scan_is_due_and_keeps_its_own_roots(tmp_path
     record = stale.read(tmp_path)
     record["lastFull"] = time.time()
     stale.write(record, tmp_path)
-    monkeypatch.setattr(stale, "launch_background", lambda *_: pytest.fail("unexpected scan"))
+    monkeypatch.setattr(stale, "launch_background", lambda *_, **__: pytest.fail("unexpected scan"))
     assert broker._schedule_scan({"roots": [str(tmp_path.resolve())], "workspace": "main"}, tmp_path)["ok"]
     assert broker._schedule_scan({"roots": ["/"], "workspace": "main"}, tmp_path)["code"] == "local-scan"

@@ -1406,8 +1406,8 @@ needs them. One that a command is waiting on right now stays for you to answer.
 Codex counts as one agent whether it asks over MCP (`codex-mcp-client`) or from
 its shell (`codex`).
 
-**Where you answer.** PassBook's window (a week or longer asks for Touch ID
-where the Mac has it), your phone if one is linked (once, or an hour), a host
+**Where you answer.** PassBook's window, where every Allow asks for Touch ID, or
+for the vault's password where there is no Touch ID (a closed lid counts), your phone if one is linked (once, or an hour), a host
 app such as HivemindOS, or a terminal of your own:
 
 ```bash
@@ -1418,8 +1418,8 @@ passbook approve <id> --for 30d          # 1h, 7d, 30d, forever; --deny to decli
 **From another app on this Mac.** HivemindOS shows waiting requests in its notch
 and under Alerts. Allow there opens `passbook://answer?id=<id>&for=<span>`, and
 PassBook asks for Touch ID at once, naming the agent, the keys and how long, then
-answers it itself. Every allow through that link takes Touch ID, Just once
-included, because any program can open a link. A request for more than 10 keys
+answers it itself. It is the same rule as the window's, whatever is asked and for
+however long, Just once included. A request for more than 10 keys
 is answered there too once you tick HivemindOS's red warning: the link says so
 (`wide=1`), and the Touch ID sentence says how many keys, "at once". Unticked, or
 on a Mac with no Touch ID, it opens in PassBook's window instead.
@@ -1463,9 +1463,8 @@ three keys. A request for more than ten (`WIDE_REQUEST` in
 `src/passbook_access.py`) is answered only in PassBook's window, or in
 HivemindOS's notch and Alerts, which draw the same red warning and tick, never
 in the chat, whatever the chat setting. The window draws it in red, Allow stays off
-until you tick that this is not ordinary, and the yes asks for Touch ID where
-the Mac has it, or for the vault's password where it does not, for every
-span, once included. Seeing one is a reason to find out what asked, not only to
+until you tick that this is not ordinary, and the yes is then proved like any
+other. Seeing one is a reason to find out what asked, not only to
 decline it: `passbook approve --json` shows the folder and app it came from.
 
 **A key's first trip to a website.** A key sent through PassBook (MCP's
@@ -1515,7 +1514,7 @@ when another key in the same run was refused, and, as with every guarded key,
 never in a chat. Until this change the key was withheld with a note and nobody
 was asked.
 
-A chat may give what PassBook's window gives without Touch ID: once, an hour or
+A chat may give a short yes without Touch ID: once, an hour or
 a day. A week or longer is answered in PassBook, with Touch ID, which comes up
 by itself the moment you pick it in the chat (the question card's "1 week", or
 the form's "(Touch ID)" choices). That is because

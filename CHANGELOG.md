@@ -4,6 +4,30 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### PassBook's own upkeep never asks you for keys
+
+Changing one key in PassBook's window could bring up a card saying "PassBook background scan" wants to use 61 keys.
+That was PassBook itself, looking for old copies of the key just replaced, held to the rule for agents.
+
+- **The scan for old copies runs without a card**, whatever the rules for agents say. A key you shut off with "never",
+  or limited to another app, workspace or project, stays shut to it. A locked vault is left locked.
+- **The scan is no longer given your keys.** PassBook's service makes the salted hashes it searches by, and hands over a
+  current value only for a file that holds a real old value of that key. A made-up entry in the scan's record, which any
+  program running as you could write, gets nothing; such a copy is reported in `stale.log` and left as it was.
+- **Replacing or rotating a key no longer asks for the old value**, or for the other keys you replaced lately.
+- Old values remembered before this version are reported, not changed, by the background scan. `passbook stale --fix`
+  still changes them.
+
+### Every Allow is proved the same way
+
+The window and HivemindOS's notch followed two rules. The notch asked for Touch ID every time. The window asked only from a
+week up, and with Touch ID unavailable (a closed lid) it took even "Until I end it" on a press alone.
+
+- **Every Allow asks for Touch ID**, in the window and from the notch, for any key and any length of time.
+- **With no Touch ID, the window asks for your PassBook password.** A device with neither goes by the press, as before.
+- **Touch ID says the same sentence** wherever you pressed Allow, and says it rightly for a change to a key and for a
+  request that is let through once.
+
 ## [1.10.98] — 2026-12-22
 
 ### A yes to one AWS request is for that request

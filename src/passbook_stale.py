@@ -51,6 +51,8 @@ LOG = "stale.log"
 LOG_LIMIT = 1_000_000
 BACKUPS = "stale-backups"
 LOCK = "stale.lock"
+#: Set on a background scan by whoever started it: "service" or "local" (`launch_background`).
+BACKGROUND_ENV = "PASSBOOK_BACKGROUND_SCAN"
 VERSION = 2
 MIN_LENGTH = 16
 BACKUP_DAYS = 30
@@ -152,13 +154,49 @@ def notice(record: dict, values: Mapping[str, str], raw: Mapping[str, str], *, n
         current = mark(record, value) if retirable(value) else ""
         before = (record["seen"].get(key) or {}).get("h") or ""
         if before and before != current:
-            record["retired"][before] = {"key": key, "at": when}
+            _retired(record, before, key, when)
             gone.append(key)
         record["seen"][key] = {"r": _raw_mark(record, raw[key]), "h": current}
+    _drop_held(record)
+    return gone
+
+
+def _retired(record: dict, hashed: str, key: str, when: float) -> None:
+    """Retire one hash, with the service's voucher for it when it has one (`notice_marks`)."""
+    seen = record["seen"].get(key) or {}
+    voucher = seen.get("v") if seen.get("h") == hashed else (record["retired"].get(hashed) or {}).get("v")
+    record["retired"][hashed] = {"key": key, "at": when, **({"v": voucher} if voucher else {})}
+
+
+def unvouched(record: dict, raw: Mapping[str, str]) -> list[str]:
+    """Keys the service's own scan has to look at: changed, or last noticed by a program other than the service."""
+    seen = record["seen"]
+    return sorted((set(changed(record, raw)) | {key for key in raw if "v" not in (seen.get(key) or {})}) - RECORDS)
+
+
+def notice_marks(record: dict, marks: Mapping[str, Mapping[str, str]], raw: Mapping[str, str], *,
+                 now: float | None = None) -> list[str]:
+    """`notice`, from hashes the service made and vouches for, so the scan itself never holds a value to do it."""
+    when = time.time() if now is None else now
+    gone: list[str] = []
+    for key, item in marks.items():
+        if key not in raw or key in RECORDS:
+            continue
+        current = str(item.get("h") or "")
+        before = (record["seen"].get(key) or {}).get("h") or ""
+        if before and before != current:
+            _retired(record, before, key, when)
+            gone.append(key)
+        record["seen"][key] = {"r": _raw_mark(record, raw[key]), "h": current, "v": str(item.get("v") or "")}
+    _drop_held(record)
+    return gone
+
+
+def _drop_held(record: dict) -> None:
+    """A value some key holds is not an old one."""
     held = {item.get("h") for item in record["seen"].values() if item.get("h")}
     for hashed in [hashed for hashed in record["retired"] if hashed in held]:
         record["retired"].pop(hashed)
-    return gone
 
 
 def retire(record: dict, key: str, value: str, *, now: float | None = None) -> bool:
@@ -168,7 +206,7 @@ def retire(record: dict, key: str, value: str, *, now: float | None = None) -> b
     hashed = mark(record, value)
     if hashed in {item.get("h") for name, item in record["seen"].items() if name != key}:
         return False  # another key still holds it: not stale
-    record["retired"][hashed] = {"key": key, "at": time.time() if now is None else now}
+    _retired(record, hashed, key, time.time() if now is None else now)
     return True
 
 
@@ -292,7 +330,7 @@ def scan(file: str, record: dict) -> list[dict]:
             continue
         hashed = mark(record, split[1])
         if hashed in retired:
-            hits.append({"line": number, "var": matched.group("name"), "key": retired[hashed]["key"]})
+            hits.append({"line": number, "var": matched.group("name"), "key": retired[hashed]["key"], "h": hashed})
     return hits
 
 
@@ -436,6 +474,24 @@ def sweep(record: dict, current: Mapping[str, str], *, files: Iterable[str], fix
     return report
 
 
+def copies(record: dict, files: Iterable[str]) -> list[dict]:
+    """The old values FILES still hold where a sweep would replace them, once each, with the service's voucher."""
+    found: dict[str, dict] = {}
+    for file in files:
+        real = os.path.realpath(file)
+        if not is_snapshot(Path(file)) and not is_snapshot(Path(real)):
+            for hit in scan(real, record):
+                found[hit["h"]] = {"key": hit["key"], "h": hit["h"],
+                                   "v": str(record["retired"][hit["h"]].get("v") or "")}
+    return [found[hashed] for hashed in sorted(found)]
+
+
+def only(record: Mapping[str, Any], hashes: Iterable[str]) -> dict[str, Any]:
+    """RECORD with no old values but these."""
+    kept = set(hashes)
+    return {**record, "retired": {hashed: item for hashed, item in record["retired"].items() if hashed in kept}}
+
+
 def holders(keys_retired: Mapping[str, float]) -> list[dict]:
     """Running processes the broker handed a retired key to before it was replaced: they still hold the old
     value. PassBook has no way to restart them, so they are named for the owner."""
@@ -506,8 +562,12 @@ def log_handle(where: Path | None = None) -> int:
     return os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
 
 
-def launch_background(environ: Mapping[str, str], where: Path, *, cwd: Path | None = None) -> subprocess.Popen:
-    """Start only the installed scan command. Its inputs and log stay on this machine."""
+def launch_background(environ: Mapping[str, str], where: Path, *, cwd: Path | None = None,
+                      service: bool = False) -> subprocess.Popen:
+    """Start only the installed scan command. Its inputs and log stay on this machine.
+
+    `service`: PassBook's service is starting its own scan, which it answers itself (passbook_broker `_scan_step`).
+    Any other background scan works from what is stored in plain text. Neither one ever asks the owner."""
     import passbook
     import passbook_access as access
 
@@ -517,8 +577,7 @@ def launch_background(environ: Mapping[str, str], where: Path, *, cwd: Path | No
            if name not in held and name not in inherited}
     cli = Path(__file__).resolve().with_name("passbook_cli.py")
     env["PYTHONPATH"] = str(cli.parent)
-    # Until the service identifies its child, this is only a claim (including on an older service).
-    env["PASSBOOK_AGENT"] = access.unvouched(access.SCAN_AGENT)
+    env[BACKGROUND_ENV] = "service" if service else "local"
     with os.fdopen(log_handle(where), "ab") as log:
         return subprocess.Popen([sys.executable, str(cli), "stale", "--fix", "--quiet", "--app", "passbook-stale"],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, cwd=cwd,

@@ -513,16 +513,9 @@ def cmd_add(args: argparse.Namespace) -> int:
     existing = [k for k in values if k in held]
     if args.replace:
         _merge_metadata(values, existing)
-    # What the replaced keys held, so copies of it can be found once they are replaced (passbook_stale.py).
-    replaced_from = {}
+    # So copies of what they held can be found once they are replaced (passbook_stale.py).
     if args.replace and existing:
-        try:
-            import passbook_stale
-
-            if not passbook_stale.off():
-                replaced_from = _current_plain(existing, caller("passbook-add", args))
-        except Exception:  # noqa: BLE001
-            replaced_from = {}
+        _stale_before_replace(existing)
     who = caller("passbook-add", args)
     if fresh and not _confirm_change("add", fresh, reason="add a new credential", app=who):
         return 1
@@ -542,9 +535,9 @@ def cmd_add(args: argparse.Namespace) -> int:
     for name, label in (("added", "added"), ("updated", "replaced"), ("kept", "already set, unchanged")):
         if result[name]:
             print(f"{label}: {', '.join(result[name])}")
-    if replaced_from and result["updated"]:
-        _stale_after_replace({key: replaced_from[key] for key in result["updated"] if key in replaced_from},
-                             sweep=False, news={key: values[key] for key in result["updated"] if key in values}, app=who)
+    if result["updated"]:
+        _stale_after_replace(result["updated"], sweep=False,
+                             news={key: values[key] for key in result["updated"] if key in values})
     if result["kept"] and not args.replace:
         sys.stdout.flush()
         print("\nPass --replace to overwrite a key another app may be using.", file=sys.stderr)
@@ -1787,7 +1780,7 @@ def _rotate(args: argparse.Namespace) -> int:
         if not pending.get("restored"):
             if not _confirm_change("modify", [key], reason="roll back a rotation", app=who):
                 return 1
-            replacing = _current_plain([key], who)
+            _stale_before_replace([key])
             try:
                 result = passbook.set_values({key: pending["previous"]}, overwrite=True,
                                              exact=True, path=Path(pending["path"]))
@@ -1795,8 +1788,7 @@ def _rotate(args: argparse.Namespace) -> int:
                 return _fail(f"Could not put the previous value back: {error}")
             _record_write_age(result)
             # The other way round: copies the sweep moved to the new value go back to the old one.
-            if replacing.get(key):
-                _stale_after_replace(replacing, sweep=True, app=who)
+            _stale_after_replace([key], sweep=True)
             pending["restored"] = True
             state[key] = pending
             services.write_rotations(state)
@@ -1886,14 +1878,9 @@ def _rotate(args: argparse.Namespace) -> int:
     except services.ServiceError as error:
         return _fail(str(error))
 
-    # The value being replaced, in the clear, to find its copies once it is (passbook_stale.py). Read now:
-    # afterwards the broker, which opens values by name, would hand over the new one.
-    try:
-        import passbook_stale
-
-        replaced = {} if passbook_stale.off() else _current_plain([key], who)
-    except Exception:  # noqa: BLE001
-        replaced = {}
+    # The value being replaced, as a hash, to find its copies once it is (passbook_stale.py). Taken now:
+    # afterwards the service, which opens values by name, would hash the new one.
+    remembered = _stale_before_replace([key])
     # Kept BEFORE the store changes, so there is no moment at which the old
     # value exists nowhere.
     state[key] = {"startedAt": time.time(), "path": str(target), "previous": previous,
@@ -1917,9 +1904,8 @@ def _rotate(args: argparse.Namespace) -> int:
     print(f"replaced: {key}")
     _note_new_owner(key, fresh)
     # Every copy of the old value in an env file on this machine, found by value (passbook_stale.py).
-    if replaced.get(key):
-        _stale_after_replace(replaced, sweep=True, news={key: fresh}, app=who)
-    elif "passbook_stale" in sys.modules and not sys.modules["passbook_stale"].off():
+    _stale_after_replace([key], sweep=True, news={key: fresh})
+    if not remembered:
         print(f"note: the old value of {key} could not be read here, so its copies are found only if an earlier "
               f"`passbook stale` saw it", file=sys.stderr)
     if not getattr(args, "no_sync", False):
@@ -2000,20 +1986,56 @@ def _plain(name: str, stored: str) -> str:
     return "" if str(stored or "").startswith("hive-sealed:") else str(stored or "")
 
 
-def _current_plain(keys: Iterable[str], app: str) -> dict[str, str]:
-    """What these keys hold right now, in the clear, through the broker for sealed ones. A key that cannot be
-    opened here is left out (the next `passbook stale` notices it from its value hash)."""
-    raw = _store_raw()
-    names = [key for key in keys if key in raw]
-    out = {key: raw[key] for key in names if not str(raw[key]).startswith("hive-sealed:")}
-    sealed = [key for key in names if key not in out]
-    if sealed:
-        try:
-            got = passbook.request(sealed, app=app, reason="remember the value being replaced") or {}
-        except Exception:  # noqa: BLE001
-            got = {}
-        out.update({key: value for key, value in got.items() if value and not str(value).startswith("hive-sealed:")})
-    return out
+def _split_sealed(raw: Mapping[str, str], keys: Iterable[str]) -> tuple[dict[str, str], list[str]]:
+    """What these keys hold in plain text, and the names of the sealed ones."""
+    held = {key: str(raw[key]) for key in keys if raw.get(key)}
+    plain = {key: value for key, value in held.items() if not value.startswith("hive-sealed:")}
+    return plain, sorted(set(held) - set(plain))
+
+
+def _scan_ask(step: str, field: str, items: list, record: dict) -> list[dict]:
+    """The service's answers to one step of the scan (passbook_broker `_scan_step`), asked in parts that fit a
+    message. Empty when PassBook is locked, not running or older than this: nothing is asked of the owner."""
+    import passbook_broker
+    import passbook_stale
+
+    passbook_stale._salt(record)  # made here on a first look, and kept with the record
+    answers = []
+    for start in range(0, len(items), 150):
+        reply = passbook_broker._ask({"op": "scan", "step": step, field: items[start:start + 150],
+                                      "salt": record["salt"], "workspace": passbook.workspace(),
+                                      "project": passbook.project()}, timeout=30)
+        if not reply or not reply.get("ok"):
+            break
+        answers.append(reply)
+    return answers
+
+
+def _stale_notice(record: dict, raw: Mapping[str, str], keys: Iterable[str]) -> None:
+    """Remember what these keys hold now, as hashes. The service hashes the sealed ones: no value is handed over
+    for it, so nobody is asked for one."""
+    import passbook_stale
+
+    plain, sealed = _split_sealed(raw, keys)
+    passbook_stale.notice(record, plain, raw)
+    for answer in _scan_ask("mark", "keys", sealed, record):
+        passbook_stale.notice_marks(record, answer.get("marks") or {}, raw)
+
+
+def _stale_before_replace(keys: Iterable[str]) -> bool:
+    """Right before this command replaces keys: remember what they hold. False when one could not be read (PassBook
+    is locked, say). Never stops the write."""
+    try:
+        import passbook_stale
+
+        if passbook_stale.off():
+            return True
+        record, raw = passbook_stale.read(), _store_raw()
+        _stale_notice(record, raw, keys)
+        passbook_stale.write(record)
+        return not set(passbook_stale.changed(record, raw)).intersection(keys)
+    except Exception:  # noqa: BLE001 — the replacement matters more than finding its copies
+        return False
 
 
 def _stale_report(report: list[dict], holding: list[dict], *, quiet: bool = False) -> None:
@@ -2033,10 +2055,10 @@ def _stale_report(report: list[dict], holding: list[dict], *, quiet: bool = Fals
         print("No stale copy of a replaced key was found.")
 
 
-def _stale_after_replace(retire: dict[str, str], *, sweep: bool, news: dict[str, str] | None = None,
-                         app: str = "passbook-stale") -> None:
-    """Right after this command replaced keys: remember their old values as retired and their new ones as
-    current, then sweep (in this process for `rotate`, in the background for `add`). Never fails the write."""
+def _stale_after_replace(keys: Iterable[str], *, sweep: bool, news: Mapping[str, str] | None = None) -> None:
+    """Right after this command replaced keys (`_stale_before_replace` came first): their old values are retired and
+    their new ones, `news` where this command holds them, are current. Then sweep for the old ones, in this process
+    for `rotate` and in the background for `add`. Never fails the write."""
     try:
         import passbook_stale
 
@@ -2044,11 +2066,11 @@ def _stale_after_replace(retire: dict[str, str], *, sweep: bool, news: dict[str,
             return
         record = passbook_stale.read()
         raw = _store_raw()
-        news = dict(news) if news is not None else _current_plain(list(retire), app)
-        for key, old in retire.items():
-            if old and old != news.get(key):
-                passbook_stale.retire(record, key, old)
-        passbook_stale.notice(record, {key: value for key, value in news.items() if value}, raw)
+        if news is None:
+            news, _ = _split_sealed(raw, keys)
+            _stale_notice(record, raw, keys)
+        else:
+            passbook_stale.notice(record, {key: value for key, value in news.items() if value}, raw)
         passbook_stale.write(record)
         if not record["retired"]:
             return
@@ -2059,9 +2081,9 @@ def _stale_after_replace(retire: dict[str, str], *, sweep: bool, news: dict[str,
         if not files:
             _stale_in_background()
             return
-        wanted = {item["key"] for item in record["retired"].values()}
-        current = {**_current_plain(sorted(wanted - set(news)), app), **news}
-        report = passbook_stale.sweep(record, current, files=files, fix=True)
+        # Only what was just replaced, whose new value is in hand. The background scan looks for the rest.
+        mine = passbook_stale.only(record, [hashed for hashed, item in record["retired"].items() if news.get(item["key"])])
+        report = passbook_stale.sweep(mine, news, files=files, fix=True)
         record["lastSweep"] = time.time()
         passbook_stale.write(record)
         if report:
@@ -2103,6 +2125,26 @@ def _stale_in_background() -> None:
         print(f"Could not start the background scan: {error}", file=sys.stderr)
 
 
+def _background_sweep(record: dict, current: Mapping[str, str], files: list[str], *, fix: bool,
+                      service: bool) -> list[dict]:
+    """The sweep of a background scan. It writes a sealed key only into copies the service confirms held an old value
+    of that key: retired.json alone is not that confirmation, since any program here can write it. A copy that is
+    not confirmed is reported, and `passbook stale --fix` puts it right."""
+    import passbook_stale
+
+    copies = passbook_stale.copies(record, files) if fix else []
+    current = {key: value for key, value in current.items() if value}
+    known = {item["h"] for item in copies if item["key"] in current}
+    if service:
+        for answer in _scan_ask("open", "copies", [item for item in copies if item["key"] not in current], record):
+            current.update(answer.get("values") or {})
+            known.update(answer.get("known") or [])
+    fixable = passbook_stale.only(record, known)
+    rest = passbook_stale.only(record, set(record["retired"]) - known)
+    return (passbook_stale.sweep(fixable, current, files=files, fix=fix)
+            + passbook_stale.sweep(rest, {}, files=files, fix=False))
+
+
 def cmd_stale(args: argparse.Namespace) -> int:
     """Copies of replaced keys left in env files on this machine, found by value and fixed (passbook_stale.py).
 
@@ -2136,7 +2178,15 @@ def cmd_stale(args: argparse.Namespace) -> int:
                 for key, item in services.read_rotations().items() if isinstance(item, dict) and not item.get("restored")}
     wanted = sorted((set(passbook_stale.changed(record, raw))
                      | {item["key"] for item in record["retired"].values()}) & set(raw))
-    got = _balance_values(who, wanted, reason=STALE_REASON) if wanted else ({}, set())
+    # PassBook's own upkeep: it never asks anyone for a key. The service's scan has the service hash them, and any
+    # other background scan works from what is in plain text (passbook_broker `_scan_step`).
+    background = os.environ.get(passbook_stale.BACKGROUND_ENV, "")
+    plain, sealed = _split_sealed(raw, raw)
+    if background:
+        wanted = sorted(set(wanted) & set(plain))
+        got = plain, set()
+    else:
+        got = _balance_values(who, wanted, reason=STALE_REASON) if wanted else ({}, set())
     if isinstance(got, int):
         return got  # a guarded key: the broker ran this command again, holding the values, and it did the work
     # Only the process that does the work holds the lock: taken before the values were open, it was held by the
@@ -2154,6 +2204,10 @@ def cmd_stale(args: argparse.Namespace) -> int:
     values, brokered = got
     _record_run_reads(who, STALE_REASON, wanted, values, brokered)
     passbook_stale.notice(record, values, raw)
+    if background == "service":
+        due = sorted(set(passbook_stale.unvouched(record, raw)) & set(sealed))
+        for answer in _scan_ask("mark", "keys", due, record):
+            passbook_stale.notice_marks(record, answer.get("marks") or {}, raw)
     # A key this command may not open (one limited to other apps, say) is never noticed, so a copy of its old
     # value would never be found: said, never passed over.
     unopened = sorted(key for key in wanted if key not in passbook_stale.RECORDS
@@ -2180,7 +2234,10 @@ def cmd_stale(args: argparse.Namespace) -> int:
         files = sorted(set(record["files"]) | set(passbook_stale.attached_files()))
         current = {key: values.get(key) or _plain(key, raw.get(key, ""))
                    for key in {item["key"] for item in record["retired"].values()}}
-        report = passbook_stale.sweep(record, current, files=files, fix=args.fix)
+        if background:
+            report = _background_sweep(record, current, files, fix=args.fix, service=background == "service")
+        else:
+            report = passbook_stale.sweep(record, current, files=files, fix=args.fix)
     record["lastSweep"] = time.time()
     passbook_stale.write(record)
     passbook_stale.prune_backups()

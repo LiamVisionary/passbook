@@ -453,9 +453,9 @@ def mode_for(app: str, key: str, policy: Mapping[str, Any], *, agent: bool = Fal
 # in a shell profile, and then every command on the machine would be an agent.
 
 AGENTS_APP = "@agents"
+# PassBook's own scan never asks (passbook_broker `_scan_step`). Its name is kept so that nothing else can ask under it.
 SCAN_AGENT = "passbook-background-scan"
 SCAN_NAME = "PassBook background scan"
-SCAN_PURPOSE = "find and update old copies of replaced keys on this device"
 AGENT_LABELS = {SCAN_AGENT: SCAN_NAME, "claude-code": "Claude Code", "codex": "Codex", "cursor": "Cursor",
                 "gemini-cli": "Gemini CLI", "hermes": "Hermes"}
 _AGENT_SIGNS = (("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"),
@@ -1937,9 +1937,9 @@ def decide_key(app: str, key: str, policy: Mapping[str, Any], *, root: Path | No
 # an agent set on cheating could produce the same answer itself. The window's
 # answer cannot be made that way, and Touch ID there cannot be made at all.
 #
-# So a chat may give what the window gives without Touch ID: once, an hour, a
-# day (Liam, 2026-11-30: duration buttons in the chat, "Like the window"). A week
-# or longer is the window's to answer, with Touch ID. Every
+# So a chat may give a short yes: once, an hour, a day (Liam, 2026-11-30: duration
+# buttons in the chat). A week or longer is the window's to answer. The window and
+# the notch ask for Touch ID every time (app/src-tauri/src/answer.rs `proof`). Every
 # chat answer is recorded as one. The owner's setting is whether chats are asked:
 #
 #   off     the chat is never asked; the window, a phone or the host app answers
@@ -1965,10 +1965,9 @@ def set_chat_answers(mode: str, policy: MutableMapping[str, Any]) -> str:
 
 
 def chat_choices(policy: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The spans a chat answer may pick: what the window gives without Touch ID (once, an hour).
+    """The spans a chat may give by itself, with no Touch ID: once, an hour, anything short of a week.
 
-    Liam, 2026-11-30, choosing duration buttons in the chat: "Like the window". The
-    window asks for Touch ID from a week on, so a chat may give anything shorter.
+    Liam, 2026-11-30, choosing duration buttons in the chat.
     """
     if chat_answers(policy) == "off":
         return []

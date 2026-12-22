@@ -38,6 +38,7 @@ POLL = 1.5
 PICKUP_SECONDS = 20
 # How long PassBook gets to say where a request is. It looks every two seconds once it has taken one.
 STATUS_SECONDS = 12
+SEND_AGAIN = (0.5, 1.0, 2.0, 4.0)  # seconds between tries when the relay fails or cannot be reached
 
 
 def home() -> Path:
@@ -237,14 +238,29 @@ def _active(opener=None) -> dict[str, Any]:
 
 def _post(kind_payload: Mapping[str, Any], owner: Mapping[str, Any], wait_seconds: float, me: Mapping[str, Any],
           opener=None) -> tuple[str, int, dict[str, Any]]:
-    """Seal one request to PassBook and leave it on the relay: (its id, the relay's status, the relay's answer)."""
+    """Seal one request to PassBook and leave it on the relay: (its id, the relay's status, the relay's answer).
+
+    A relay that fails for a moment is asked again with the same id. It keeps one request per id, so none runs twice."""
     rid = pa.b64(os.urandom(16))
     payload = {**kind_payload, "rid": rid, "at": _now(), "wait": int(min(wait_seconds, pa.DEFAULT_WAIT)),
                "room": pa.MAX_ANSWER}
     box = pa.seal_box(payload, sign_private=me["_sign_private"], from_did=me["did"], to_did=owner["owner"],
                       to_seal=owner["ownerSeal"], rid=rid)
-    status, sent = pa.relay_call(owner["relay"], "POST", f"/api/passbook/agents/{me['did']}/requests?owner={owner['owner']}",
-                                 {"id": rid, "box": box}, me, opener=opener)
+    path = f"/api/passbook/agents/{me['did']}/requests?owner={owner['owner']}"
+    unsure = False  # an earlier try may have arrived although its reply did not
+    for pause in (*SEND_AGAIN, None):
+        try:
+            status, sent = pa.relay_call(owner["relay"], "POST", path, {"id": rid, "box": box}, me, opener=opener)
+        except pa.AgentError:
+            if pause is None:
+                raise
+            status, sent = 0, {}
+        if status == 409 and unsure:
+            return rid, 200, {"ok": True, "id": rid}
+        if pause is None or 0 < status < 500:
+            break
+        unsure = True
+        time.sleep(pause)
     return rid, status, sent
 
 

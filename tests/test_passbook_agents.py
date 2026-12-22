@@ -768,6 +768,7 @@ def _while_serving(ask, *, use=_done, seconds=25):
 @pytest.fixture
 def quick(monkeypatch):
     monkeypatch.setattr(client, "STATUS_SECONDS", 5)
+    monkeypatch.setattr(client, "SEND_AGAIN", (0.05, 0.05))
     monkeypatch.setattr(client, "PICKUP_SECONDS", 3)  # `at` is kept to the second
     monkeypatch.setattr(pa, "_WORKING", {})
     monkeypatch.setattr(pa, "_ANSWERS", {})
@@ -919,6 +920,43 @@ def test_an_answer_lost_on_its_way_is_read_again_and_nothing_runs_twice(world, q
     monkeypatch.setattr(pa, "relay_call", drop)
     answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5), use=lambda *a, **k: ran.append(1) or _done())
     assert answer == {"ok": True, "result": {"status": 200, "body": "done"}} and lost and len(ran) == 1
+
+
+@pytest.mark.parametrize("arrived", [False, True])
+@pytest.mark.parametrize("fault", [500, None])
+def test_a_request_the_relay_fails_to_take_is_sent_again_and_runs_once(world, quick, monkeypatch, fault, arrived):
+    _connected(world)
+    real, failed, ran = pa.relay_call, [], []
+
+    def flaky(relay, method, path, *args, **kwargs):
+        if method == "POST" and "/requests?" in path and not failed:
+            failed.append(1)
+            if arrived:
+                assert real(relay, method, path, *args, **kwargs)[0] == 200
+            if fault is None:
+                raise pa.AgentError("connection lost", "relay-unreachable")
+            return fault, {"ok": False, "error": "Something went wrong on our side. Try again in a moment."}
+        return real(relay, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "relay_call", flaky)
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5), use=lambda *a, **k: ran.append(1) or _done())
+    assert answer == {"ok": True, "result": {"status": 200, "body": "done"}} and failed and len(ran) == 1
+
+
+def test_a_relay_that_stays_down_is_said_to_be_down(world, quick, monkeypatch):
+    _connected(world)
+    real, tries = pa.relay_call, []
+
+    def down(relay, method, path, *args, **kwargs):
+        if method == "POST" and "/requests?" in path:
+            tries.append(1)
+            return 500, {"ok": False, "error": "Something went wrong on our side. Try again in a moment."}
+        return real(relay, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "relay_call", down)
+    with pytest.raises(pa.AgentError, match="went wrong on our side"):
+        client.use(MODELS, wait_seconds=5)
+    assert len(tries) == 3
 
 
 # ── and the agent says what is really happening ────────────────────────────

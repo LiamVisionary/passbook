@@ -483,6 +483,18 @@ def try_lock(where: Path | None = None):
     return handle
 
 
+def wait_idle(where: Path | None = None, *, seconds: float = 60.0) -> bool:
+    """Wait for the run that holds the lock to finish. False when it is still going after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        lock = try_lock(where)
+        if lock is not None:
+            lock.close()
+            return True
+    return False
+
+
 def log_handle(where: Path | None = None) -> int:
     """The background run's log (files and variable names only), started afresh once it passes 1 MB."""
     target = Path(where or root()) / LOG

@@ -2143,7 +2143,12 @@ def cmd_stale(args: argparse.Namespace) -> int:
     # parent while the broker's child (above) found it taken and stopped, so nothing was ever swept.
     lock = passbook_stale.try_lock(root)  # held for the whole run
     if lock is None:
-        print("A sweep is already running.")
+        # Someone asking gets an answer: every rotation starts a run, so "already running" was the usual reply
+        # right after one. Asked again from the start, since that run may have read or changed what was read here.
+        if not args.quiet and not getattr(args, "waited", False) and passbook_stale.wait_idle(root):
+            args.waited = True
+            return cmd_stale(args)
+        print(json.dumps({"running": True}) if args.json else "A sweep is already running.")
         return 0
     record = passbook_stale.read()
     values, brokered = got

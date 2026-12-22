@@ -139,6 +139,26 @@ def test_a_rotation_leaves_no_copy_of_the_old_value_in_any_env_file(machine):
         ("~/ami-stream-build/.env.local.bak-20261125", "snapshot")]
 
 
+def test_asking_while_a_sweep_runs_waits_for_it_and_answers(machine):
+    """Every rotation starts a background sweep. Asked for a report just then, it said "A sweep is already running."
+    even to --json, which failed two releases' checks on 2026-12-22."""
+    import json
+    import threading
+
+    _planted(machine)
+    lock = stale.try_lock(machine.base / "hive")
+    try:
+        # A background run still leaves at once: the one that is going does its work.
+        began = time.monotonic()
+        assert machine.run("stale", "--fix", "--quiet").stdout == "A sweep is already running.\n"
+        assert time.monotonic() - began < 30
+        threading.Timer(3, lock.close).start()
+        report = json.loads(machine.run("stale", "--json").stdout)
+    finally:
+        lock.close()
+    assert report["copies"] == [] and report["files"] >= 1 and "running" not in report
+
+
 def test_another_machine_applying_the_push_sweeps_itself(machine, tmp_path):
     """The same rotation as it lands on a second machine: hive-env-add applies a push to a sealed store with
     `passbook add --stdin --replace`, and a sweep starts there on its own."""

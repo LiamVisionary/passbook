@@ -4,6 +4,9 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+- `passbook stale` asked right after a rotation waits for the search that rotation started and then answers. It used to
+  say "A sweep is already running.", also to `--json`.
+
 ## [1.10.97] — 2026-12-22
 
 ### Agents can use AWS keys

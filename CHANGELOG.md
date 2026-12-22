@@ -6,6 +6,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 - `passbook stale` asked right after a rotation waits for the search that rotation started and then answers. It used to
   say "A sweep is already running.", also to `--json`.
+- An agent keeps sending a request for 28 seconds while the relay fails, up from 8. The relay's database refused everyone
+  for at least 11 seconds at a time on 2026-12-22.
 
 ## [1.10.97] — 2026-12-22
 

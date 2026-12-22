@@ -38,7 +38,9 @@ POLL = 1.5
 PICKUP_SECONDS = 20
 # How long PassBook gets to say where a request is. It looks every two seconds once it has taken one.
 STATUS_SECONDS = 12
-SEND_AGAIN = (0.5, 1.0, 2.0, 4.0)  # seconds between tries when the relay fails or cannot be reached
+# Seconds between tries when the relay fails or cannot be reached, 28 in all: on 2026-12-22 its database refused everyone
+# for at least 11 seconds at a time. A question about a request already sent gives up after the first four.
+SEND_AGAIN = (0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0, 5.0)
 
 
 def home() -> Path:
@@ -260,7 +262,7 @@ def _active(opener=None) -> dict[str, Any]:
 
 
 def _post(kind_payload: Mapping[str, Any], owner: Mapping[str, Any], wait_seconds: float, me: Mapping[str, Any],
-          opener=None) -> tuple[str, int, dict[str, Any]]:
+          opener=None, tries: int | None = None) -> tuple[str, int, dict[str, Any]]:
     """Seal one request to PassBook and leave it on the relay: (its id, the relay's status, the relay's answer).
 
     A relay that fails for a moment is asked again with the same id. It keeps one request per id, so none runs twice."""
@@ -271,7 +273,7 @@ def _post(kind_payload: Mapping[str, Any], owner: Mapping[str, Any], wait_second
                       to_seal=owner["ownerSeal"], rid=rid)
     path = f"/api/passbook/agents/{me['did']}/requests?owner={owner['owner']}"
     unsure = False  # an earlier try may have arrived although its reply did not
-    for pause in (*SEND_AGAIN, None):
+    for pause in (*SEND_AGAIN[:tries], None):
         try:
             status, sent = pa.relay_call(owner["relay"], "POST", path, {"id": rid, "box": box}, me, opener=opener)
         except pa.AgentError:
@@ -392,7 +394,7 @@ def _age(record: Mapping[str, Any]) -> float:
 def _ask_where(rid: str, owner: Mapping[str, Any], me: Mapping[str, Any], opener=None) -> dict[str, Any]:
     """Ask PassBook itself what became of request `rid`; {} when it does not say."""
     try:
-        question, status, sent = _post({"kind": "status", "of": rid}, owner, STATUS_SECONDS, me, opener=opener)
+        question, status, sent = _post({"kind": "status", "of": rid}, owner, STATUS_SECONDS, me, opener=opener, tries=4)
         deadline = time.monotonic() + STATUS_SECONDS
         while status == 200 and sent.get("ok") and time.monotonic() < deadline:
             seen_status, seen = _look(question, owner, me, opener=opener)

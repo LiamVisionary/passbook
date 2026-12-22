@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.94] — 2026-12-22
+
 ### A paired agent's request never goes quiet
 
 On 2026-12-22 an agent told its owner to allow two requests that were on no screen, and then to restart PassBook for them. Both had been let through by a yes for a week, and both had run. Their answers were too long for the relay and were lost, which 1.10.93 fixes. Looking for every other way a request could end with nothing said found seven more. Each is fixed, with a test.

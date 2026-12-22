@@ -1385,7 +1385,8 @@ button on each row. `passbook policy` prints the same list and
 `passbook lock <id>` ends one.
 
 **How long it waits.** The agent's command waits a minute and a half for you
-(three minutes with a phone linked). The request does not go away when it stops
+(three minutes with a phone linked). A paired agent holds no command open, so
+its request stays up for almost nine minutes. The request does not go away when it stops
 waiting: it stays in PassBook, marked as stopped, for half an hour. Allow it then
 and the agent's next try with the same keys goes through without asking, once.
 A longer span you pick then is a standing grant as usual. If the agent tries

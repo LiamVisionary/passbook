@@ -29,8 +29,9 @@ If `pair` says the code expired or was used, ask the user for a new message.
   - OpenAI: `{"Authorization": "Bearer {{OPENAI_API_KEY}}"}`
   - Anthropic: `{"x-api-key": "{{ANTHROPIC_API_KEY}}", "anthropic-version": "2023-06-01"}`
 - Keys go only in headers. Never put a `{{KEY}}` in the URL or the body.
-- If the answer is `pending`, the user has not approved yet: tell them to answer in PassBook, then call
-  `credential_status` with the `requestId`.
+- If the answer is `pending`, tell the user what its `error` says, then call `credential_status` with the
+  `requestId`. Ask them to allow a request only when `now` is `card`. With any other `now` there is nothing on their
+  screen to allow, and `error` says what is happening instead.
 - `declined` is the user's answer. Do not retry it another way.
 
 ## Never

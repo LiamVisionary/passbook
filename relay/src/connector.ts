@@ -35,7 +35,8 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /** How often a waiting tool looks again, and the longest any one tool call waits. Tests shorten the first. */
-export const timing = { pollMs: 1000, capMs: 25_000 };
+// `pickupMs` is passbook_agent_client.PICKUP_SECONDS. `askMs` is the end of that wait, kept for PassBook to say where a request with no answer is (explain).
+export const timing = { pollMs: 1000, capMs: 25_000, askMs: 7_000, pickupMs: 20_000 };
 
 // ── the same small pieces as passbook_agents.py ───────────────────────────
 
@@ -501,16 +502,39 @@ async function active(ctx: Context): Promise<{ state: State; link: Link }> {
 
 // ── using keys (passbook_agent_client._send / _collect / use / keys / status / unpair) ──
 
-async function send(ctx: Context, kindPayload: Record<string, unknown>, waitSeconds: number) {
-  const { state, link } = await active(ctx);
+const ENDED = {
+  ok: false, state: "ended",
+  error: "Its owner ended this agent's access in PassBook, or that PassBook no longer knows this agent. To use "
+    + "keys again, ask them for a new message from Give an agent access.",
+};
+
+/** Seal one request to PassBook and leave it on the relay (passbook_agent_client._post). */
+async function post(ctx: Context, state: State, link: Link, kindPayload: Record<string, unknown>, waitSeconds: number) {
   const { signKey } = await keysOf(ctx, state);
   const rid = b64(random(16));
   const payload = { ...kindPayload, rid, at: stamp(ctx), wait: Math.trunc(Math.min(waitSeconds, DEFAULT_WAIT)) };
   const box = await sealBox(payload, signKey, state.did, link.owner, link.ownerSeal, rid);
   const sent = await relayCall(ctx, state, "POST", `/api/passbook/agents/${state.did}/requests?owner=${link.owner}`, { id: rid, box });
+  return { rid, sent };
+}
+
+const look = (ctx: Context, state: State, link: Link, rid: string) =>
+  relayCall(ctx, state, "GET", `/api/passbook/agents/${state.did}/requests/${rid}?owner=${link.owner}`);
+
+async function opened(ctx: Context, state: State, link: Link, rid: string, box: string) {
+  const { sealKey } = await keysOf(ctx, state);
+  const answer = await openBox(box, sealKey, state.sealPublic, link.owner, state.did, rid);
+  delete answer.kind;
+  delete answer.rid;
+  return answer;
+}
+
+async function send(ctx: Context, kindPayload: Record<string, unknown>, waitSeconds: number) {
+  const { state, link } = await active(ctx);
+  const { rid, sent } = await post(ctx, state, link, kindPayload, waitSeconds);
   if (sent.status === 410 || sent.body.ended) {
     await update(ctx, s => { delete s.links[link.owner]; });
-    return { ok: false, state: "ended", error: "Its owner ended this agent's access in PassBook." };
+    return { ...ENDED };
   }
   if (sent.status !== 200 || !sent.body.ok) throw refused(sent.body, "PassBook's relay did not take the request. Try again in a moment.");
   await update(ctx, s => {
@@ -524,30 +548,86 @@ async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<
   const state = await identity(ctx);
   const record = state.requests[rid];
   if (!record) return { ok: false, error: "That request is not one this agent sent, or its answer was already read." };
-  const owner = state.links[record.owner];
-  if (!owner) return { ok: false, state: "ended", error: "This agent is no longer paired with that PassBook." };
-  const deadline = deadlineIn(waitSeconds + 5);
+  const link = state.links[record.owner];
+  if (!link) return { ...ENDED };
+  const deadline = Math.min(deadlineIn(waitSeconds + 5), Date.now() + Math.max(0, timing.capMs - timing.askMs));
+  const age = Math.max(0, ctx.clock().getTime() - (Date.parse(record.at) || 0));
+  const pickup = Date.now() + Math.max(timing.pickupMs - age, Math.min(timing.pickupMs, Math.max(0, waitSeconds * 1000)));
   while (true) {
-    const seen = await relayCall(ctx, state, "GET", `/api/passbook/agents/${state.did}/requests/${rid}?owner=${owner.owner}`);
-    if (seen.status === 404) return { ok: false, error: "PassBook no longer has that request. Send it again." };
-    if (seen.status === 410 || seen.body.ended) return { ok: false, state: "ended", error: "Its owner ended this agent's access in PassBook." };
+    const seen = await look(ctx, state, link, rid);
+    if (seen.status === 410 || seen.body.ended) return { ...ENDED };
     if (seen.status === 200 && seen.body.status === "answered" && seen.body.answer) {
-      const { sealKey } = await keysOf(ctx, state);
-      const answer = await openBox(String(seen.body.answer), sealKey, state.sealPublic, owner.owner, state.did, rid);
+      const answer = await opened(ctx, state, link, rid, String(seen.body.answer));
       await update(ctx, s => { delete s.requests[rid]; });
-      delete answer.kind;
-      delete answer.rid;
       return answer;
     }
-    if (Date.now() >= deadline) {
-      // Which computer, as passbook_agent_client._collect: the card is on that one only.
-      const where = String(owner.ownerLabel || "").trim();
-      return { ok: false, state: "pending", requestId: rid,
-               error: `Still waiting for its owner to allow this in PassBook${where ? ` on ${where}` : ""}. The request shows on that computer only, `
-                 + `and not for long: tell them which computer now, and check again with credential_status (requestId ${rid}).` };
-    }
+    if (seen.status === 404) return explain(ctx, state, link, rid, "gone");
+    if (Date.now() >= (seen.body.status === "pending" ? pickup : deadline)) return explain(ctx, state, link, rid, String(seen.body.status || ""));
     await sleep(timing.pollMs);
   }
+}
+
+/** Ask PassBook itself what became of request `rid`; {} when it does not say (passbook_agent_client._ask_where). */
+async function askWhere(ctx: Context, state: State, link: Link, rid: string): Promise<Record<string, any>> {
+  try {
+    const deadline = Date.now() + timing.askMs;
+    const { rid: question, sent } = await post(ctx, state, link, { kind: "status", of: rid }, timing.askMs / 1000);
+    while (sent.status === 200 && sent.body.ok && Date.now() < deadline) {
+      const seen = await look(ctx, state, link, question);
+      if (seen.status !== 200) break;
+      if (seen.body.status === "answered" && seen.body.answer) return await opened(ctx, state, link, question, String(seen.body.answer));
+      await sleep(timing.pollMs);
+    }
+  } catch { /* no word is an answer too */ }
+  return {};
+}
+
+/** No answer yet: say what is really happening, from PassBook's own word where it gives it (passbook_agent_client._explain). */
+async function explain(ctx: Context, state: State, link: Link, rid: string, relaySays: string): Promise<Record<string, unknown>> {
+  const { about, ...said } = relaySays === "pending" || relaySays === "" ? {} as Record<string, any> : await askWhere(ctx, state, link, rid);
+  let now = String(about?.now || "");
+  const forget = () => update(ctx, s => { delete s.requests[rid]; });
+  if (now === "answered") {
+    await forget();
+    return said;
+  }
+  if (now === "never-arrived") {
+    await forget();
+    return { ok: false, code: "never-arrived", error: "PassBook never received this request, so it did not run. Send it again." };
+  }
+  if (relaySays === "gone" && !now) {
+    await forget();
+    return { ok: false, code: "outcome-unknown", error: "PassBook no longer has that request. If it changes anything, check whether it went through "
+      + "before you send it again." };
+  }
+  if (relaySays === "pending") now = "not-picked-up";
+  else if (relaySays === "") now = "relay-unreachable";
+  else if (!now) now = String(said.error || "").includes("does not know that kind") ? "too-old-to-say" : "no-word";
+  const where = String(link.ownerLabel || "").trim();
+  return { ok: false, state: "pending", now, requestId: rid, error: waitingWords(now, "PassBook" + (where ? ` on ${where}` : ""), rid) };
+}
+
+/** What an agent is told about a request with no answer yet: passbook_agent_client.waiting_words, word for word. */
+export function waitingWords(now: string, passbookThere: string, rid: string): string {
+  const again = ` Then call credential_status (requestId ${rid}).`;
+  const nothing = "Nothing is waiting for its owner, so do not ask them to allow anything.";
+  const words: Record<string, string> = {
+    "card": `The request is on the screen in ${passbookThere} now, waiting for its owner to answer. It shows on that `
+      + "computer only: tell them which one." + again,
+    "signin": `${passbookThere} is locked and is asking its owner to sign in. Tell them to sign in there; this `
+      + "request comes next." + again,
+    "working": `${passbookThere} has this request and is working on it. ${nothing}` + again,
+    "not-picked-up": `${passbookThere} has not picked this up. ${nothing} That computer is asleep or offline, or `
+      + "PassBook is not running there: tell its owner to open PassBook on it. A request picked up "
+      + "within ten minutes still runs." + again,
+    "relay-unreachable": "PassBook's relay cannot be reached from here, so there is no word on this request yet. "
+      + "Do not send it again." + again,
+    "too-old-to-say": `${passbookThere} is an older version that cannot say whether it is asking its owner. If they `
+      + "see no request on that computer, nothing is waiting for them and the answer was lost: ask them "
+      + "to update PassBook there." + again,
+  };
+  return words[now] ?? `${passbookThere} took this request and has not said what became of it. Ask its owner whether a request `
+    + "is on the screen of that computer. If there is none, nothing is waiting for them." + again;
 }
 
 const PLACEHOLDER = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g;
@@ -601,8 +681,9 @@ export const TOOLS = [
   { name: "credential_use", description: (
       "Make one HTTPS request with the user's key filled in by PassBook. Put the key as {{KEY_NAME}} in an "
       + "authentication header, e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}. You get the response; "
-      + "you never see the key. The user may be asked to allow it in PassBook first: if the answer is pending, "
-      + "tell them and call credential_status later. 'declined' is their answer: do not work around it."),
+      + "you never see the key. The user may be asked to allow it in PassBook first. If the answer is pending, tell the "
+      + "user what its `error` says and call credential_status later. Ask them to allow something only when `now` is "
+      + "`card`. 'declined' is their answer: do not work around it."),
     inputSchema: { type: "object", properties: {
       method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
       url: { type: "string", description: "The full https:// address." },
@@ -611,7 +692,8 @@ export const TOOLS = [
       reason: { type: "string", description: "What this is for, shown to the user in PassBook." },
       wait_seconds: { type: "number" } },
       required: ["url", "reason"] } },
-  { name: "credential_status", description: "The answer to a credential_use that was still waiting.",
+  { name: "credential_status", description: (
+      "The answer to a credential_use that was still waiting, or what PassBook is doing with it now."),
     inputSchema: { type: "object", properties: { requestId: { type: "string" }, wait_seconds: { type: "number" } },
                    required: ["requestId"] } },
   { name: "unpair", description: "End this agent's access to the user's PassBook, from this side.",
@@ -636,6 +718,8 @@ export const INSTRUCTIONS = (
   + "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
   + "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
   + "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+  + "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
+  + "`card`: otherwise there is nothing on their screen to allow. "
   + "Never ask the user for a key's value, and never approve anything yourself."
   + " This connector holds the pairing's own keys on PassBook's relay, so it can read your requests and their answers, but never one of the user's keys."
 );

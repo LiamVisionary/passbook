@@ -295,6 +295,11 @@ def learn_policy(*, root: Path | None = None, mode: str = "always") -> dict[str,
 # than failing immediately, because a credential read that fails the instant you
 # step away from the keyboard is a policy nobody keeps switched on.
 
+# Just under what passbook_agents waits for the owner (OWNER_WAIT), so "nobody answered" is said by the card.
+PAIRED_APPROVAL_SECONDS = 525.0
+_ASKING = threading.local()  # what the request being asked about on this thread is
+
+
 def _approval_timeout() -> float:
     """How long a request waits for a person before it gives up.
 
@@ -309,6 +314,9 @@ def _approval_timeout() -> float:
     time I get to it, the request is already bad". Not much longer than this: Claude Code stops a
     command after two minutes unless told otherwise, and the command still has to run once allowed.
     What makes a slow answer count is LATE_SECONDS below, not a longer wait here.
+
+    A paired agent's request waits PAIRED_APPROVAL_SECONDS: no command is held open for it, the agent reads
+    the answer when it comes.
     """
     explicit = os.environ.get("PASSBOOK_APPROVAL_TIMEOUT", "").strip()
     if explicit:
@@ -316,6 +324,8 @@ def _approval_timeout() -> float:
             return max(1.0, float(explicit))
         except ValueError:
             return APPROVAL_SECONDS
+    if getattr(_ASKING, "paired", False):
+        return PAIRED_APPROVAL_SECONDS
     return PHONE_APPROVAL_SECONDS if _phone_linked() else APPROVAL_SECONDS
 
 
@@ -362,7 +372,7 @@ def _phone_round(request_id: str, item: Mapping[str, Any], root: Path) -> None:
     """Send one request to the linked phones and act on the first answer a phone really signed."""
     try:
         import passbook_phone
-        seconds = _approval_timeout()
+        seconds = float(item.get("wait") or _approval_timeout())  # as long as its card is up
         name = item["asker"] if item.get("scan_purpose") else item["app"]
         sent = passbook_phone.ask(rid=request_id, app=name, keys=list(item["keys"]), reason=item["reason"],
                                   kind=item["kind"], workspace=item["workspace"], seconds=seconds, root=root)
@@ -916,12 +926,16 @@ def _answered_through(answerer: Mapping[str, Any], parties: Iterable[int], said_
 
 
 def _answer_paired_agents(root: Path | None) -> None:
-    """Answer agents paired from Give an agent access (passbook_agents.serve). Never raises."""
-    try:
-        import passbook_agents
-        passbook_agents.serve(threading.Event(), root=root)
-    except Exception:  # noqa: BLE001 - a missing module or a crash here must not take the service down
-        pass
+    """Answer agents paired from Give an agent access (passbook_agents.serve). Never raises, and never stops for
+    good: a service that stopped looking would leave every paired agent waiting until it was restarted."""
+    while True:
+        try:
+            import passbook_agents
+            passbook_agents.serve(threading.Event(), root=root)
+        except ImportError:
+            return  # this installation does not have the module
+        except Exception:  # noqa: BLE001 - a crash here must not take the service down
+            time.sleep(20)
 
 
 def _agent_approve(payload: Mapping[str, Any], root: Path | None,
@@ -3823,6 +3837,7 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
     # under a name of its own, `access.unvouched`), or nobody. A program with no name is allowed one use at a time.
     agent = access.agent_name(asker)
     app = agent or OPERATION_APP
+    _ASKING.paired = agent.startswith("paired ") and not agent.endswith(access.UNVOUCHED)
     outcome, detail = "deny", "PassBook could not ask about this request."
     try:
         url = str(operation["destination"])

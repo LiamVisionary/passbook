@@ -640,3 +640,300 @@ def test_same_paired_client_lists_through_the_replacement_service(world):
         assert [item["name"] for item in client.keys()["credentials"]] == ["OPENAI_API_KEY"]
     finally:
         broker.stop(root=owner)
+
+
+# ── a request never goes quiet ─────────────────────────────────────────────
+#
+# 2026-12-22: an agent told its owner to allow two requests, and then to restart PassBook for them. Both had been let
+# through by a standing yes and had run; their answers were lost on the way back. Each test here is one way a request
+# used to end with nothing said on either side.
+
+MODELS = {"method": "GET", "url": "https://api.openai.com/v1/models",
+          "headers": {"Authorization": "Bearer {{OPENAI_API_KEY}}"}, "reason": "list models"}
+
+
+def _done(*_args, **_kwargs):
+    return {"ok": True, "result": {"status": 200, "body": "done"}}
+
+
+def _connected(world):
+    made, said, _ = _paired(world)
+    pa.approve(made["inviteId"], said["number"])
+    client.wait(5)
+    return pa._read_state()["agents"][client.identity()["did"]]
+
+
+def _while_serving(ask, *, use=_done, seconds=25):
+    """Run the agent's `ask` with PassBook's loop going, as the service runs it: each request on its own thread."""
+    result: dict = {}
+
+    def go():
+        try:
+            result["answer"] = ask()
+        except pa.AgentError as error:
+            result["answer"] = {"ok": False, "raised": str(error)}
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and thread.is_alive():
+        pa.collect(use=use)
+        time.sleep(0.05)
+    return result.get("answer") or {"ok": False, "error": "never answered"}
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(client, "STATUS_SECONDS", 5)
+    monkeypatch.setattr(client, "PICKUP_SECONDS", 3)  # `at` is kept to the second
+    monkeypatch.setattr(pa, "_WORKING", {})
+    monkeypatch.setattr(pa, "_ANSWERS", {})
+    monkeypatch.setattr(pa, "_LOGGED", {})
+
+
+def test_an_answer_the_relay_refuses_is_followed_by_one_it_takes(world, quick, monkeypatch):
+    _connected(world)
+    monkeypatch.setattr(pa, "MAX_BOX", 10_000_000)  # PassBook and the relay disagree again
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5),
+                            use=lambda *a, **k: {"ok": True, "result": {"status": 200, "body": "b" * 100_000}})
+    assert answer["code"] == "answer-refused" and "may have gone through" in answer["error"]
+    assert "refused an answer" in (world["owner"] / pa.FAILURE_LOG).read_text()
+
+
+def test_an_answer_with_half_a_character_pair_arrives(world, quick):
+    _connected(world)
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5),
+                            use=lambda *a, **k: {"ok": True, "result": {"status": 200, "body": "hi \ud83d"}})
+    assert answer == {"ok": True, "result": {"status": 200, "body": "hi ?"}}
+
+
+def test_an_answer_outlives_an_outage(world, quick, monkeypatch):
+    _connected(world)
+    real, pause, tries = pa.relay_call, time.sleep, []
+
+    def down(relay, method, path, *args, **kwargs):
+        if path.endswith("/answer"):
+            tries.append(path)
+            if len(tries) < 12:
+                raise pa.AgentError("no network", "relay-unreachable")
+        return real(relay, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "relay_call", down)
+    monkeypatch.setattr(pa.time, "sleep", lambda seconds: pause(min(seconds, 0.02)))
+    ran = []
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=10), use=lambda *a, **k: ran.append(1) or _done())
+    assert answer["ok"] and len(ran) == 1 and len(tries) >= 12
+
+
+@pytest.mark.parametrize("sent, code", [(False, "interrupted"), (True, "outcome-unknown")])
+def test_a_request_taken_before_a_restart_is_answered_and_never_run_again(world, quick, sent, code):
+    agent = _connected(world)
+    me, theirs = pa._owner(None), client.identity()
+    rid = pa.b64(os.urandom(16))
+    box = pa.seal_box({**MODELS, "kind": "use", "rid": rid, "at": client._now()}, sign_private=theirs["_sign_private"],
+                      from_did=theirs["did"], to_did=me["did"], to_seal=pa._owner_seal(me), rid=rid)
+    status, _ = pa.relay_call(world["relay"], "POST", f"/api/passbook/agents/{theirs['did']}/requests?owner={me['did']}",
+                              {"id": rid, "box": box}, theirs)
+    assert status == 200
+    assert pa._take(agent["did"], rid, None) is None  # the service that took it, and then stopped
+    if sent:
+        with pa._changing(None) as state:
+            state["open"][f"{agent['did']}|{rid}"]["sent"] = True
+    ran = []
+    pa._answer_one(agent, rid, box, me, world["relay"], root=None, use=lambda *a, **k: ran.append(1) or _done())
+    status, seen = pa.relay_call(world["relay"], "GET",
+                                 f"/api/passbook/agents/{theirs['did']}/requests/{rid}?owner={me['did']}", None, theirs)
+    answer = pa.open_box(seen["answer"], seal_private=theirs["_seal_private"], my_seal=pa.b64(theirs["seal_public"]),
+                         from_did=me["did"], to_did=theirs["did"], rid=rid)
+    assert answer["code"] == code and not ran
+    assert not pa._read_state()["open"]
+
+
+def test_the_moment_a_request_is_sent_is_written_down_first(world, quick):
+    agent = _connected(world)
+    key = (agent["did"], "r" * 22)
+    pa._take(*key, None)
+    pa._HERE.request = key
+    try:
+        pa._now_doing("asked", None)
+        assert pa._lost(pa._read_state()["open"]["|".join(key)])["code"] == "interrupted"
+        pa._now_doing("sent", None)
+        assert pa._lost(pa._read_state()["open"]["|".join(key)])["code"] == "outcome-unknown"
+    finally:
+        pa._HERE.request, pa._HERE.sent = None, False
+
+
+def test_an_agent_passbook_no_longer_knows_is_told_so(world, quick):
+    agent = _connected(world)
+    other = "did:key:z6Mk" + "h" * 44
+    with pa._changing(None) as state:
+        state["agents"] = {other: {**agent, "did": other}}
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5))
+    assert answer["state"] == "ended" and "Give an agent access" in answer["error"]
+
+
+def test_an_agent_ended_while_the_relay_was_away_is_told_later(world, quick, monkeypatch):
+    agent = _connected(world)
+    real = pa.relay_call
+
+    def down(relay, method, *args, **kwargs):
+        if method == "DELETE":
+            raise pa.AgentError("no network", "relay-unreachable")
+        return real(relay, method, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "relay_call", down)
+    assert pa.end(agent["did"])["ended"] and pa.agents() == []
+    monkeypatch.setattr(pa, "relay_call", real)
+    pa.collect()
+    assert client.use(MODELS, wait_seconds=1)["state"] == "ended"
+    assert not pa._read_state()["ending"]
+
+
+def test_a_damaged_list_is_put_aside_and_its_agents_are_told_to_pair_again(world, quick, monkeypatch):
+    _connected(world)
+    monkeypatch.setattr(pa, "default_relay", lambda: world["relay"])
+    pa.state_path().write_text("{ half a fi", encoding="utf-8")
+    assert _while_serving(lambda: client.use(MODELS, wait_seconds=5))["state"] == "ended"
+    assert pa._damaged(None).read_text() == "{ half a fi"
+
+
+def test_a_list_that_cannot_be_read_just_now_is_not_taken_for_empty(world, quick, monkeypatch):
+    agent = _connected(world)
+    real, failed = Path.read_text, []
+
+    def flaky(self, *args, **kwargs):
+        if self.name == pa.STATE_FILENAME and not failed:
+            failed.append(1)
+            raise OSError(24, "too many open files")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    with pytest.raises(OSError):
+        pa._take(agent["did"], "r" * 22, None)
+    assert [known["did"] for known in pa.agents()] == [agent["did"]]
+
+
+def test_two_processes_changing_the_list_lose_nothing(world):
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import passbook_agents as pa\n"
+            "for n in range(40):\n"
+            "    with pa._changing(None) as state: state['seen'][sys.argv[2] + str(n)] = []\n")
+    running = [subprocess.Popen([sys.executable, "-c", code, str(REPO / "src"), name]) for name in "ab"]
+    assert [process.wait(30) for process in running] == [0, 0]
+    assert len(pa._read_state()["seen"]) == 80
+
+
+def test_an_answer_lost_on_its_way_is_read_again_and_nothing_runs_twice(world, quick, monkeypatch):
+    _connected(world)
+    real, lost, ran = pa.relay_call, [], []
+
+    def drop(relay, method, path, *args, **kwargs):
+        status, body = real(relay, method, path, *args, **kwargs)
+        if method == "GET" and "/requests/" in path and body.get("status") == "answered" and not lost:
+            lost.append(1)
+            raise pa.AgentError("connection lost", "relay-unreachable")
+        return status, body
+
+    monkeypatch.setattr(pa, "relay_call", drop)
+    answer = _while_serving(lambda: client.use(MODELS, wait_seconds=5), use=lambda *a, **k: ran.append(1) or _done())
+    assert answer == {"ok": True, "result": {"status": 200, "body": "done"}} and lost and len(ran) == 1
+
+
+# ── and the agent says what is really happening ────────────────────────────
+
+
+def test_a_passbook_that_is_not_running_is_not_described_as_a_request_to_allow(world, quick):
+    _connected(world)
+    answer = client.use(MODELS, wait_seconds=0)
+    assert (answer["state"], answer["now"]) == ("pending", "not-picked-up")
+    assert "asleep or offline" in answer["error"] and "do not ask them to allow anything" in answer["error"]
+    later = _while_serving(lambda: client.status(answer["requestId"], wait_seconds=10))
+    assert later["ok"], later  # and it still runs once PassBook is back
+
+
+@pytest.mark.parametrize("on_screen, doing, now", [(True, "asked", "card"), (False, "asked", "working"),
+                                                   (False, "signin", "signin"), (False, "sent", "working")])
+def test_a_waiting_agent_repeats_what_is_on_the_screen(world, quick, monkeypatch, on_screen, doing, now):
+    import passbook_broker
+    _connected(world)
+    monkeypatch.setattr(passbook_broker, "pending",
+                        lambda kept=False: [{"agent": "paired Claude Duet"}] if on_screen else [])
+    answered = threading.Event()
+
+    def use(operation, wait, *, vouched, root):
+        assert wait == pa.OWNER_WAIT, "a short wait on the agent's side does not take the card away sooner"
+        pa._now_doing(doing, root)
+        answered.wait(30)
+        return _done()
+
+    waiting = _while_serving(lambda: client.use(MODELS, wait_seconds=0), use=use)
+    assert (waiting["state"], waiting["now"]) == ("pending", now), waiting
+    assert ("do not ask them to allow" in waiting["error"]) == (now == "working")
+    answered.set()
+    assert _while_serving(lambda: client.status(waiting["requestId"], wait_seconds=10), use=use)["ok"]
+
+
+def test_a_passbook_from_before_this_is_described_as_unable_to_say(world, quick, monkeypatch):
+    _connected(world)
+    monkeypatch.setattr(pa, "_status_answer", lambda *a: {
+        "ok": False, "error": "PassBook does not know that kind of request."})
+    go = threading.Event()
+    waiting = _while_serving(lambda: client.use(MODELS, wait_seconds=0), use=lambda *a, **k: go.wait(20) and _done())
+    go.set()
+    assert waiting["now"] == "too-old-to-say" and "update PassBook" in waiting["error"]
+
+
+def test_the_chat_app_connector_says_the_same_words():
+    script = ("import { waitingWords } from './relay/src/connector.ts';"
+              "console.log(JSON.stringify(process.argv.slice(1).map(now => waitingWords(now, 'PassBook on A', 'r1'))));")
+    states = ["card", "signin", "working", "not-picked-up", "relay-unreachable", "too-old-to-say", "no-word"]
+    if not _node_ok():
+        pytest.skip("the relay's code needs Node 23.6 or newer")
+    said = subprocess.run(["node", "--input-type=module", "-e", script, *states], cwd=REPO, capture_output=True,
+                          text=True, encoding="utf-8", timeout=60)
+    assert said.returncode == 0, said.stderr
+    import json
+    assert json.loads(said.stdout) == [client.waiting_words(now, "PassBook on A", "r1") for now in states]
+
+
+def test_a_paired_agents_card_stays_up_longer_than_a_commands(monkeypatch):
+    import passbook_broker as broker
+    monkeypatch.delenv("PASSBOOK_APPROVAL_TIMEOUT", raising=False)
+    monkeypatch.setattr(broker, "_phone_linked", lambda: False)
+    assert broker._approval_timeout() == broker.APPROVAL_SECONDS
+    monkeypatch.setattr(broker._ASKING, "paired", True, raising=False)
+    assert broker.APPROVAL_SECONDS < broker._approval_timeout() < pa.OWNER_WAIT
+
+
+def test_passbook_is_not_called_asleep_before_it_had_time_to_look(world, quick, monkeypatch):
+    _connected(world)
+    monkeypatch.setattr(client, "PICKUP_SECONDS", 2)
+    began = time.monotonic()
+    first = client.use(MODELS, wait_seconds=0)
+    assert first["now"] == "not-picked-up" and time.monotonic() - began >= 1  # `at` is kept to the second
+
+
+def test_pairing_an_agent_makes_the_service_look_at_once(world, quick, monkeypatch):
+    looked, real = [], pa.collect
+    monkeypatch.setattr(pa, "collect", lambda **kwargs: looked.append(time.monotonic()) or real(**kwargs))
+    stop = threading.Event()
+    serving = threading.Thread(target=pa.serve, args=(stop,), daemon=True)
+    serving.start()
+    try:
+        made, said, _ = _paired(world)
+        before = len(looked)
+        pa.approve(made["inviteId"], said["number"])
+        accepted = time.monotonic()
+        while len(looked) == before and time.monotonic() - accepted < 5:
+            time.sleep(0.01)
+        assert len(looked) > before and looked[before] - accepted < 1
+    finally:
+        stop.set()
+        pa._LOOK_NOW.set()
+        serving.join(10)
+        pa._LOOK_NOW.clear()
+
+
+def test_every_wait_of_the_service_is_shorter_than_an_agents_patience():
+    source = (REPO / "src" / "passbook_agents.py").read_text(encoding="utf-8").split("\ndef serve(")[1]
+    waits = [float(number) for number in re.findall(r"delay = ([\d.]+)|else ([\d.]+)", source) for number in number if number]
+    assert waits and max(waits) * 2 < client.PICKUP_SECONDS

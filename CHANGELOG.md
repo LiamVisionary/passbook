@@ -4,6 +4,24 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A paired agent's request never goes quiet
+
+On 2026-12-22 an agent told its owner to allow two requests that were on no screen, and then to restart PassBook for them. Both had been let through by a yes for a week, and both had run. Their answers were too long for the relay and were lost, which 1.10.93 fixes. Looking for every other way a request could end with nothing said found seven more. Each is fixed, with a test.
+
+- **An answer is kept until the agent has it.** PassBook tried for fifteen seconds and gave up. It now tries for as long as the relay keeps the request, about an hour. An answer lost on its way to the agent is read again from PassBook, and the request does not run twice.
+- **A restart no longer swallows a request.** One that PassBook had taken when it stopped is answered when it is back: "it did not run, send it again", or "it may have gone through, check first".
+- **An agent PassBook does not know is told to pair again.** It used to wait for ever. That includes one ended while the relay could not be reached.
+- **The list of paired agents is safe from two writers and from a failed read.** Either could forget an agent that had just been paired.
+- **An answer the relay refuses, or that cannot be written as text, is replaced by one that arrives.** Failures of this kind are in `passbook-agents.log`.
+
+### An agent says what is really happening
+
+An agent with no answer yet used to say it was waiting for you to allow the request, whatever the reason. It now asks PassBook, and says which it is: a request is on the screen of a named computer, PassBook there is locked and asking you to sign in, it is working and there is nothing to allow, or that computer is asleep or PassBook is not running there. It asks you to allow something only when a request is really on the screen.
+
+### More time to answer a paired agent
+
+A paired agent's request stays on the screen for almost nine minutes. It was a minute and a half, or three with a phone linked, and less when the agent asked for a short wait.
+
 ## [1.10.93] — 2026-12-21
 
 ### A paired agent always gets an answer, however long it is

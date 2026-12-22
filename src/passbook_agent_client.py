@@ -16,6 +16,7 @@ protocol; this file is the other half of it.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -23,14 +24,20 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
+import passbook
 import passbook_agents as pa
 import passbook_link as link
 
 HOME_ENV = "PASSBOOK_AGENT_HOME"
 REVEAL_WAIT = 90
 POLL = 1.5
+# PassBook looks for requests every two to six seconds. One it has not taken by now is not being looked for, and
+# nothing is said about it sooner: "that computer is asleep" has to be true.
+PICKUP_SECONDS = 20
+# How long PassBook gets to say where a request is. It looks every two seconds once it has taken one.
+STATUS_SECONDS = 12
 
 
 def home() -> Path:
@@ -42,8 +49,10 @@ def _read(name: str) -> dict[str, Any]:
     try:
         value = json.loads((home() / name).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return {}
+    except OSError:  # there, and unreadable just now: taken for empty, the next write would forget the pairing
+        raise pa.AgentError("This agent could not read its own pairing. Try again in a moment.", "busy") from None
 
 
 def _write(name: str, value: Mapping[str, Any]) -> None:
@@ -79,6 +88,16 @@ def _links() -> dict[str, Any]:
 
 def _save_links(state: Mapping[str, Any]) -> None:
     _write("links.json", state)
+
+
+@contextlib.contextmanager
+def _changing() -> Iterator[dict[str, Any]]:
+    """Read, change and write this agent's pairings as one step: several chats of one agent run at once and share
+    them, and a request or a pairing that one of them saved could be overwritten by another."""
+    with passbook.store_lock(home() / "links.json"):
+        state = _links()
+        yield state
+        _save_links(state)
 
 
 def _now() -> str:
@@ -144,10 +163,9 @@ def pair(code: str, *, name: str = "", wait: float = REVEAL_WAIT, opener=None) -
     if status != 200 or not revealed.get("ok"):
         raise pa._refused(revealed, "The pairing ended. Ask for a new message.")
     number, _ = pa.number_of(invite_id, me["did"], seal, owner_did, owner_seal, pa.b64(nonce), owner_nonce)
-    state = _links()
-    state["pending"][invite_id] = {"relay": relay, "owner": owner_did, "ownerSeal": owner_seal,
-                                   "ownerLabel": owner_label, "number": number, "at": _now()}
-    _save_links(state)
+    with _changing() as state:
+        state["pending"][invite_id] = {"relay": relay, "owner": owner_did, "ownerSeal": owner_seal,
+                                       "ownerLabel": owner_label, "number": number, "at": _now()}
     return {"ok": True, "state": "waiting-for-owner", "number": number, "ownerLabel": owner_label,
             "say": (f"Open PassBook on {owner_label} and tap {number}. If PassBook shows other numbers, "
                     "don't tap anything.")}
@@ -156,10 +174,9 @@ def pair(code: str, *, name: str = "", wait: float = REVEAL_WAIT, opener=None) -
 def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], opener=None) -> dict[str, Any]:
     status, seen = pa.relay_call(pending["relay"], "GET", f"/api/passbook/agent-invites/{invite_id}/result", None,
                                  me, opener=opener)
-    state = _links()
     if status == 404 or seen.get("status") in {"declined", "expired"}:
-        state["pending"].pop(invite_id, None)
-        _save_links(state)
+        with _changing() as state:
+            state["pending"].pop(invite_id, None)
         return {"ok": False, "state": "declined" if seen.get("status") == "declined" else "expired",
                 "error": "Its owner did not allow this pairing." if seen.get("status") == "declined"
                 else "The pairing ran out of time. Ask for a new message."}
@@ -172,14 +189,14 @@ def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], o
                            from_did=pending["owner"], to_did=me["did"], rid=invite_id)
     if accepted.get("kind") != "paired" or accepted.get("owner") != pending["owner"]:
         raise pa.AgentError("That answer was not PassBook's acceptance.", "bad-box")
-    state["links"][pending["owner"]] = {
-        "relay": pending["relay"], "owner": pending["owner"], "ownerSeal": pending["ownerSeal"],
-        "ownerLabel": pending.get("ownerLabel", "PassBook"), "keys": accepted.get("keys") or [],
-        "pairedAt": _now(),
-    }
-    state["active"] = pending["owner"]
-    state["pending"].pop(invite_id, None)
-    _save_links(state)
+    with _changing() as state:
+        state["links"][pending["owner"]] = {
+            "relay": pending["relay"], "owner": pending["owner"], "ownerSeal": pending["ownerSeal"],
+            "ownerLabel": pending.get("ownerLabel", "PassBook"), "keys": accepted.get("keys") or [],
+            "pairedAt": _now(),
+        }
+        state["active"] = pending["owner"]
+        state["pending"].pop(invite_id, None)
     return {"ok": True, "state": "connected", "ownerLabel": pending.get("ownerLabel", "PassBook"),
             "keys": accepted.get("keys") or []}
 
@@ -218,26 +235,54 @@ def _active(opener=None) -> dict[str, Any]:
 # ── using keys ─────────────────────────────────────────────────────────────
 
 
-def _send(kind_payload: Mapping[str, Any], wait_seconds: float, opener=None) -> dict[str, Any]:
-    me = identity()
-    owner = _active(opener=opener)
+def _post(kind_payload: Mapping[str, Any], owner: Mapping[str, Any], wait_seconds: float, me: Mapping[str, Any],
+          opener=None) -> tuple[str, int, dict[str, Any]]:
+    """Seal one request to PassBook and leave it on the relay: (its id, the relay's status, the relay's answer)."""
     rid = pa.b64(os.urandom(16))
     payload = {**kind_payload, "rid": rid, "at": _now(), "wait": int(min(wait_seconds, pa.DEFAULT_WAIT))}
     box = pa.seal_box(payload, sign_private=me["_sign_private"], from_did=me["did"], to_did=owner["owner"],
                       to_seal=owner["ownerSeal"], rid=rid)
     status, sent = pa.relay_call(owner["relay"], "POST", f"/api/passbook/agents/{me['did']}/requests?owner={owner['owner']}",
                                  {"id": rid, "box": box}, me, opener=opener)
+    return rid, status, sent
+
+
+def _look(rid: str, owner: Mapping[str, Any], me: Mapping[str, Any], opener=None) -> tuple[int, dict[str, Any]]:
+    return pa.relay_call(owner["relay"], "GET", f"/api/passbook/agents/{me['did']}/requests/{rid}?owner={owner['owner']}",
+                         None, me, opener=opener)
+
+
+def _opened(seen: Mapping[str, Any], rid: str, owner: Mapping[str, Any], me: Mapping[str, Any]) -> dict[str, Any]:
+    answer = pa.open_box(str(seen["answer"]), seal_private=me["_seal_private"], my_seal=pa.b64(me["seal_public"]),
+                         from_did=owner["owner"], to_did=me["did"], rid=rid)
+    answer.pop("kind", None)
+    answer.pop("rid", None)
+    return answer
+
+
+def _forget_request(rid: str) -> None:
+    with _changing() as state:
+        state["requests"].pop(rid, None)
+
+
+ENDED = {"ok": False, "state": "ended",
+         "error": "Its owner ended this agent's access in PassBook, or that PassBook no longer knows this agent. To use "
+                  "keys again, ask them for a new message from Give an agent access."}
+
+
+def _send(kind_payload: Mapping[str, Any], wait_seconds: float, opener=None) -> dict[str, Any]:
+    me = identity()
+    owner = _active(opener=opener)
+    rid, status, sent = _post(kind_payload, owner, wait_seconds, me, opener=opener)
     if status == 410 or sent.get("ended"):
-        state = _links()
-        state["links"].pop(owner["owner"], None)
-        _save_links(state)
-        return {"ok": False, "state": "ended", "error": "Its owner ended this agent's access in PassBook."}
+        with _changing() as state:
+            state["links"].pop(owner["owner"], None)
+        return dict(ENDED)
     if status != 200 or not sent.get("ok"):
         raise pa._refused(sent, "PassBook's relay did not take the request. Try again in a moment.")
-    state = _links()
-    state["requests"][rid] = {"owner": owner["owner"], "at": _now(), "kind": kind_payload.get("kind")}
-    state["requests"] = dict(sorted(state["requests"].items(), key=lambda item: item[1]["at"])[-50:])
-    _save_links(state)
+    with _changing() as state:
+        state["requests"][rid] = {"owner": owner["owner"], "at": _now(), "kind": kind_payload.get("kind")}
+        state["requests"] = dict(sorted(state["requests"].items(), key=lambda item: item[1]["at"])[-50:])
     return _collect(rid, wait_seconds, opener=opener)
 
 
@@ -249,35 +294,105 @@ def _collect(rid: str, wait_seconds: float, opener=None) -> dict[str, Any]:
         return {"ok": False, "error": "That request is not one this agent sent, or its answer was already read."}
     owner = state["links"].get(record["owner"])
     if not owner:
-        return {"ok": False, "state": "ended", "error": "This agent is no longer paired with that PassBook."}
-    deadline = time.monotonic() + max(0.0, wait_seconds) + 5
+        return dict(ENDED)
+    started = time.monotonic()
+    deadline = started + max(0.0, wait_seconds) + 5
+    # Asked about later, it is given that long again if the agent will wait: its computer may have just woken up.
+    pickup = started + max(PICKUP_SECONDS - _age(record), min(PICKUP_SECONDS, max(0.0, wait_seconds)))
     while True:
-        status, seen = pa.relay_call(owner["relay"], "GET",
-                                     f"/api/passbook/agents/{me['did']}/requests/{rid}?owner={owner['owner']}",
-                                     None, me, opener=opener)
-        if status == 404:
-            return {"ok": False, "error": "PassBook no longer has that request. Send it again."}
+        try:
+            status, seen = _look(rid, owner, me, opener=opener)
+        except pa.AgentError:  # the network went for a moment: the request is safe on the relay, so keep looking
+            status, seen = 0, {}
         if status == 410 or seen.get("ended"):
-            return {"ok": False, "state": "ended", "error": "Its owner ended this agent's access in PassBook."}
+            return dict(ENDED)
         if status == 200 and seen.get("status") == "answered" and seen.get("answer"):
-            answer = pa.open_box(str(seen["answer"]), seal_private=me["_seal_private"],
-                                 my_seal=pa.b64(me["seal_public"]), from_did=owner["owner"], to_did=me["did"], rid=rid)
-            state = _links()
-            state["requests"].pop(rid, None)
-            _save_links(state)
-            answer.pop("kind", None)
-            answer.pop("rid", None)
+            answer = _opened(seen, rid, owner, me)
+            _forget_request(rid)
             return answer
-        if time.monotonic() >= deadline:
-            # Which computer, because the card is on that one only and its owner may have several (2026-12-21: an
-            # agent said "approve it in PassBook on your Mac" to somebody sitting at a different Mac).
-            where = str(owner.get("ownerLabel") or "").strip()
-            return {"ok": False, "state": "pending", "requestId": rid,
-                    "error": ("Still waiting for its owner to allow this in PassBook"
-                              + (f" on {where}" if where else "") + ". The request shows on that computer only, "
-                              "and not for long: tell them which computer now, and check again with "
-                              f"credential_status (requestId {rid}).")}
+        now = time.monotonic()
+        waiting = str(seen.get("status") or "")
+        if status == 404 or now >= (pickup if waiting == "pending" else deadline):
+            return _explain(rid, owner, me, "gone" if status == 404 else waiting, opener=opener)
         time.sleep(POLL)
+
+
+def _age(record: Mapping[str, Any]) -> float:
+    try:
+        sent = datetime.fromisoformat(str(record.get("at")).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    return max(0.0, (datetime.now(timezone.utc) - sent).total_seconds())
+
+
+def _ask_where(rid: str, owner: Mapping[str, Any], me: Mapping[str, Any], opener=None) -> dict[str, Any]:
+    """Ask PassBook itself what became of request `rid`; {} when it does not say."""
+    try:
+        question, status, sent = _post({"kind": "status", "of": rid}, owner, STATUS_SECONDS, me, opener=opener)
+        deadline = time.monotonic() + STATUS_SECONDS
+        while status == 200 and sent.get("ok") and time.monotonic() < deadline:
+            seen_status, seen = _look(question, owner, me, opener=opener)
+            if seen_status != 200:
+                break
+            if seen.get("status") == "answered" and seen.get("answer"):
+                return _opened(seen, question, owner, me)
+            time.sleep(POLL)
+    except pa.AgentError:
+        pass
+    return {}
+
+
+def _explain(rid: str, owner: Mapping[str, Any], me: Mapping[str, Any], relay_says: str, opener=None) -> dict[str, Any]:
+    """No answer yet: say what is really happening, from PassBook's own word where it gives it.
+
+    An agent used to say "waiting for you to allow this" whatever the reason was. On 2026-12-22 one told its owner to
+    allow, and then to restart PassBook for, two requests that a standing yes had already let through."""
+    said = _ask_where(rid, owner, me, opener=opener) if relay_says not in ("pending", "") else {}
+    about = said.pop("about", None)
+    now = str(about.get("now") or "") if isinstance(about, Mapping) else ""
+    if now == "answered":
+        _forget_request(rid)
+        return said
+    if now == "never-arrived" or (relay_says == "gone" and not now):
+        _forget_request(rid)
+        if now:
+            return {"ok": False, "code": "never-arrived",
+                    "error": "PassBook never received this request, so it did not run. Send it again."}
+        return {"ok": False, "code": "outcome-unknown",
+                "error": "PassBook no longer has that request. If it changes anything, check whether it went through "
+                         "before you send it again."}
+    if relay_says == "pending":
+        now = "not-picked-up"
+    elif relay_says == "":
+        now = "relay-unreachable"
+    elif not now:
+        now = "too-old-to-say" if "does not know that kind" in str(said.get("error") or "") else "no-word"
+    where = str(owner.get("ownerLabel") or "").strip()
+    return {"ok": False, "state": "pending", "now": now, "requestId": rid,
+            "error": waiting_words(now, "PassBook" + (f" on {where}" if where else ""), rid)}
+
+
+def waiting_words(now: str, passbook_there: str, rid: str) -> str:
+    """What an agent is told, and tells its owner, about a request with no answer yet. relay/src/connector.ts says the
+    same, and a test holds the two together."""
+    again = f" Then call credential_status (requestId {rid})."
+    nothing = "Nothing is waiting for its owner, so do not ask them to allow anything."
+    return {
+        "card": (f"The request is on the screen in {passbook_there} now, waiting for its owner to answer. It shows on that "
+                 "computer only: tell them which one." + again),
+        "signin": (f"{passbook_there} is locked and is asking its owner to sign in. Tell them to sign in there; this "
+                   "request comes next." + again),
+        "working": f"{passbook_there} has this request and is working on it. {nothing}" + again,
+        "not-picked-up": (f"{passbook_there} has not picked this up. {nothing} That computer is asleep or offline, or "
+                          "PassBook is not running there: tell its owner to open PassBook on it. A request picked up "
+                          "within ten minutes still runs." + again),
+        "relay-unreachable": ("PassBook's relay cannot be reached from here, so there is no word on this request yet. "
+                              "Do not send it again." + again),
+        "too-old-to-say": (f"{passbook_there} is an older version that cannot say whether it is asking its owner. If they "
+                           "see no request on that computer, nothing is waiting for them and the answer was lost: ask them "
+                           "to update PassBook there." + again),
+    }.get(now, f"{passbook_there} took this request and has not said what became of it. Ask its owner whether a request "
+               "is on the screen of that computer. If there is none, nothing is waiting for them." + again)
 
 
 PLACEHOLDER = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
@@ -318,7 +433,9 @@ def unpair(*, opener=None) -> dict[str, Any]:
         except pa.AgentError:
             pass
         ended.append(record.get("ownerLabel", "PassBook"))
-    _save_links({"links": {}, "pending": {}, "requests": {}})
+    with _changing() as state:
+        state.clear()
+        state.update({"links": {}, "pending": {}, "requests": {}})
     return {"ok": True, "ended": ended}
 
 
@@ -344,8 +461,9 @@ TOOLS = [
     {"name": "credential_use", "description": (
         "Make one HTTPS request with the user's key filled in by PassBook. Put the key as {{KEY_NAME}} in an "
         "authentication header, e.g. {\"Authorization\": \"Bearer {{OPENAI_API_KEY}}\"}. You get the response; "
-        "you never see the key. The user may be asked to allow it in PassBook first: if the answer is pending, "
-        "tell them and call credential_status later. 'declined' is their answer: do not work around it."),
+        "you never see the key. The user may be asked to allow it in PassBook first. If the answer is pending, tell the "
+        "user what its `error` says and call credential_status later. Ask them to allow something only when `now` is "
+        "`card`. 'declined' is their answer: do not work around it."),
      "inputSchema": {"type": "object", "properties": {
          "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
          "url": {"type": "string", "description": "The full https:// address."},
@@ -354,7 +472,8 @@ TOOLS = [
          "reason": {"type": "string", "description": "What this is for, shown to the user in PassBook."},
          "wait_seconds": {"type": "number"}},
          "required": ["url", "reason"]}},
-    {"name": "credential_status", "description": "The answer to a credential_use that was still waiting.",
+    {"name": "credential_status", "description": (
+        "The answer to a credential_use that was still waiting, or what PassBook is doing with it now."),
      "inputSchema": {"type": "object", "properties": {"requestId": {"type": "string"},
                                                        "wait_seconds": {"type": "number"}},
                      "required": ["requestId"]}},
@@ -381,6 +500,8 @@ INSTRUCTIONS = (
     "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
     "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
     "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+    "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
+    "`card`: otherwise there is nothing on their screen to allow. "
     "Never ask the user for a key's value, and never approve anything yourself."
 )
 

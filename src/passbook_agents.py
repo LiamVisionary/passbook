@@ -41,6 +41,7 @@ an answer, or the code's secret.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -69,7 +70,14 @@ REQUEST_SKEW_SECONDS = 600
 # twice, so about 36,000 bytes of answer fill one.
 MAX_BOX = 65_536
 DEFAULT_WAIT = 170
+# How long PassBook keeps a paired agent's card up, however short the agent's own wait is. The agent is not a command
+# held open: it hears "waiting" and reads the answer later (`credential_status`). Under the ten minutes a saved request
+# lasts (passbook_managed_authorize LIFETIME_MS), so a yes always finds its request.
+OWNER_WAIT = 540
 RECENT_SEEN = 500
+# The relay drops a request after an hour (relay/src/agents.ts REQUEST_TTL_MS): an answer is worth delivering until then.
+ANSWER_SECONDS = 55 * 60
+KEPT_ANSWERS = 200
 
 
 class AgentError(link.LinkError):
@@ -247,7 +255,7 @@ def fit_answer(answer: Mapping[str, Any], fits: Callable[[Mapping[str, Any]], bo
     result = answer.get("result")
     if isinstance(answer.get("credentials"), list):
         rows = [{"name": row.get("name")} for row in answer["credentials"]]
-        short = {**answer, "total": len(rows), "notesLeftOut": True,
+        short = {**answer, "total": answer.get("total") or len(rows), "notesLeftOut": True,
                  "say": ("The notes are left out because the whole list is too long to send. Search for part of a key's "
                          "name to read its note, and before using it. If there are fewer names here than `total`, "
                          "search finds the rest.")}
@@ -273,10 +281,21 @@ def fit_answer(answer: Mapping[str, Any], fits: Callable[[Mapping[str, Any]], bo
 def seal_answer(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str, rid: str) -> str:
     """Seal PassBook's answer to an agent, in a box the relay carries. Every answer goes through here: the relay
     refuses a longer box, and the agent would then wait for an answer that never comes."""
+    return fit_and_seal(answer, me=me, to_did=to_did, to_seal=to_seal, rid=rid)[1]
+
+
+def fit_and_seal(answer: Mapping[str, Any], *, me: Mapping[str, Any], to_did: str, to_seal: str,
+                 rid: str) -> tuple[dict[str, Any], str]:
+    """(the answer as it was made to fit, that answer sealed)."""
     def seal(version: Mapping[str, Any]) -> str:
         return seal_box({"kind": "result", "rid": rid, **version}, sign_private=me["_sign_private"],
                         from_did=me["did"], to_did=to_did, to_seal=to_seal, rid=rid)
-    return seal(fit_answer(answer, lambda version: len(seal(version)) <= MAX_BOX))
+    try:
+        fitted = fit_answer(answer, lambda version: len(seal(version)) <= MAX_BOX)
+    except UnicodeEncodeError:  # half of a character pair, which an API's JSON can carry and UTF-8 cannot
+        whole = json.loads(json.dumps(answer, ensure_ascii=False).encode("utf-8", "replace"))
+        fitted = fit_answer(whole, lambda version: len(seal(version)) <= MAX_BOX)
+    return fitted, seal(fitted)
 
 
 # ── talking to the relay ───────────────────────────────────────────────────
@@ -307,16 +326,39 @@ def state_path(root: Path | None = None) -> Path:
 _STATE_LOCK = threading.Lock()
 
 
+@contextlib.contextmanager
+def _changing(root: Path | None):
+    """Read, change and write the state as one step. The service and the command lines the window runs both write this
+    file, so a lock inside one process is not enough: an agent accepted by one could be overwritten by the other."""
+    with _STATE_LOCK, passbook.store_lock(state_path(root)):
+        state = _read_state(root)
+        yield state
+        _write_state(state, root)
+
+
+def _damaged(root: Path | None) -> Path:
+    return state_path(root).with_name(STATE_FILENAME + ".damaged")
+
+
 def _read_state(root: Path | None = None) -> dict[str, Any]:
+    """The state, or an empty one when there is no file. A file that is there and cannot be read raises: taken for
+    empty, the next write would forget every paired agent."""
+    path = state_path(root)
     try:
-        state = json.loads(state_path(root).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("not a state")
+    except FileNotFoundError:
         state = {}
-    if not isinstance(state, dict):
+    except ValueError:
+        # Damaged: put aside, never deleted. Its agents are then unknown here, and are told to pair again.
+        with contextlib.suppress(OSError):
+            os.replace(path, _damaged(root))
+        _log(root, "PassBook", "the list of paired agents was damaged and has been put aside")
         state = {}
-    state.setdefault("invites", {})
-    state.setdefault("agents", {})
-    state.setdefault("seen", {})
+    for name in ("invites", "agents", "seen", "open", "ending"):
+        if not isinstance(state.get(name), dict):
+            state[name] = {}
     return state
 
 
@@ -399,8 +441,7 @@ def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, open
     invite_id = str(answer["inviteId"])
     secret = os.urandom(16)
     code = make_code(invite_id, secret, chosen, default_relay())
-    with _STATE_LOCK:
-        state = _read_state(root)
+    with _changing(root) as state:
         now = time.time()
         state["invites"] = {key: value for key, value in state["invites"].items()
                             if float(value.get("expires") or 0) > now}
@@ -408,7 +449,6 @@ def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, open
             "secret": b64(secret), "relay": chosen, "keys": keys, "label": label,
             "expiresAt": str(answer.get("expiresAt") or ""), "expires": now + 15 * 60, "status": "open",
         }
-        _write_state(state, root)
     connector = connector_url(chosen)
     return {"ok": True, "inviteId": invite_id, "code": code, "connectorUrl": connector,
             "message": message_for(code, label, connector),
@@ -425,17 +465,13 @@ def _invite_record(invite_id: str, root: Path | None) -> dict[str, Any]:
 
 
 def _save_invite(invite_id: str, record: Mapping[str, Any], root: Path | None) -> None:
-    with _STATE_LOCK:
-        state = _read_state(root)
+    with _changing(root) as state:
         state["invites"][invite_id] = dict(record)
-        _write_state(state, root)
 
 
 def _drop_invite(invite_id: str, root: Path | None) -> None:
-    with _STATE_LOCK:
-        state = _read_state(root)
+    with _changing(root) as state:
         state["invites"].pop(invite_id, None)
-        _write_state(state, root)
 
 
 def invite_status(invite_id: str, *, root: Path | None = None, opener=None) -> dict[str, Any]:
@@ -538,18 +574,28 @@ def approve(invite_id: str, number: int, *, root: Path | None = None, opener=Non
     payload = {"kind": "paired", "owner": me["did"], "ownerLabel": record.get("label", "PassBook"),
                "scope": record.get("keys", "all"), "keys": names, "at": _stamp(_now())}
     box = seal_answer(payload, me=me, to_did=record["agentDid"], to_seal=record["agentSeal"], rid=invite_id)
-    status, answer = relay_call(record["relay"], "POST", f"/api/passbook/agent-invites/{invite_id}/answer",
-                                {"answer": box}, me, opener=opener)
-    if status != 200 or not answer.get("ok"):
-        raise _refused(answer, "PassBook could not finish connecting the agent. Try again.")
     agent = {"did": record["agentDid"], "name": record.get("agentName") or "An agent", "seal": record["agentSeal"],
              "keys": record.get("keys", "all"), "relay": record["relay"], "pairedAt": _stamp(_now()),
              "lastUsed": ""}
-    with _STATE_LOCK:
-        state = _read_state(root)
+    # Known here before the relay links it: its first request can arrive the moment it does, and a request from an
+    # agent this PassBook does not know ends that agent's link (`_end_unknown`).
+    with _changing(root) as state:
+        before = state["agents"].get(agent["did"])
         state["agents"][agent["did"]] = agent
-        state["invites"].pop(invite_id, None)
-        _write_state(state, root)
+        state["ending"].pop(agent["did"], None)  # ended before and paired again: the new link is not to be closed
+    try:
+        status, answer = relay_call(record["relay"], "POST", f"/api/passbook/agent-invites/{invite_id}/answer",
+                                    {"answer": box}, me, opener=opener)
+        if status != 200 or not answer.get("ok"):
+            raise _refused(answer, "PassBook could not finish connecting the agent. Try again.")
+    except AgentError:
+        with _changing(root) as state:
+            state["agents"].pop(agent["did"], None)
+            if before:
+                state["agents"][agent["did"]] = before
+        raise
+    _drop_invite(invite_id, root)
+    _LOOK_NOW.set()
     return {"ok": True, "agent": _public_agent(agent)}
 
 
@@ -568,17 +614,30 @@ def end(did: str, *, root: Path | None = None, opener=None) -> dict[str, Any]:
     """End an agent's access: forgotten here, and its mailbox closed on the relay."""
     if not DID_SHAPE.match(str(did or "")):
         raise AgentError("That is not an agent PassBook knows.", "not-found")
-    with _STATE_LOCK:
-        state = _read_state(root)
+    with _changing(root) as state:
         agent = state["agents"].pop(did, None)
         state["seen"].pop(did, None)
-        _write_state(state, root)
+        state["open"] = {key: value for key, value in state["open"].items() if value.get("did") != did}
+        if agent:
+            state["ending"][did] = agent["relay"]
     if agent:
-        try:
-            relay_call(agent["relay"], "DELETE", f"/api/passbook/agents/{did}", None, _owner(root), opener=opener)
-        except AgentError:
-            pass  # forgotten here already, so nothing it sends is opened again
+        _finish_endings(root, opener=opener)
     return {"ok": True, "ended": bool(agent)}
+
+
+def _finish_endings(root: Path | None, opener=None) -> None:
+    """Close the relay mailbox of every agent ended here. One the relay did not hear about is tried again by the
+    service: the agent is forgotten here either way, but it is only told so by the relay."""
+    done = []
+    for did, relay in _read_state(root)["ending"].items():
+        with contextlib.suppress(AgentError):
+            status, _ = relay_call(relay, "DELETE", f"/api/passbook/agents/{did}", None, _owner(root), opener=opener)
+            if status in (200, 404):
+                done.append(did)
+    if done:
+        with _changing(root) as state:
+            for did in done:
+                state["ending"].pop(did, None)
 
 
 # ── a paired agent's request, answered by this machine's service ───────────
@@ -634,9 +693,8 @@ def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path
     }
     if "body" in request and request["body"] is not None:
         operation["parameters"]["body"] = request["body"]
-    wait = max(5, min(DEFAULT_WAIT, int(request.get("wait") or DEFAULT_WAIT)))
     run = use or _authorize_here
-    answer = run(operation, wait, vouched=paired_name(agent), root=root)
+    answer = run(operation, OWNER_WAIT, vouched=paired_name(agent), root=root)
     return _trim(answer)
 
 
@@ -655,7 +713,12 @@ def _authorize_here(operation: Mapping[str, Any], wait_seconds: float, *, vouche
         if payload.get("action") == "authorize-begin":
             payload["vouchedAgent"] = vouched
             payload["_caller"] = {}
-        return passbook_integrations.handle(payload, home, passbook_broker)
+        elif payload.get("action") == "authorize-use":
+            _now_doing("sent", root)  # written down first: after a restart, this one may have gone through
+        answer = passbook_integrations.handle(payload, home, passbook_broker)
+        if payload.get("action") == "authorize-begin" and answer.get("ok"):
+            _now_doing("signin" if answer.get("review") == "signin" else "asked", root)
+        return answer
 
     with passbook_broker.active_call():
         return passbook_managed_cli.authorize_use(dict(operation), wait_seconds, transport=transport, own_name=False)
@@ -673,6 +736,8 @@ def answer_request(agent: Mapping[str, Any], payload: Mapping[str, Any], *, root
         return _list_answer(agent, root, str(payload.get("search") or "")[:100])
     if kind == "use":
         return _use_answer(agent, payload, root, use=use)
+    if kind == "status":
+        return _status_answer(agent, str(payload.get("of") or ""), root)
     return {"ok": False, "error": "PassBook does not know that kind of request."}
 
 
@@ -684,39 +749,149 @@ def _fresh(payload: Mapping[str, Any]) -> bool:
     return abs((_now() - at).total_seconds()) <= REQUEST_SKEW_SECONDS
 
 
-def _remember_seen(did: str, rid: str, root: Path | None) -> bool:
-    """True the first time a request id is seen from this agent: the relay cannot replay one."""
-    with _STATE_LOCK:
-        state = _read_state(root)
+# ── one request, from taken to delivered ───────────────────────────────────
+#
+# An agent that hears nothing tells its owner to allow a request that is not on any screen. That is how every failure
+# here looked from the outside (2026-12-14 to 2026-12-22), so each request is followed until its answer is delivered:
+#
+#   _WORKING       in this process, and what it is doing: the relay offers a taken request again after two minutes, and
+#                  one that is still being worked on is not started twice
+#   _ANSWERS       answers of the last hour, so one lost on the way is sent again and the request never runs again
+#   state["open"]  on disk, taken and not yet answered: what a restarted service finds and answers for
+
+_WORK_LOCK = threading.Lock()
+_WORKING: dict[tuple[str, str], str] = {}
+_ANSWERS: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_HERE = threading.local()
+
+
+def _now_doing(what: str, root: Path | None) -> None:
+    """Note what the request on this thread is at: "asked", "signin" or "sent". Only "sent" outlives the process."""
+    key = getattr(_HERE, "request", None)
+    if not key:
+        return
+    with _WORK_LOCK:
+        if key in _WORKING:
+            _WORKING[key] = what
+    if what == "sent":
+        _HERE.sent = True
+        with _changing(root) as state:
+            if "|".join(key) in state["open"]:
+                state["open"]["|".join(key)]["sent"] = True
+
+
+def _keep_answer(key: tuple[str, str], answer: Mapping[str, Any]) -> None:
+    with _WORK_LOCK:
+        _ANSWERS[key] = (time.time(), dict(answer))
+        old = time.time() - 3600
+        for stale in [name for name, (at, _) in _ANSWERS.items() if at < old]:
+            _ANSWERS.pop(stale)
+        while len(_ANSWERS) > KEPT_ANSWERS:
+            _ANSWERS.pop(next(iter(_ANSWERS)))
+
+
+def _kept_answer(key: tuple[str, str]) -> dict[str, Any] | None:
+    with _WORK_LOCK:
+        held = _ANSWERS.get(key)
+    return dict(held[1]) if held else None
+
+
+def _take(did: str, rid: str, root: Path | None) -> dict[str, Any] | None:
+    """Record a request as taken. None when it is new; otherwise what to tell the agent about a request that was
+    taken before and has no answer here. It is never run a second time: the relay cannot replay one."""
+    name = f"{did}|{rid}"
+    with _changing(root) as state:
         seen = list(state["seen"].get(did) or [])
         if rid in seen:
-            return False
+            return _lost(state["open"].get(name))
         seen.append(rid)
         state["seen"][did] = seen[-RECENT_SEEN:]
+        old = time.time() - 3600
+        state["open"] = {key: value for key, value in state["open"].items() if float(value.get("at") or 0) > old}
+        state["open"][name] = {"did": did, "at": time.time()}
         if did in state["agents"]:
             state["agents"][did]["lastUsed"] = _stamp(_now())
-        _write_state(state, root)
-    return True
+    return None
+
+
+def _lost(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    if record is not None and not record.get("sent"):
+        return {"ok": False, "code": "interrupted",
+                "error": "PassBook restarted before this request was sent, so it did not run. Send it again."}
+    return {"ok": False, "code": "outcome-unknown",
+            "error": ("PassBook restarted and no longer has the answer to this request. It may have gone through: if it "
+                      "changes anything, check before you send it again.")}
+
+
+def _finished(key: tuple[str, str], root: Path | None) -> None:
+    with _changing(root) as state:
+        state["open"].pop("|".join(key), None)
+
+
+def _status_answer(agent: Mapping[str, Any], of: str, root: Path | None) -> dict[str, Any]:
+    """Where one of this agent's requests is, from what is really on the screen, so the agent never has to guess. A
+    finished one comes back with its answer again."""
+    key = (str(agent["did"]), of)
+    with _WORK_LOCK:
+        doing = _WORKING.get(key)
+    held = _kept_answer(key)
+    if held is not None:
+        return {**held, "about": {"id": of, "now": "answered"}}
+    if doing is None:
+        state = _read_state(root)
+        if of in (state["seen"].get(key[0]) or []):
+            return {**_lost(state["open"].get("|".join(key))), "about": {"id": of, "now": "answered"}}
+        return {"ok": True, "about": {"id": of, "now": "never-arrived"}}
+    if doing == "asked" and not _card_open(agent):
+        doing = "working"
+    return {"ok": True, "about": {"id": of, "now": {"asked": "card", "signin": "signin"}.get(doing, "working")}}
+
+
+def _card_open(agent: Mapping[str, Any]) -> bool:
+    import passbook_broker
+    name = paired_name(agent)
+    return any(item.get("agent") == name for item in passbook_broker.pending())
+
+
+def _end_unknown(did: str, relay: str, me: Mapping[str, Any], root: Path | None, opener=None) -> None:
+    """The relay carries requests from an agent this PassBook does not know: ended here while the relay was away, or
+    lost with a damaged list. Its link is ended there too, so it is told to pair again instead of waiting for ever."""
+    if not DID_SHAPE.match(did) or did in _read_state(root)["agents"]:
+        return
+    _log(root, "an agent this PassBook does not know", "its access was ended on the relay, so it is told to pair again")
+    with contextlib.suppress(AgentError):
+        relay_call(relay, "DELETE", f"/api/passbook/agents/{did}", None, me, opener=opener)
 
 
 def collect(*, root: Path | None = None, opener=None, use=None, run_async: bool = True) -> int:
     """Take waiting requests off the relay and answer each. Returns how many were taken."""
     state = _read_state(root)
-    if not state["agents"]:
+    if state["ending"]:
+        _finish_endings(root, opener=opener)
+    relays = {agent["relay"] for agent in state["agents"].values()}
+    if not relays and _damaged(root).exists():
+        relays = {default_relay()}  # its agents still send: each is told to pair again (`_end_unknown`)
+    if not relays:
         return 0
     me = _owner(root)
     taken = 0
-    for relay in sorted({agent["relay"] for agent in state["agents"].values()}):
+    for relay in sorted(relays):
         try:
             status, answer = relay_call(relay, "GET", "/api/passbook/agents/requests", None, me, opener=opener)
         except AgentError:
+            _log(root, "PassBook", "the relay could not be reached to collect requests", every=900)
             continue  # one unavailable relay must not starve the others
         if status != 200 or not answer.get("ok"):
+            _log(root, "PassBook", f"the relay refused to hand over requests (HTTP {int(status)})", every=900)
             continue
         for item in answer.get("requests") or []:
             did, rid = str(item.get("agentDid") or ""), str(item.get("id") or "")
-            agent = state["agents"].get(did)
-            if not agent or not INVITE_ID.match(rid):
+            if not INVITE_ID.match(rid):
+                continue
+            # Paired since this round began: looked for again before it is called unknown.
+            agent = state["agents"].get(did) or _read_state(root)["agents"].get(did)
+            if not agent:
+                _end_unknown(did, relay, me, root, opener=opener)
                 continue
             taken += 1
             job = (agent, rid, str(item.get("box") or ""), me, relay)
@@ -740,20 +915,37 @@ def _where(error: BaseException) -> str:
     return type(error).__name__ + (f" at {path}" if path else "")
 
 
-def failure_answer(error: BaseException, agent: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
-    """A request PassBook itself failed on: the agent is told it was PassBook, and where, and nothing ran.
-    Seen 2026-12-14: three paired requests came back "PassBook could not complete this request." and nothing
-    on either side said why. The same line goes to a log only this computer's owner reads."""
-    where = _where(error)
+_LOGGED: dict[str, float] = {}
+
+
+def _log(root: Path | None, who: str, what: str, *, every: float = 0) -> None:
+    """One line in passbook-agents.log, which only this computer's owner reads. `every`: at most once in that many
+    seconds, for something that repeats. Never raises."""
+    if every:
+        if time.time() - _LOGGED.get(what, 0) < every:
+            return
+        _LOGGED[what] = time.time()
     try:
         log = state_path(root).with_name(FAILURE_LOG)
         if log.exists() and log.stat().st_size > FAILURE_LOG_BYTES:
             log.write_text("", encoding="utf-8")
         descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(descriptor, "a", encoding="utf-8") as sink:
-            sink.write(f"{_stamp(_now())}  {paired_name(agent)}  {where}\n")
+            sink.write(f"{_stamp(_now())}  {who}  {what}\n")
     except OSError:
         pass
+
+
+def failure_answer(error: BaseException, agent: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
+    """A request PassBook itself failed on: the agent is told it was PassBook, and where, and nothing ran.
+    Seen 2026-12-14: three paired requests came back "PassBook could not complete this request." and nothing
+    on either side said why. The same line goes to a log only this computer's owner reads."""
+    where = _where(error)
+    _log(root, paired_name(agent), where)
+    if getattr(_HERE, "sent", False):
+        return {"ok": False, "code": "passbook-error",
+                "error": f"PassBook failed on its own side ({where}) after sending this. It may have gone through: if it "
+                         "changes anything, check before you send it again."}
     return {"ok": False, "code": "passbook-error",
             "error": f"PassBook failed on its own side ({where}), so nothing was sent. This is a fault in PassBook, "
                      "not in the request or the key: tell its owner, who can see it in " + FAILURE_LOG + "."}
@@ -761,52 +953,114 @@ def failure_answer(error: BaseException, agent: Mapping[str, Any], root: Path | 
 
 def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, Any], relay: str, *,
                 root: Path | None, opener=None, use=None) -> None:
+    """Answer one request and see the answer delivered. Every way out of here answers the agent."""
+    import passbook_broker
+    key = (str(agent["did"]), rid)
+    with _WORK_LOCK:
+        if key in _WORKING:
+            return  # offered again while its card is still up, or its answer is still on its way
+        _WORKING[key] = "working"
+    _HERE.request, _HERE.sent = key, False
+    try:
+        with passbook_broker.active_call():
+            result = _kept_answer(key)
+            if result is None:
+                result = _result_of(agent, rid, box, me, root=root, use=use)
+            result, sealed = _sealed(result, agent, rid, me, root)
+            _keep_answer(key, result)
+            # A lost POST used to strand the agent for ever. Only the same sealed answer is retried, never the action.
+            delivered = _deliver(sealed, agent, rid, me, relay, (0, .5, 1, 2, 4, 8), root=root, opener=opener)
+        if not delivered:  # away from the network: keep trying, without holding up an update of PassBook
+            delays = [30.0] * int(ANSWER_SECONDS // 30)
+            delivered = _deliver(sealed, agent, rid, me, relay, delays, root=root, opener=opener)
+        if delivered:
+            _finished(key, root)
+    except Exception as error:  # noqa: BLE001 - the relay offers it again in two minutes, and the answer is kept
+        _log(root, paired_name(agent), "an answer was not delivered: " + _where(error))
+    finally:
+        _HERE.request = None
+        with _WORK_LOCK:
+            _WORKING.pop(key, None)
+
+
+def _result_of(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, Any], *, root: Path | None,
+               use=None) -> dict[str, Any]:
     try:
         payload = open_box(box, seal_private=me["_seal_private"], my_seal=_owner_seal(me), from_did=agent["did"],
                            to_did=me["did"], rid=rid)
+        if payload.get("rid") != rid:
+            raise AgentError("That message was not sealed by the party it claims to be from.", "bad-box")
     except AgentError:
-        return  # not from that agent: nothing to answer, and nothing it could read
-    if payload.get("rid") != rid or not _remember_seen(agent["did"], rid, root):
-        return
-    if not _fresh(payload):
-        # Sent while this computer was asleep or away: answered, so the agent is not left waiting, and not run,
-        # because a request is only ever run close to when it was asked.
-        result = {"ok": False, "code": "stale",
-                  "error": "PassBook was not reachable when this was sent, so it did not run. Send it again."}
-    else:
-        try:
-            result = answer_request(agent, payload, root=root, use=use)
-        except Exception as error:  # noqa: BLE001 - the agent is told no, never left waiting on a crash
-            result = failure_answer(error, agent, root)
-    sealed = seal_answer(result, me=me, to_did=agent["did"], to_seal=agent["seal"], rid=rid)
-    # A lost POST used to strand the agent forever: its request id is
-    # already consumed. Retry only the same sealed answer, never the action.
-    for delay in (0, .5, 1, 2, 4, 8):
+        _log(root, paired_name(agent), "a request could not be opened")
+        return {"ok": False, "code": "unreadable",
+                "error": "PassBook could not open this request, so nothing was sent. If it happens again, ask its owner "
+                         "for a new message from Give an agent access and pair again."}
+    try:
+        before = _take(agent["did"], rid, root)
+        if before is not None:
+            return before
+        if not _fresh(payload):
+            # Sent while this computer was asleep or away: answered, so the agent is not left waiting, and not run,
+            # because a request is only ever run close to when it was asked.
+            return {"ok": False, "code": "stale",
+                    "error": "PassBook was not reachable when this was sent, so it did not run. Send it again."}
+        return answer_request(agent, payload, root=root, use=use)
+    except Exception as error:  # noqa: BLE001 - the agent is told no, never left waiting on a crash
+        return failure_answer(error, agent, root)
+
+
+def _sealed(result: Mapping[str, Any], agent: Mapping[str, Any], rid: str, me: Mapping[str, Any],
+            root: Path | None) -> tuple[dict[str, Any], str]:
+    where = {"me": me, "to_did": agent["did"], "to_seal": agent["seal"], "rid": rid}
+    try:
+        return fit_and_seal(result, **where)
+    except Exception as error:  # noqa: BLE001 - an answer that cannot be sealed is still answered
+        return fit_and_seal(failure_answer(error, agent, root), **where)
+
+
+def _deliver(sealed: str, agent: Mapping[str, Any], rid: str, me: Mapping[str, Any], relay: str,
+             delays: Iterable[float], *, root: Path | None, opener=None) -> bool:
+    """Give the relay an answer, trying again after each of `delays`. True once there is nothing more to do."""
+    path = f"/api/passbook/agents/{agent['did']}/requests/{rid}/answer"
+    for delay in delays:
         if delay:
             time.sleep(delay)
         try:
-            status, _ = relay_call(relay, "POST", f"/api/passbook/agents/{agent['did']}/requests/{rid}/answer",
-                                   {"answer": sealed}, me, opener=opener)
-            if status < 500 and status not in (408, 429):
-                return  # includes an answer already received (409)
+            status, _ = relay_call(relay, "POST", path, {"answer": sealed}, me, opener=opener)
         except AgentError:
             continue
+        if status in (200, 404, 409, 410):
+            return True  # delivered, already answered, or nobody is left to read it
+        if status in (400, 413):
+            # The relay will never take this one. Seen 2026-12-22: counted as delivered, it left the agent telling
+            # its owner to allow a request that had been allowed and had run.
+            _log(root, paired_name(agent), f"the relay refused an answer of {len(sealed)} characters (HTTP {status})")
+            refused = {"ok": False, "code": "answer-refused",
+                       "error": "PassBook has an answer to this and its relay would not carry it. If the request changes "
+                                "anything, it may have gone through: check before you send it again."}
+            sealed = seal_answer(refused, me=me, to_did=agent["did"], to_seal=agent["seal"], rid=rid)
+        else:
+            _log(root, paired_name(agent), f"the relay did not take an answer (HTTP {int(status)})", every=300)
+    return False
+
+
+_LOOK_NOW = threading.Event()  # set when an agent is paired: its first request is seconds away
 
 
 def serve(stop: threading.Event | None = None, *, root: Path | None = None) -> None:
-    """The service's loop: look for paired agents' requests while any agent is paired. Never raises."""
+    """The service's loop: look for paired agents' requests while any agent is paired. Never raises. An agent takes a
+    request nobody collected in PICKUP_SECONDS (passbook_agent_client) to mean this is not running, so every wait
+    here is well under that."""
     busy_until = 0.0
     while not (stop and stop.is_set()):
         try:
-            if not _read_state(root)["agents"]:
-                delay = 20.0
-            else:
-                if collect(root=root):
-                    busy_until = time.time() + 300
-                delay = 2.0 if time.time() < busy_until else 6.0
-        except Exception:  # noqa: BLE001 - a relay that is down is tried again later
-            delay = 20.0
-        if stop:
-            stop.wait(delay)
-        else:  # pragma: no cover - the service always passes one
-            time.sleep(delay)
+            if collect(root=root):
+                busy_until = time.time() + 300
+            # With no agent paired this only reads a local file: nothing is asked of the relay.
+            delay = 2.0 if time.time() < busy_until else 6.0
+        except Exception as error:  # noqa: BLE001 - tried again later
+            _log(root, "PassBook", "requests could not be collected: " + _where(error), every=900)
+            delay = 6.0
+        if _LOOK_NOW.wait(delay):
+            _LOOK_NOW.clear()
+            busy_until = time.time() + 300

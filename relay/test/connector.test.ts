@@ -10,7 +10,7 @@ import {
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { INSTRUCTIONS, handleConnectorRoute, leadOf, timing } from "../src/connector.ts";
+import { INSTRUCTIONS, handleConnectorRoute, leadOf, timing, waitingWords } from "../src/connector.ts";
 import { handleRelay } from "../src/index.ts";
 import { publicKeyOf } from "../src/proof.ts";
 import { Database, b64, fixture, machine, proof } from "./helpers.ts";
@@ -18,6 +18,8 @@ import { Database, b64, fixture, machine, proof } from "./helpers.ts";
 const X25519_SPKI = Buffer.from("302a300506032b656e032100", "hex");
 const ED25519_SPKI = Buffer.from("302a300506032b6570032100", "hex");
 timing.pollMs = 10;
+timing.askMs = 300;
+timing.pickupMs = 1500;  // `at` is kept to the second, so anything near one second could be used up already
 
 /** Python's canonical() for the plain values these tests send: sorted keys, no spaces. */
 const canon = (value: unknown): string => value === null || typeof value !== "object" ? JSON.stringify(value)
@@ -239,17 +241,30 @@ test("a request still waiting after the cap is pending, and credential_status re
   const { owner, call, agentDid, agentSeal } = await paired(w);
   await w.tool("pair_status", { wait_seconds: 5 });
   const cap = timing.capMs;
-  timing.capMs = 200;
+  timing.capMs = 500;
   try {
     const pending = await w.tool("credential_use", { url: "https://api.openai.com/v1/models", headers: { Authorization: "Bearer {{OPENAI_API_KEY}}" }, reason: "list models" });
     assert.deepEqual([pending.ok, pending.state, pending.isError], [false, "pending", false]);
     assert.match(pending.error, /credential_status/);
+    // Nobody has taken it, so nothing is on any screen, and the agent is not told to ask for a yes.
+    assert.equal(pending.now, "not-picked-up");
+    assert.match(pending.error, /do not ask them to allow anything/);
     const [waiting] = (await call("GET", "/api/passbook/agents/requests")).body.requests;
     assert.equal(waiting.id, pending.requestId);
     const asked = openFrom(waiting.box, owner, agentDid, waiting.id);
     assert.equal(asked.method, "GET");
-    const still = await w.tool("credential_status", { requestId: pending.requestId, wait_seconds: 0.1 });
-    assert.equal(still.state, "pending");
+    const checking = w.tool("credential_status", { requestId: pending.requestId, wait_seconds: 0.1 });
+    // Taken, and no answer: the connector asks PassBook where it is, and repeats what PassBook says.
+    const question = await until(async () => (await call("GET", "/api/passbook/agents/requests")).body.requests[0], "the question");
+    const about = openFrom(question.box, owner, agentDid, question.id);
+    assert.deepEqual([about.kind, about.of], ["status", pending.requestId]);
+    const word = sealTo({ kind: "result", rid: question.id, ok: true, about: { id: pending.requestId, now: "card" } }, owner, agentDid, agentSeal, question.id);
+    assert.equal((await call("POST", `/api/passbook/agents/${agentDid}/requests/${question.id}/answer`, { answer: word })).status, 200);
+    const still = await checking;
+    assert.deepEqual([still.state, still.now], ["pending", "card"]);
+    assert.equal(still.error, waitingWords("card", "PassBook on Liam's Mac", pending.requestId));
+    const silent = await w.tool("credential_status", { requestId: pending.requestId, wait_seconds: 0.1 });
+    assert.deepEqual([silent.state, silent.now], ["pending", "no-word"]);
     const sealed = sealTo({ kind: "result", rid: waiting.id, ok: false, state: "declined", error: "Declined in PassBook." }, owner, agentDid, agentSeal, waiting.id);
     assert.equal((await call("POST", `/api/passbook/agents/${agentDid}/requests/${waiting.id}/answer`, { answer: sealed })).status, 200);
     const answered = await w.tool("credential_status", { requestId: pending.requestId, wait_seconds: 5 });
@@ -328,4 +343,20 @@ test("a pairing in progress is never worded as connected", () => {
   assert.ok(leadOf({ ok: true, state: "waiting-for-owner" }).startsWith("NOT CONNECTED YET."));
   assert.equal(leadOf({ ok: true, state: "connected" }), "");
   assert.ok(INSTRUCTIONS.includes("never tell the user you are connected"));
+});
+
+test("an answer lost on its way is read from PassBook again, and the request is not sent twice", async () => {
+  const w = world();
+  const { owner, call, agentDid, agentSeal } = await paired(w);
+  await w.tool("pair_status", { wait_seconds: 5 });
+  const using = w.tool("credential_use", { url: "https://api.openai.com/v1/models", headers: { Authorization: "Bearer {{OPENAI_API_KEY}}" }, reason: "list models" });
+  const taken = async () => (await call("GET", "/api/passbook/agents/requests")).body.requests[0];
+  const first = await until(taken, "the request");
+  w.database.db.prepare("DELETE FROM passbook_agent_requests WHERE id = ?").run(first.id);
+  const question = await until(taken, "the question");
+  assert.equal(openFrom(question.box, owner, agentDid, question.id).of, first.id);
+  const again = sealTo({ kind: "result", rid: question.id, ok: true, result: { status: 200, body: "done" }, about: { id: first.id, now: "answered" } },
+    owner, agentDid, agentSeal, question.id);
+  await call("POST", `/api/passbook/agents/${agentDid}/requests/${question.id}/answer`, { answer: again });
+  assert.deepEqual(await using, { ok: true, result: { status: 200, body: "done" }, isError: false });
 });

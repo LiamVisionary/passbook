@@ -151,8 +151,12 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
     def send(action: str, body: dict[str, Any]) -> dict[str, Any]:
         carry = transport or exchange
         answer = carry(envelope(action, body, key, ident))
-        if answer.get("code") == "storage-busy":
-            # Keep the original identity and request. Only the nonce changes.
+        for pause in (0, .2, .5, 1, 2):
+            if answer.get("code") != "storage-busy":
+                break
+            # Nothing was done: the record could not be opened. Keep the original identity and request.
+            # Only the nonce changes.
+            time.sleep(pause)
             answer = carry(envelope(action, body, key, ident))
         return answer
 

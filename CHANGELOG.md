@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.96] — 2026-12-22
+
 ### An agent sends its request again when the relay fails for a moment
 
 On 2026-12-22 the relay answered two Macs with an error, twice. PassBook looks for requests again every few seconds,

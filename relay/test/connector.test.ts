@@ -100,6 +100,10 @@ function world() {
       assert.ok(lead.startsWith("NOT CONNECTED YET."), lead);
       if (result.structuredContent.number) assert.ok(lead.includes(`tap ${result.structuredContent.number}`), lead);
       text = text.slice(lead.length + 2);
+    } else if (result.structuredContent.pairing) {
+      const [lead] = text.split("\n\n", 1);
+      assert.equal(lead, leadOf(result.structuredContent));
+      text = text.slice(lead.length + 2);
     }
     assert.deepEqual(JSON.parse(text), result.structuredContent, "the text is the same answer");
     return { ...result.structuredContent, isError: !!result.isError } as Record<string, any>;
@@ -121,10 +125,10 @@ async function until<T>(read: () => Promise<T | undefined>, what: string): Promi
 }
 
 /** Pair the connector at `w.cid` with a new owner, the owner's half played here. */
-async function paired(w: ReturnType<typeof world>, keys = ["OPENAI_API_KEY"]) {
+async function paired(w: ReturnType<typeof world>, keys = ["OPENAI_API_KEY"], label = "Liam's Mac", tapped = true) {
   const owner = ownerParty();
   const call = w.as(owner);
-  const inviteId = (await call("POST", "/api/passbook/agent-invites", { label: "Liam's Mac" })).body.inviteId as string;
+  const inviteId = (await call("POST", "/api/passbook/agent-invites", { label })).body.inviteId as string;
   const secret = randomBytes(16);
   const code = `pba1.${inviteId}.${b64(secret)}`;
   const pairing = w.tool("pair", { code });
@@ -148,10 +152,10 @@ async function paired(w: ReturnType<typeof world>, keys = ["OPENAI_API_KEY"]) {
   assert.ok(choices.includes(said.number));
   assert.match(said.say, new RegExp(`tap ${number}\\b`));
 
-  const acceptance = sealTo({ kind: "paired", owner: owner.did, ownerLabel: "Liam's Mac", scope: keys, keys, at: new Date().toISOString() },
+  const acceptance = sealTo({ kind: "paired", owner: owner.did, ownerLabel: label, scope: keys, keys, at: new Date().toISOString() },
     owner, joined.agentDid, joined.agentSeal, inviteId);
-  assert.equal((await call("POST", `/api/passbook/agent-invites/${inviteId}/answer`, { answer: acceptance })).status, 200);
-  return { owner, call, agentDid: joined.agentDid as string, agentSeal: joined.agentSeal as string, agentName: joined.agentName as string, secret };
+  if (tapped) assert.equal((await call("POST", `/api/passbook/agent-invites/${inviteId}/answer`, { answer: acceptance })).status, 200);
+  return { number, inviteId, owner, call, agentDid: joined.agentDid as string, agentSeal: joined.agentSeal as string, agentName: joined.agentName as string, secret };
 }
 
 test("a chat app initializes the connector, lists its tools, and is answered in JSON with CORS", async () => {
@@ -343,6 +347,33 @@ test("a pairing in progress is never worded as connected", () => {
   assert.ok(leadOf({ ok: true, state: "waiting-for-owner" }).startsWith("NOT CONNECTED YET."));
   assert.equal(leadOf({ ok: true, state: "connected" }), "");
   assert.ok(INSTRUCTIONS.includes("never tell the user you are connected"));
+});
+
+test("an answer from the first computer is not taken for a tap on the second", async () => {
+  // Seen 2026-12-22: paired with one Mac and asked to pair with another, an agent read the first one's keys and said the tap went through.
+  const w = world();
+  const { owner, call, agentDid, agentSeal } = await paired(w);
+  await w.tool("pair_status", { wait_seconds: 5 });
+  const second = await paired(w, ["AWS_SECRET_ACCESS_KEY"], "Laptop", false);
+  const list = async () => {
+    const listing = w.tool("list_credentials");
+    const waiting = await until(async () => (await call("GET", "/api/passbook/agents/requests")).body.requests[0], "a request");
+    const result = sealTo({ kind: "result", rid: waiting.id, ok: true, credentials: [] }, owner, agentDid, agentSeal, waiting.id);
+    assert.equal((await call("POST", `/api/passbook/agents/${agentDid}/requests/${waiting.id}/answer`, { answer: result })).status, 200);
+    return listing;
+  };
+  const answer = await list();
+  assert.equal(answer.passbook, "Liam's Mac");
+  assert.deepEqual(answer.pairing, { state: "waiting-for-owner", ownerLabel: "Laptop", number: second.number });
+  assert.ok(leadOf(answer).includes(`NOT CONNECTED YET: the user has not tapped ${second.number}`));
+
+  assert.equal((await second.call("POST", `/api/passbook/agent-invites/${second.inviteId}/answer`, { declined: true })).status, 200);
+  for (let i = 0; i < 2; i++) {
+    const ended = await w.tool("pair_status", { wait_seconds: 1 });
+    assert.deepEqual([ended.ok, ended.ownerLabel], [false, "Laptop"]);
+    assert.match(ended.error, /still paired with PassBook on Liam's Mac/);
+  }
+  assert.match(leadOf(await list()), /The new pairing with Laptop was declined/);
 });
 
 test("an answer lost on its way is read from PassBook again, and the request is not sent twice", async () => {

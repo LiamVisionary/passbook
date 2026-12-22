@@ -244,6 +244,7 @@ type State = {
   v: 1; did: string; sign: string; seal: string; sealPublic: string; client: string;
   links: Record<string, Link>; active: string; pending: Record<string, Pending>;
   requests: Record<string, { owner: string; at: string; kind: string }>;
+  ended?: { state: "declined" | "expired"; ownerLabel: string; at: string };   // the newest pairing, when it did not go through
 };
 
 async function stateKey(cid: string) {
@@ -375,6 +376,7 @@ async function pair(ctx: Context, code: string, name: string) {
   if (joined.status !== 200 || !joined.body.ok) throw refused(joined.body, "PassBook could not be reached with that code. Ask for a new message.");
   const ownerLabel = String(joined.body.ownerLabel || "PassBook").slice(0, 60);
   await update(ctx, s => {
+    delete s.ended;
     s.pending[inviteId] = { stage: "joined", ownerLabel, at: stamp(ctx), secret: b64(secret), nonce: b64(nonce), commit };
   });
   return reveal(ctx, inviteId, deadlineIn(timing.capMs / 1000));
@@ -446,10 +448,10 @@ async function finish(ctx: Context, inviteId: string): Promise<Record<string, un
   if (!pending) return { ok: false, state: "not-paired", error: "Not paired. Ask your owner for a message from PassBook's Give an agent access." };
   const seen = await relayCall(ctx, state, "GET", `/api/passbook/agent-invites/${inviteId}/result`);
   if (seen.status === 404 || seen.body.status === "declined" || seen.body.status === "expired") {
-    await dropPending(ctx, inviteId);
-    const declined = seen.body.status === "declined";
-    return { ok: false, state: declined ? "declined" : "expired",
-             error: declined ? "Its owner did not allow this pairing." : "The pairing ran out of time. Ask for a new message." };
+    return endedPairing(await update(ctx, s => {
+      delete s.pending[inviteId];
+      s.ended = { state: seen.body.status === "declined" ? "declined" : "expired", ownerLabel: pending.ownerLabel || "PassBook", at: stamp(ctx) };
+    }));
   }
   if (seen.status !== 200 || !seen.body.ok) throw refused(seen.body, "PassBook could not be reached. Try again in a moment.");
   if (seen.body.status !== "answered" || !seen.body.answer) {
@@ -463,8 +465,35 @@ async function finish(ctx: Context, inviteId: string): Promise<Record<string, un
     s.links[pending.owner!] = { owner: pending.owner!, ownerSeal: pending.ownerSeal!, ownerLabel: pending.ownerLabel || "PassBook", keys, pairedAt: stamp(ctx) };
     s.active = pending.owner!;
     delete s.pending[inviteId];
+    delete s.ended;
   });
   return { ok: true, state: "connected", ownerLabel: pending.ownerLabel || "PassBook", keys };
+}
+
+/** How long pair_status speaks of a pairing that did not go through (passbook_agent_client.ENDED_PAIRING_SECONDS). */
+const ENDED_PAIRING_MS = 3_600_000;
+const endedLately = (ctx: Context, state: State) =>
+  state.ended && ctx.clock().getTime() - (Date.parse(state.ended.at) || 0) < ENDED_PAIRING_MS ? state.ended : undefined;
+
+/** passbook_agent_client._ended_pairing, word for word. */
+function endedPairing(state: State): Record<string, unknown> {
+  const { state: how, ownerLabel } = state.ended!;
+  const link = state.links[state.active] ?? Object.values(state.links)[0];
+  const still = link ? ` This agent is still paired with PassBook on ${link.ownerLabel || "another computer"}${link.pairedAt ? `, since ${link.pairedAt}` : ""}.` : "";
+  return { ok: false, state: how, ownerLabel,
+           error: (how === "declined" ? "Its owner did not allow this pairing." : "The pairing ran out of time. Ask for a new message.") + still };
+}
+
+/** `answer`, saying which PassBook it came from when that could be mistaken (passbook_agent_client._said_by). */
+async function saidBy(ctx: Context, link: Link, answer: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const state = await identity(ctx);
+  const pendings = Object.values(state.pending).sort((a, b) => byCodePoint(a.at || "", b.at || ""));
+  const ended = endedLately(ctx, state);
+  if (Object.keys(state.links).length + pendings.length + (ended ? 1 : 0) < 2) return answer;
+  const newest = pendings.at(-1);
+  const pairing = newest ? { state: "waiting-for-owner", ownerLabel: newest.ownerLabel || "PassBook", number: newest.number ?? null }
+    : ended ? { state: ended.state, ownerLabel: ended.ownerLabel } : undefined;
+  return { ...answer, passbook: link.ownerLabel || "PassBook", ...(pairing ? { pairing } : {}) };
 }
 
 /** passbook_agent_client.wait: until its owner answers the newest pairing, or `seconds` pass (25 at most). */
@@ -474,10 +503,11 @@ async function wait(ctx: Context, seconds: number): Promise<Record<string, unkno
     const state = await identity(ctx);
     const pendings = Object.entries(state.pending);
     if (!pendings.length) {
+      if (endedLately(ctx, state)) return endedPairing(state);
       const links = Object.values(state.links);
       if (links.length) {
         const link = state.links[state.active] ?? links[0];
-        return { ok: true, state: "connected", ownerLabel: link.ownerLabel || "PassBook", keys: link.keys || [] };
+        return { ok: true, state: "connected", ownerLabel: link.ownerLabel || "PassBook", pairedAt: link.pairedAt || "", keys: link.keys || [] };
       }
       return { ok: false, state: "not-paired", error: "Not paired. Ask your owner for a message from PassBook's Give an agent access." };
     }
@@ -553,6 +583,10 @@ async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<
   if (!record) return { ok: false, error: "That request is not one this agent sent, or its answer was already read." };
   const link = state.links[record.owner];
   if (!link) return { ...ENDED };
+  return saidBy(ctx, link, await answerTo(ctx, state, link, rid, record, waitSeconds));
+}
+
+async function answerTo(ctx: Context, state: State, link: Link, rid: string, record: State["requests"][string], waitSeconds: number) {
   const deadline = Math.min(deadlineIn(waitSeconds + 5), Date.now() + Math.max(0, timing.capMs - timing.askMs));
   const age = Math.max(0, ctx.clock().getTime() - (Date.parse(record.at) || 0));
   const pickup = Date.now() + Math.max(timing.pickupMs - age, Math.min(timing.pickupMs, Math.max(0, waitSeconds * 1000)));
@@ -658,7 +692,7 @@ async function unpair(ctx: Context) {
     try { await relayCall(ctx, state, "DELETE", `/api/passbook/agents/${state.did}?owner=${owner}`); } catch { /* forgotten here regardless */ }
     ended.push(record.ownerLabel || "PassBook");
   }
-  await update(ctx, s => { s.links = {}; s.pending = {}; s.requests = {}; s.active = ""; });
+  await update(ctx, s => { s.links = {}; s.pending = {}; s.requests = {}; s.active = ""; delete s.ended; });
   return { ok: true, ended };
 }
 
@@ -705,6 +739,13 @@ export const TOOLS = [
 
 /** A plain first line for a pairing still in progress: a model reads `"ok": true` as done and says so. */
 export function leadOf(payload: Record<string, unknown>): string {
+  const pairing = payload.pairing as { state?: string; ownerLabel?: string; number?: number } | undefined;
+  if (pairing && typeof pairing === "object") {
+    const what = pairing.state === "declined" ? "was declined" : pairing.state === "expired" ? "ran out of time and is not connected"
+      : `is NOT CONNECTED YET: the user has not tapped ${pairing.number} there`;
+    return `This answer came from PassBook on ${payload.passbook}, which this agent was already paired with. The new pairing with `
+      + `${pairing.ownerLabel || "the other computer"} ${what}. Do not say that it went through.`;
+  }
   if (payload.state !== "waiting-for-owner") return "";
   const owner = String(payload.ownerLabel || "your computer");
   if (payload.number) {

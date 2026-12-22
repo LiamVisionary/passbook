@@ -102,7 +102,7 @@ TOOLS = [
                      "properties": {
                          "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32},
                          **{key: {"type": "string"} for key in ("operation", "destination", "account", "taskId", "reason", "idempotencyKey")},
-                         "parameters": {"type": "object", "description": "HTTPS method, headers with {{KEY_NAME}} templates, and request body. Up to 16 MiB per operation including base64."},
+                         "parameters": {"type": "object", "description": "HTTPS method, headers with {{KEY_NAME}} templates, and request body. For AWS, PassBook signs: Authorization: AWS4-HMAC-SHA256 {{ACCESS_KEY_ID}} {{SECRET_ACCESS_KEY}}. Up to 16 MiB per operation including base64."},
                          "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 30}}}},
     {"name": "credential_status", "description": "Check this verified agent's pending key requests. Never returns values.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}},

@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 import passbook
 import passbook_access as access
+import passbook_aws
 import passbook_grant as grant_tools
 import passbook_vault as vault
 import passbook_sync
@@ -222,6 +223,17 @@ def _normalize(body: Mapping[str, Any], binding: Mapping[str, Any], *, owner_win
         reason = text(body.get("reason"), limit=500)
     encoded = canonical(params)
     placeholders = grant_tools.placeholders(encoded)
+    if signing is None and "connector" not in params and passbook_aws.target(destination):
+        # AWS takes a signature, never the secret. The card names the action, because one address answers for all.
+        wrong = passbook_aws.problem(destination, headers) if passbook_aws.asked(headers) else (
+            passbook_aws.HOW if any("SECRET_ACCESS_KEY" in key.upper() for key in keys) else "")
+        if wrong:
+            raise ManagedError(wrong, "aws-signing")
+        does = passbook_aws.action(destination, headers, params.get("body"))
+        if does and does not in operation:
+            operation = f"{operation[:97 - len(does)]} ({does})"
+    elif passbook_aws.asked(headers):
+        raise ManagedError(passbook_aws.problem(destination, headers) or passbook_aws.HOW, "aws-signing")
     if not set(placeholders).issubset(set(keys)):
         raise ManagedError("The operation asks for a key that was not listed.")
     if not placeholders and signing is None and "connector" not in params:

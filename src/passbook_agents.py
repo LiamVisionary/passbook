@@ -662,7 +662,11 @@ def _list_answer(agent: Mapping[str, Any], root: Path | None, search: str = "") 
     for entry in entries.get("credentials") or []:
         if entry.get("name") in allowed:
             keep.append({name: entry[name] for name in ("name", "note", "group", "service") if entry.get(name)})
-    return {"ok": True, "credentials": keep, "scope": "all" if agent.get("keys", "all") == "all" else "chosen"}
+    # Said here, by the PassBook that will do it, and not in the agent's own instructions: an agent that wrote this
+    # header to a PassBook from before it could sign would have the secret itself sent in it.
+    import passbook_aws
+    aws = {"aws": passbook_aws.HOW} if any("SECRET_ACCESS_KEY" in row["name"].upper() for row in keep) else {}
+    return {"ok": True, "credentials": keep, "scope": "all" if agent.get("keys", "all") == "all" else "chosen", **aws}
 
 
 HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,80}$")
@@ -680,6 +684,9 @@ def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path
     found = passbook_grant.placeholders(*headers.values())
     keys = sorted({str(key) for key in (request.get("keys") or [])} | set(found))
     if not keys:
+        import passbook_aws
+        if passbook_aws.target(url):
+            return {"ok": False, "error": passbook_aws.HOW}
         return {"ok": False, "error": "Name the key to use as {{KEY_NAME}} in an authentication header, "
                                       "for example Authorization: Bearer {{OPENAI_API_KEY}}."}
     allowed = set(_scope_names(agent.get("keys", "all"), root))

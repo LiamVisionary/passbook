@@ -716,6 +716,9 @@ RISKY_SEGMENTS: dict[str, str] = {
 
 def risky_endpoint(method: str | None, url: str) -> str:
     """A short plain reason this request is worth asking about every time, or "" when it is not."""
+    import passbook_aws
+    if passbook_aws.sensitive(url):
+        return passbook_aws.sensitive(url)  # whatever the method: one AWS address answers for all its actions
     if str(method or "").upper() in ("GET", "HEAD"):
         return ""
     try:
@@ -1146,9 +1149,14 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
     body_text = "" if body_in is None else (
         body_in if isinstance(body_in, str) else json.dumps(body_in))
 
-    used: list[str] = []
+    import passbook_aws
+    aws = passbook_aws.asked(headers_in)
+    used: list[str] = list(filter(None, passbook_aws.names(headers_in))) if (
+        aws and not passbook_aws.problem(url, headers_in)) else []
     headers: dict[str, str] = {}
     for name, raw in headers_in.items():
+        if aws and str(name).lower() == "authorization":
+            continue
         filled, hit = _fill(str(raw), values)
         headers[str(name)] = filled
         used.extend(hit)
@@ -1162,9 +1170,17 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
     if not any(name.lower() == "user-agent" for name in headers):
         headers["User-Agent"] = "PassBook"
 
+    data = body_filled.encode("utf-8") if body_filled else None
+    secrets = dict(values)
+    if aws:
+        data = passbook_aws.ready(method, headers, data)
+        try:
+            url_filled, headers, secrets["AWS_SIGNATURE"] = passbook_aws.sign(
+                method, url, headers, data, values, template=headers_in)
+        except (KeyError, ValueError) as error:
+            return {"ok": False, "error": str(error) if isinstance(error, ValueError) else passbook_aws.HOW}
     request = urllib.request.Request(  # noqa: S310 — scheme is checked above
-        url_filled, method=method, headers=headers,
-        data=body_filled.encode("utf-8") if body_filled else None)
+        url_filled, method=method, headers=headers, data=data)
     try:
         with _send(request, timeout) as answer:
             status = answer.status
@@ -1183,8 +1199,8 @@ def proxy(spec: Mapping[str, Any], values: Mapping[str, str], *,
     return {
         "ok": True,
         "status": status,
-        "headers": {name: redact(str(value), values) for name, value in got.items()},
-        "body": redact(text, values)[:MAX_OUTPUT],
+        "headers": {name: redact(str(value), secrets) for name, value in got.items()},
+        "body": redact(text, secrets)[:MAX_OUTPUT],
         "truncated": len(payload) > MAX_OUTPUT,
         "used": sorted(set(used)),
         "redacted": redactions_for(values),

@@ -7625,6 +7625,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
         answer = {"ok": False, "code": error.code, "error": str(error)}
     except link.LinkError as error:
         answer = {"ok": False, "error": str(error)}
+    if action in ("use", "status", "keys") and isinstance(answer.get("pairing"), dict):
+        answer = {"note": client.lead_of(answer), **answer}
     if getattr(args, "json", False) or action in ("use", "status", "keys", "invite-status", "approve", "check"):
         print(json.dumps(answer, indent=2, ensure_ascii=False))
     elif not answer.get("ok") and answer.get("state") not in ("pending", "waiting-for-owner"):
@@ -7635,7 +7637,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
         print(f"Paired with {answer['ownerLabel']}, waiting for its owner.\n\nTell the user: {answer['say']}\n\n"
               "Then run `passbook agent wait` to see when they allow it.")
     elif action == "wait":
-        print({"connected": f"Connected to {answer.get('ownerLabel')}. Use keys with `passbook agent use`.",
+        since = f", paired {answer['pairedAt']}" if answer.get("pairedAt") else ""
+        print({"connected": f"Connected to {answer.get('ownerLabel')}{since}. Use keys with `passbook agent use`.",
                }.get(answer.get("state"), answer.get("say") or answer.get("error") or answer.get("state")))
     elif action == "list":
         for row in answer["agents"]:

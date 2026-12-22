@@ -192,7 +192,10 @@ TOOLS = [
             "the body — and it is substituted at send time. The value never reaches "
             "you, and the response is scrubbed of it. The first time a key goes to a "
             "host, its owner is asked in PassBook whether it may, and the call waits for "
-            "the answer; a yes holds for that key and host from then on. `declined` "
+            "the answer; a yes holds for that key and host from then on. AWS takes a "
+            "signature instead of the key, and PassBook makes it: send Authorization: "
+            "AWS4-HMAC-SHA256 {{ACCESS_KEY_ID}} {{SECRET_ACCESS_KEY}} with your two "
+            "key names. `declined` "
             "means stop; `no answer in time` means ask again once the owner says they "
             "allowed it."
         ),

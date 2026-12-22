@@ -165,6 +165,7 @@ def pair(code: str, *, name: str = "", wait: float = REVEAL_WAIT, opener=None) -
         raise pa._refused(revealed, "The pairing ended. Ask for a new message.")
     number, _ = pa.number_of(invite_id, me["did"], seal, owner_did, owner_seal, pa.b64(nonce), owner_nonce)
     with _changing() as state:
+        state.pop("ended", None)
         state["pending"][invite_id] = {"relay": relay, "owner": owner_did, "ownerSeal": owner_seal,
                                        "ownerLabel": owner_label, "number": number, "at": _now()}
     return {"ok": True, "state": "waiting-for-owner", "number": number, "ownerLabel": owner_label,
@@ -178,9 +179,9 @@ def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], o
     if status == 404 or seen.get("status") in {"declined", "expired"}:
         with _changing() as state:
             state["pending"].pop(invite_id, None)
-        return {"ok": False, "state": "declined" if seen.get("status") == "declined" else "expired",
-                "error": "Its owner did not allow this pairing." if seen.get("status") == "declined"
-                else "The pairing ran out of time. Ask for a new message."}
+            state["ended"] = {"state": "declined" if seen.get("status") == "declined" else "expired",
+                              "ownerLabel": pending.get("ownerLabel", "PassBook"), "at": _now()}
+            return _ended_pairing(state)
     if status != 200 or not seen.get("ok"):
         raise pa._refused(seen, "PassBook could not be reached. Try again in a moment.")
     if seen.get("status") != "answered" or not seen.get("answer"):
@@ -198,8 +199,28 @@ def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], o
         }
         state["active"] = pending["owner"]
         state["pending"].pop(invite_id, None)
+        state.pop("ended", None)
     return {"ok": True, "state": "connected", "ownerLabel": pending.get("ownerLabel", "PassBook"),
             "keys": accepted.get("keys") or []}
+
+
+ENDED_PAIRING_SECONDS = 3600  # how long pair_status speaks of a pairing that did not go through
+
+
+def _paired_already(state: Mapping[str, Any]) -> str:
+    """" This agent is still paired with PassBook on X, since …", or "" when it is paired with none."""
+    link_ = state["links"].get(state.get("active") or "") or next(iter(state["links"].values()), None)
+    if not link_:
+        return ""
+    since = f", since {link_['pairedAt']}" if link_.get("pairedAt") else ""
+    return f" This agent is still paired with PassBook on {link_.get('ownerLabel') or 'another computer'}{since}."
+
+
+def _ended_pairing(state: Mapping[str, Any]) -> dict[str, Any]:
+    ended = state["ended"]
+    return {"ok": False, "state": ended["state"], "ownerLabel": ended["ownerLabel"],
+            "error": ("Its owner did not allow this pairing." if ended["state"] == "declined"
+                      else "The pairing ran out of time. Ask for a new message.") + _paired_already(state)}
 
 
 def wait(seconds: float = 120, *, opener=None) -> dict[str, Any]:
@@ -209,10 +230,12 @@ def wait(seconds: float = 120, *, opener=None) -> dict[str, Any]:
     while True:
         state = _links()
         if not state["pending"]:
+            if state.get("ended") and _age(state["ended"]) < ENDED_PAIRING_SECONDS:
+                return _ended_pairing(state)  # not "connected", which would be about an older pairing
             if state["links"]:
                 link_ = state["links"].get(state.get("active") or "") or next(iter(state["links"].values()))
                 return {"ok": True, "state": "connected", "ownerLabel": link_.get("ownerLabel", "PassBook"),
-                        "keys": link_.get("keys") or []}
+                        "pairedAt": link_.get("pairedAt", ""), "keys": link_.get("keys") or []}
             return {"ok": False, "state": "not-paired",
                     "error": "Not paired. Ask your owner for a message from PassBook's Give an agent access."}
         invite_id, pending = sorted(state["pending"].items(), key=lambda item: item[1].get("at", ""))[-1]
@@ -287,6 +310,25 @@ ENDED = {"ok": False, "state": "ended",
                   "keys again, ask them for a new message from Give an agent access."}
 
 
+def _said_by(owner: Mapping[str, Any], answer: dict[str, Any]) -> dict[str, Any]:
+    """`answer`, saying which PassBook it came from when that could be mistaken.
+
+    On 2026-12-22 an agent paired with one of its owner's computers was given a pairing for the other. While that one
+    waited for a tap, its list of keys came from the first, and it told its owner the tap had gone through."""
+    state = _links()
+    ended = state.get("ended") if _age(state.get("ended") or {}) < ENDED_PAIRING_SECONDS else None
+    if len(state["links"]) + len(state["pending"]) + bool(ended) < 2:
+        return answer
+    answer = {**answer, "passbook": owner.get("ownerLabel") or "PassBook"}
+    if ended:
+        answer["pairing"] = {"state": ended["state"], "ownerLabel": ended["ownerLabel"]}
+    if state["pending"]:
+        newest = sorted(state["pending"].values(), key=lambda item: item.get("at", ""))[-1]
+        answer["pairing"] = {"state": "waiting-for-owner", "ownerLabel": newest.get("ownerLabel") or "PassBook",
+                             "number": newest.get("number")}
+    return answer
+
+
 def _send(kind_payload: Mapping[str, Any], wait_seconds: float, opener=None) -> dict[str, Any]:
     me = identity()
     owner = _active(opener=opener)
@@ -304,7 +346,6 @@ def _send(kind_payload: Mapping[str, Any], wait_seconds: float, opener=None) -> 
 
 
 def _collect(rid: str, wait_seconds: float, opener=None) -> dict[str, Any]:
-    me = identity()
     state = _links()
     record = state["requests"].get(rid)
     if not record:
@@ -312,6 +353,12 @@ def _collect(rid: str, wait_seconds: float, opener=None) -> dict[str, Any]:
     owner = state["links"].get(record["owner"])
     if not owner:
         return dict(ENDED)
+    return _said_by(owner, _answer_to(rid, record, owner, wait_seconds, opener=opener))
+
+
+def _answer_to(rid: str, record: Mapping[str, Any], owner: Mapping[str, Any], wait_seconds: float,
+               opener=None) -> dict[str, Any]:
+    me = identity()
     started = time.monotonic()
     deadline = started + max(0.0, wait_seconds) + 5
     # Asked about later, it is given that long again if the agent will wait: its computer may have just woken up.
@@ -500,6 +547,14 @@ TOOLS = [
 
 def lead_of(payload: Mapping[str, Any]) -> str:
     """A plain first line for a pairing still in progress: a model reads `"ok": true` as done and says so."""
+    pairing = payload.get("pairing")
+    if isinstance(pairing, Mapping):
+        there = pairing.get("ownerLabel") or "the other computer"
+        what = {"declined": "was declined", "expired": "ran out of time and is not connected"}.get(
+            str(pairing.get("state")),
+            f"is NOT CONNECTED YET: the user has not tapped {pairing.get('number')} there")
+        return (f"This answer came from PassBook on {payload.get('passbook')}, which this agent was already paired with. "
+                f"The new pairing with {there} {what}. Do not say that it went through.")
     if payload.get("state") != "waiting-for-owner":
         return ""
     owner = str(payload.get("ownerLabel") or "your computer")

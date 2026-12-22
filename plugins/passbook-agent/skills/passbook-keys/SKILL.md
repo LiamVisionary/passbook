@@ -18,6 +18,10 @@ and gives you the response. The user approves in PassBook the first time you use
    change the number. If PassBook shows them different numbers, they should not tap anything.
 4. Call `pair_status` until it says `connected`, or the user says they tapped it.
 
+You may already be paired with another of the user's computers. Then `list_credentials` and `credential_use` keep
+working through that one while a new number waits, and the answer says so: `passbook` is the computer it came from,
+and `pairing` is the one still waiting. Only `pair_status` saying `connected` means the user tapped the number.
+
 If `pair` says the code expired or was used, ask the user for a new message.
 
 ## Calling an API
@@ -28,6 +32,9 @@ If `pair` says the code expired or was used, ask the user for a new message.
   optional JSON `body`, and a short `reason` the user will see. Examples:
   - OpenAI: `{"Authorization": "Bearer {{OPENAI_API_KEY}}"}`
   - Anthropic: `{"x-api-key": "{{ANTHROPIC_API_KEY}}", "anthropic-version": "2023-06-01"}`
+  - AWS: it takes a signature, not the key. When that PassBook can sign, `list_credentials` has an `aws` field that
+    says how to ask for it. If the field is not there, the user needs to update PassBook: do not put an AWS secret in a
+    header.
 - Keys go only in headers. Never put a `{{KEY}}` in the URL or the body.
 - If the answer is `pending`, tell the user what its `error` says, then call `credential_status` with the
   `requestId`. Ask them to allow a request only when `now` is `card`. With any other `now` there is nothing on their

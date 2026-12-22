@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Mapping
 
+import passbook_aws
 import passbook_grant
 
 LAB_DESTINATION = "https://github.com/HivemindOS-Agents/bee-self-test"
@@ -116,7 +117,11 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
     if parsed.scheme != "https" or parsed.username or parsed.password or parsed.fragment:
         return {"ok": False, "error": "This connection requires a secure destination."}
     headers = {}
+    aws = parameters.get("signing") is None and "connector" not in parameters and passbook_aws.asked(
+        parameters.get("headers", {}))
     for key, template in parameters.get("headers", {}).items():
+        if aws and key.lower() == "authorization":
+            continue  # signed below, over the finished request
         headers[key] = passbook_grant._fill(template, values)[0]
     payload = parameters.get("body")
     if payload is not None and "connector" not in parameters and parameters.get("signing") is None:
@@ -155,8 +160,16 @@ def proxy(parameters: Mapping[str, Any], values: Mapping[str, str]) -> dict[str,
     if not any(key.lower() == "user-agent" for key in headers):
         headers["User-Agent"] = CLIENT
     data = None if payload is None else (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
+    if aws:
+        data = passbook_aws.ready(parameters.get("method", "GET"), headers, data)
     if data and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
+    if aws:
+        try:
+            url, headers, response_secrets["AWS_SIGNATURE"] = passbook_aws.sign(
+                parameters.get("method", "GET"), url, headers, data, values, template=parameters["headers"])
+        except (KeyError, ValueError) as error:
+            return {"ok": False, "error": str(error) if isinstance(error, ValueError) else passbook_aws.HOW}
     request = urllib.request.Request(url, method=parameters.get("method", "GET"), headers=headers, data=data)
     try:
         # LibreSSL ignores these standard host trust settings when loading its

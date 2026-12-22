@@ -4,6 +4,27 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Agents can use AWS keys
+
+AWS never takes a secret key with a request. It takes a signature made with the key, so an agent that could use every
+other key was stuck at AWS, and its owner was asked to paste the secret somewhere else.
+
+- **PassBook signs AWS requests on this computer.** The agent names the access key id and the secret, and PassBook sends
+  the signature. The secret goes neither to the agent nor to AWS. It works for paired agents, `passbook use` and MCP.
+- **Agents already paired learn it by themselves.** The list of keys says how, from a PassBook that can do it.
+- **The request card names the action**, such as `CreateRemoteAccessSession`, because one AWS address answers for all.
+- **Only AWS's own addresses are signed for**, and the service comes from the address, not from the agent.
+- **Services that give out access are asked about every time**: IAM, STS, Secrets Manager, KMS and the like.
+
+### An agent with two of your computers says which one answered
+
+On 2026-12-22 an agent paired with one Mac was given a pairing for another. Before its owner tapped the number, it read
+the first Mac's keys and said the tap had gone through. PassBook had connected nothing.
+
+- **An answer says which PassBook it came from** when an agent has more than one, and that the new pairing is still waiting.
+- **A pairing that ran out or was declined is reported as that**, not as "connected" because of an older one.
+- Chat apps get this with the relay's next update.
+
 ## [1.10.96] — 2026-12-22
 
 ### An agent sends its request again when the relay fails for a moment

@@ -1058,3 +1058,71 @@ def test_every_wait_of_the_service_is_shorter_than_an_agents_patience():
     source = (REPO / "src" / "passbook_agents.py").read_text(encoding="utf-8").split("\ndef serve(")[1]
     waits = [float(number) for number in re.findall(r"delay = ([\d.]+)|else ([\d.]+)", source) for number in number if number]
     assert waits and max(waits) * 2 < client.PICKUP_SECONDS
+
+
+# ── one agent, two of its owner's computers ────────────────────────────────
+
+
+@contextlib.contextmanager
+def _on(monkeypatch, home: Path, label: str):
+    """PassBook as it is on another of the owner's computers."""
+    import passbook_join
+    with monkeypatch.context() as patch:
+        patch.setenv("HIVE_HOME", str(home))
+        patch.setattr(passbook_join, "machine_label", lambda *a, **k: label)
+        yield
+
+
+def _paired_with_one_and_asked_by_another(world, monkeypatch):
+    import passbook_join
+    monkeypatch.setattr(passbook_join, "machine_label", lambda *a, **k: "NYC")
+    _connected(world)
+    other = world["owner"].parent / "other"
+    other.mkdir()
+    with _on(monkeypatch, other, "Laptop"):
+        passbook.set_values({"AWS_SECRET_ACCESS_KEY": "aws-secret-9"}, overwrite=True)
+        made, said, _ = _paired(world)
+    return other, made, said
+
+
+def test_an_answer_from_the_first_computer_is_not_taken_for_a_tap_on_the_second(world, quick, monkeypatch):
+    other, made, said = _paired_with_one_and_asked_by_another(world, monkeypatch)
+    assert client.wait(0)["state"] == "waiting-for-owner"
+    answer = _while_serving(client.keys)
+    assert answer["ok"] and answer["passbook"] == "NYC"
+    assert answer["pairing"] == {"state": "waiting-for-owner", "ownerLabel": "Laptop", "number": said["number"]}
+    lead = client.lead_of(answer)
+    assert "came from PassBook on NYC" in lead and f"NOT CONNECTED YET: the user has not tapped {said['number']}" in lead
+
+    with _on(monkeypatch, other, "Laptop"):
+        pa.approve(made["inviteId"], said["number"])
+        assert client.wait(5)["ownerLabel"] == "Laptop"
+        answer = _while_serving(client.keys)
+    assert answer["passbook"] == "Laptop" and "pairing" not in answer and client.lead_of(answer) == ""
+    assert [row["name"] for row in answer["credentials"]] == ["AWS_SECRET_ACCESS_KEY"]
+
+
+def test_a_pairing_that_ran_out_is_not_reported_as_the_older_one_being_connected(world, quick, monkeypatch):
+    other, made, said = _paired_with_one_and_asked_by_another(world, monkeypatch)
+    with _on(monkeypatch, other, "Laptop"):
+        pa.decline(made["inviteId"])
+    for _ in range(2):  # asked again, it used to say "connected", about the first computer
+        ended = client.wait(1)
+        assert (ended["ok"], ended["state"], ended["ownerLabel"]) == (False, "declined", "Laptop")
+        assert "still paired with PassBook on NYC" in ended["error"]
+    assert "The new pairing with Laptop was declined" in client.lead_of(_while_serving(client.keys))
+    monkeypatch.setattr(client, "ENDED_PAIRING_SECONDS", -1)
+    later = client.wait(0)
+    assert (later["state"], later["ownerLabel"]) == ("connected", "NYC") and later["pairedAt"]
+
+
+def test_an_agent_is_told_how_to_call_aws_by_the_passbook_that_can(world, quick):
+    agent = _connected(world)
+    assert "aws" not in pa.answer_request(agent, {"kind": "list"})
+    passbook.set_values({"FARM_ID": "AKIDEXAMPLE", "FARM_SECRET_ACCESS_KEY": "s" * 40}, overwrite=True)
+    assert "AWS4-HMAC-SHA256 {{ACCESS_KEY_ID}} {{SECRET_ACCESS_KEY}}" in pa.answer_request(agent, {"kind": "list"})["aws"]
+    asked = []
+    pa.answer_request(agent, {"kind": "use", "method": "POST", "url": "https://devicefarm.us-west-2.amazonaws.com/",
+                              "headers": {"Authorization": "AWS4-HMAC-SHA256 {{FARM_ID}} {{FARM_SECRET_ACCESS_KEY}}"},
+                              "rid": "r" * 22}, use=lambda operation, *a, **k: asked.append(operation) or _done())
+    assert asked[0]["keys"] == ["FARM_ID", "FARM_SECRET_ACCESS_KEY"]

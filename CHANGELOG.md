@@ -4,10 +4,7 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
-- `passbook stale` asked right after a rotation waits for the search that rotation started and then answers. It used to
-  say "A sweep is already running.", also to `--json`.
-- An agent keeps sending a request for 28 seconds while the relay fails, up from 8. The relay's database refused everyone
-  for at least 11 seconds at a time on 2026-12-22.
+## [1.10.98] — 2026-12-22
 
 ### A yes to one AWS request is for that request
 
@@ -22,6 +19,13 @@ cover more than its card said.
 - **Risky actions are asked about every time at every AWS service**, not at nine of them: buying something, making a
   key, handing out a token, changing who has access, running commands on a server. The rest go by a standing yes.
 - **More AWS addresses are signed for rightly**: buckets named like a region, private addresses and `api.aws`.
+
+### Also
+
+- `passbook stale` asked right after a rotation waits for the search that rotation started and then answers. It used to
+  say "A sweep is already running.", also to `--json`.
+- An agent keeps sending a request for 28 seconds while the relay fails, up from 8. The relay's database refused everyone
+  for at least 11 seconds at a time on 2026-12-22.
 
 ## [1.10.97] — 2026-12-22
 

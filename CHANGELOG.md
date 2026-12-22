@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.97] — 2026-12-22
+
 ### Agents can use AWS keys
 
 AWS never takes a secret key with a request. It takes a signature made with the key, so an agent that could use every

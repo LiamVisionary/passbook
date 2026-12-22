@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.99] — 2026-12-22
+
 ### PassBook's own upkeep never asks you for keys
 
 Changing one key in PassBook's window could bring up a card saying "PassBook background scan" wants to use 61 keys.

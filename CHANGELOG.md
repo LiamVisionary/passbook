@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.100] — 2026-12-25
+
 ### Share one key with an agent
 
 - **Every key has a Share button.** Choose single use, 1 hour, 1 day, 1 week, 1 month or until you end it, then use

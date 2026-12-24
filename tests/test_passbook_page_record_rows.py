@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PAGE = (Path(__file__).resolve().parents[1] / "app/ui/index.html").read_text(encoding="utf-8")
+UI = Path(__file__).resolve().parents[1] / "app/ui"
+PAGE = (UI / "index.html").read_text(encoding="utf-8")
+# What a request card says, for the window and the notch both.
+REQUEST = (UI / "request.js").read_text(encoding="utf-8")
 
 
 def test_a_count_from_the_record_is_a_number_before_it_reaches_the_page():
@@ -24,8 +27,9 @@ def test_a_count_from_the_record_is_a_number_before_it_reaches_the_page():
 
 def test_an_agents_own_name_cannot_stop_request_cards_drawing():
     """`AGENT_TINT[p.agent]` for an agent calling itself "constructor" is a function, and destructuring it threw."""
-    assert "= AGENT_TINT[p.agent] ||" not in PAGE
-    assert "Object.hasOwn(AGENT_TINT, p.agent)" in PAGE
+    for source in (PAGE, REQUEST, (UI / "notch.js").read_text(encoding="utf-8")):
+        assert "= AGENT_TINT[p.agent] ||" not in source
+    assert "Object.hasOwn(AGENT_TINT, p.agent)" in REQUEST
 
 
 def test_copy_says_the_value_will_be_taken_off_the_clipboard():

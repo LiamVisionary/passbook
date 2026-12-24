@@ -3137,6 +3137,9 @@ def _signed_agent_of(pid: int) -> str | None:
 
     Remembered per process for a short while: what a shell runs under does not change, and a request is not
     made to wait on a dozen signature checks it made a second ago.
+
+    What macOS holds responsible for `pid` counts too (`passbook_lineage.started_under`): a script Claude Code
+    started and left running has no Claude Code above it, and was shown as "Claude Code (not verified)".
     """
     try:
         import passbook_lineage
@@ -3147,7 +3150,7 @@ def _signed_agent_of(pid: int) -> str | None:
         return None
     parents = passbook_lineage.table()
     now = time.time()
-    for process in passbook_lineage.chain(pid, parents):
+    for process in passbook_lineage.started_under(pid, parents):
         known = (process, int(parents.get(process, 0)))
         with _SIGNED_LOCK:
             seen = _SIGNED_SEEN.get(known)

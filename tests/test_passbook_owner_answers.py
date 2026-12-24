@@ -1470,6 +1470,35 @@ def test_where_a_request_comes_from_is_read_from_the_system():
     assert over_ssh["remote"] is True and over_ssh["app"] == ""
     assert lineage.where_from(0, {})["folder"] == ""
 
+    # A script Claude Code started and left running: init is its parent, and macOS still knows whose it is.
+    left = lineage.where_from(30, {**parents, 30: 1}, comm={**exes, 30: "/bin/sh"}.get, cwd=lambda pid: "/tmp",
+                              responsible=lambda pid: 22)
+    assert (left["app"], left["profile"]) == ("Claude", "Claude-Second")
+
+
+def test_a_script_left_running_is_still_found_under_the_agent_that_started_it():
+    parents = {24: 23, 23: 22, 22: 21, 21: 1, 30: 1}
+    assert lineage.started_under(24, parents, lambda pid: 22) == [24, 23, 22, 21], "nothing is asked twice"
+    assert lineage.started_under(30, parents, lambda pid: 22) == [30, 22, 21]
+    assert lineage.started_under(30, parents, lambda pid: 0) == [30], "nobody answers for it"
+    assert lineage.started_under(30, parents, lambda pid: 30) == [30], "it answers for itself"
+    assert lineage.started_under(0, parents, lambda pid: 22) == [], "an unknown caller is under nobody"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS keeps this record")
+def test_the_system_names_who_is_responsible_for_a_detached_script(tmp_path):
+    """The real thing: a shell starts a sleeper and ends, so the sleeper's parent is init."""
+    import signal
+    ours = lineage._responsible(os.getpid())
+    out = subprocess.run(["/bin/sh", "-c", "nohup /bin/sleep 20 >/dev/null 2>&1 & echo $!"],
+                         capture_output=True, text=True, check=True)
+    sleeper = int(out.stdout.strip())
+    try:
+        assert lineage.table().get(sleeper) == 1, "its parent has ended"
+        assert ours and lineage._responsible(sleeper) == ours
+    finally:
+        os.kill(sleeper, signal.SIGTERM)
+
 
 @pytestmark_broker
 @needs_a_process_table

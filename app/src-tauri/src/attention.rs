@@ -16,6 +16,8 @@
 //!    put in front of other apps' windows without being made active. Whatever was being typed into keeps
 //!    the keyboard; the request card is simply there to be clicked.
 //!
+//!    Not while PassBook's notch has the request on the screen (notch.rs): it is in front already.
+//!
 //! When nothing is unseen any more (answered, expired, or PassBook was brought forward by its owner),
 //! everything this did is undone: the bounce stops, and a window that was hidden or minimised and never
 //! touched goes back to that. The badge stays for as long as anything waits.
@@ -37,6 +39,8 @@ struct Shown {
 struct Before {
     hidden: bool,
     minimised: bool,
+    /// Its window was closed, with the app still running in the notch.
+    closed: bool,
     level: isize,
     behaviour: usize,
 }
@@ -68,7 +72,7 @@ fn apply(app: &tauri::AppHandle, waiting: u32, unseen: u32, forward: bool) {
         return;
     }
     platform::bounce(&window, &mut shown);
-    if forward {
+    if forward && !crate::notch::showing() {
         platform::raise(&window, &mut shown);
     }
 }
@@ -118,6 +122,7 @@ mod platform {
             let before = Before {
                 hidden: msg_send![app, isHidden],
                 minimised: msg_send![ns, isMiniaturized],
+                closed: !window.is_visible().unwrap_or(true),
                 level: msg_send![ns, level],
                 behaviour: msg_send![ns, collectionBehavior],
             };
@@ -155,6 +160,8 @@ mod platform {
             }
             if before.minimised {
                 let _: () = msg_send![ns, miniaturize: std::ptr::null::<AnyObject>()];
+            } else if before.closed && !before.hidden {
+                let _: () = msg_send![ns, orderOut: std::ptr::null::<AnyObject>()];
             }
             if before.hidden {
                 let _: () = msg_send![shared(), hide: std::ptr::null::<AnyObject>()];

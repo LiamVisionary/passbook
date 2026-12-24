@@ -4,6 +4,24 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### PassBook in the notch (Mac)
+
+- **A waiting request comes out of the notch**, or down from the top of a screen without one, over the app you are in and
+  without taking the keyboard. It says who is asking, whether PassBook checked who made it, which app and folder it runs
+  in, and why. Then the keys, how long, Deny and Allow, on one compact card. Put it away and it waits as a number.
+- **Every Allow there is proved as it is in the window**: Touch ID, or your PassBook password.
+- **One notch at a time.** While HivemindOS is running, its notch shows these requests and PassBook's stays away. If
+  HivemindOS is closed, not installed, or has its notch switched off, PassBook's is the one you see.
+- **Closing the window leaves PassBook in the notch.** Command-Q quits. Settings, "PassBook in the notch", turns it off,
+  and then closing the window quits as before.
+- The notch may list waiting requests and answer one. It cannot reveal, copy, add or change a key.
+
+### Claude Code is recognised in scripts it leaves running
+
+- A script that Claude Code started and left running showed as "Claude Code (not verified)", with no app beside it. Its
+  own parent had ended, so walking up from it never reached Claude Code. PassBook now also asks macOS which program it
+  holds responsible for the script, and checks that program's signature the same way.
+
 ## [1.10.99] — 2026-12-22
 
 ### PassBook's own upkeep never asks you for keys

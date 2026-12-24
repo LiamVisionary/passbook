@@ -1553,11 +1553,21 @@ one that hides it and also leaves its ancestry (a job handed to `launchd` or
 `cron`) can still answer. And a key that is not encrypted can be read from the
 file without asking anyone: `passbook secure` closes that.
 
-**Make sure the question reaches you.** An open PassBook window puts a waiting
+**Make sure the question reaches you.** On a Mac a waiting request comes out of the
+notch, or down from the top of a screen without one, over whatever you are doing and
+without taking the keyboard. It says which agent is asking, whether PassBook checked
+who made it, the app and folder it runs in and why, and is answered there with Touch
+ID or your password. Settings, "PassBook in the notch", turns it off. While
+[HivemindOS](https://hivemindos.app) is running, its own notch shows these requests
+and PassBook's stays away, so there is only ever one. With the notch on, closing
+the window leaves PassBook running in it; Command-Q quits.
+
+An open PassBook window puts a waiting
 request on its own card, or under a bar at the top while you are typing a value.
 A request also makes the Dock icon bounce and
 show the number waiting, and one still unseen after twelve seconds puts the PassBook
-window in front of your other apps without taking the keyboard. That does not depend
+window in front of your other apps without taking the keyboard, unless the notch is
+showing it already. That does not depend
 on macOS, which shows no banner while the display is shared, mirrored or recorded
 (System Settings, Notifications, "Allow notifications when mirroring or sharing the
 display" changes that). A request also arrives as a notification, and

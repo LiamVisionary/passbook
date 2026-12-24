@@ -59,6 +59,14 @@ fn home() -> Option<PathBuf> {
     None
 }
 
+/// The folder this account's apps share: `$HIVE_HOME`, else `~/.hivemindos`.
+fn shared_home() -> Option<PathBuf> {
+    match std::env::var("HIVE_HOME") {
+        Ok(value) if !value.is_empty() => Some(PathBuf::from(value)),
+        _ => home().map(|home| home.join(".hivemindos")),
+    }
+}
+
 /// Could another account on this machine have written this program?
 ///
 /// The window pipes the vault password to the CLI it finds, so a CLI somebody
@@ -946,8 +954,11 @@ fn sync_live() -> Result<Value, String> {
 }
 
 #[tauri::command(async)]
-fn request_queue() -> Result<Value, String> {
-    run_json(&["approve", "--json", "--with-sync"])
+fn request_queue(app: tauri::AppHandle) -> Result<Value, String> {
+    let queue = run_json(&["approve", "--json", "--with-sync"])?;
+    // The notch draws from what the window read, so the queue is read once for both (notch.rs).
+    let _ = app.emit_to(notch::LABEL, "passbook://queue", &queue);
+    Ok(queue)
 }
 
 /// `waiting` requests are in the queue and `unseen` of them have not been looked at: say so in a way macOS
@@ -4025,6 +4036,19 @@ fn window_capability(port: u16) -> Result<String, String> {
     Ok(capability.to_string())
 }
 
+/// The notch's capability (notch.rs), for the same one origin: the waiting list, an answer to one of them, and its
+/// own few commands. It cannot reveal, copy, add or change a key, and cannot ask for the whole state.
+fn notch_capability(port: u16) -> String {
+    serde_json::json!({
+        "identifier": "notch-window",
+        "windows": [notch::LABEL],
+        "local": false,
+        "remote": { "urls": [format!("http://localhost:{port}")] },
+        "permissions": ["core:event:default", "allow-request-queue", "allow-resolve", "allow-notch-geometry", "allow-notch-shape",
+                        "allow-notch-facts", "allow-notch-home", "allow-notch-open-window", "allow-notch-step-back"],
+    }).to_string()
+}
+
 /// Is `to` the page this window is served from?
 fn is_own_page(to: &tauri::Url, port: u16) -> bool {
     to.scheme() == "http" && to.host_str() == Some("localhost") && to.port() == Some(port)
@@ -4052,6 +4076,19 @@ mod window_tests {
         // Tauri reads it the way it reads the file.
         let parsed: Result<tauri::utils::acl::capability::CapabilityFile, _> =
             window_capability(17817).expect("a capability").parse();
+        assert!(parsed.is_ok(), "Tauri cannot read the capability this makes");
+    }
+
+    #[test]
+    fn the_notch_may_answer_a_request_and_little_else() {
+        let made = notch_capability(17817);
+        let read: Value = serde_json::from_str(&made).expect("json");
+        assert_eq!(read["windows"], serde_json::json!(["notch"]));
+        assert_eq!(read["remote"]["urls"], serde_json::json!(["http://localhost:17817"]));
+        let granted: Vec<&str> = read["permissions"].as_array().expect("a list").iter().filter_map(Value::as_str).collect();
+        assert!(granted.iter().all(|name| ["core:event:default", "allow-request-queue", "allow-resolve"].contains(name)
+                                   || name.starts_with("allow-notch-")), "{granted:?}");
+        let parsed: Result<tauri::utils::acl::capability::CapabilityFile, _> = made.parse();
         assert!(parsed.is_ok(), "Tauri cannot read the capability this makes");
     }
 
@@ -4256,6 +4293,7 @@ mod ask;
 mod attention;
 mod authorize;
 mod keychain;
+mod notch;
 mod signin;
 mod update;
 mod veil;
@@ -4276,6 +4314,9 @@ mod ui {
     const ADDDEVICE: &[u8] = include_bytes!("../../ui/adddevice.js");
     const ADDAGENT: &[u8] = include_bytes!("../../ui/addagent.js");
     const PLAN: &[u8] = include_bytes!("../../ui/plan.js");
+    const REQUEST: &[u8] = include_bytes!("../../ui/request.js");
+    const NOTCH_PAGE: &[u8] = include_bytes!("../../ui/notch.html");
+    const NOTCH: &[u8] = include_bytes!("../../ui/notch.js");
     const MARK: &[u8] = include_bytes!("../../ui/mark.png");
     // The logo of the coding app a request comes from (app/ui/marks/SOURCES.md).
     const MARK_CLAUDE_CODE: &[u8] = include_bytes!("../../ui/marks/claude-code.png");
@@ -4375,7 +4416,7 @@ mod ui {
     /// A nonce is random per response and appears in two places a page cannot
     /// write to: the response header and the tag this server sent. Script that
     /// arrives any other way has no nonce and is not run.
-    fn page() -> (Vec<u8>, String) {
+    fn page(source: &[u8]) -> (Vec<u8>, String) {
         let mut raw = [0u8; 16];
         // No randomness means no nonce worth having. An empty one matches no
         // script at all, so the page fails shut instead of open.
@@ -4383,7 +4424,7 @@ mod ui {
             Ok(()) => raw.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
             Err(_) => String::new(),
         };
-        let html = String::from_utf8_lossy(INDEX)
+        let html = String::from_utf8_lossy(source)
             .replace("<script>", &format!("<script nonce=\"{nonce}\">"));
         (html.into_bytes(), page_policy(&nonce))
     }
@@ -4525,8 +4566,8 @@ mod ui {
             };
         }
 
-        if path == "/" || path == "/index.html" {
-            let (html, policy) = page();
+        if path == "/" || path == "/index.html" || path == "/notch" {
+            let (html, policy) = page(if path == "/notch" { NOTCH_PAGE } else { INDEX });
             return send_with(&mut stream, "200 OK", "text/html; charset=utf-8", &html,
                              method == "HEAD", &format!("Content-Security-Policy: {policy}\r\n"));
         }
@@ -4537,6 +4578,8 @@ mod ui {
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
             "/addagent.js" => ("200 OK", "text/javascript; charset=utf-8", ADDAGENT),
             "/plan.js" => ("200 OK", "text/javascript; charset=utf-8", PLAN),
+            "/request.js" => ("200 OK", "text/javascript; charset=utf-8", REQUEST),
+            "/notch.js" => ("200 OK", "text/javascript; charset=utf-8", NOTCH),
             "/mark.png" => ("200 OK", "image/png", MARK),
             "/marks/claude-code.png" => ("200 OK", "image/png", MARK_CLAUDE_CODE),
             "/marks/codex.png" => ("200 OK", "image/png", MARK_CODEX),
@@ -4884,6 +4927,59 @@ fn remember_ask(app: &tauri::AppHandle, url: &str) {
     }
 }
 
+/// Bring PassBook's window forward.
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Bring it forward with one request in focus and its span picked.
+fn show_request(app: &tauri::AppHandle, link: answer::AnswerLink) {
+    answer::set_focus(link);
+    let _ = app.emit("passbook://focus-request", ());
+    show_window(app);
+}
+
+#[tauri::command(async)]
+fn notch_setting(app: tauri::AppHandle) -> Value { notch::setting(&app) }
+
+#[tauri::command(async)]
+fn set_notch(app: tauri::AppHandle, enabled: bool) -> Result<Value, String> { notch::set(&app, enabled) }
+
+#[tauri::command(async)]
+fn notch_geometry() -> notch::Geometry { notch::geometry() }
+
+#[tauri::command(async)]
+fn notch_shape(rect: notch::Rect, showing: bool, busy: bool) { notch::shape(rect, showing, busy) }
+
+#[tauri::command(async)]
+fn notch_step_back(app: tauri::AppHandle) { notch::step_back(&app) }
+
+/// What the notch's page needs to draw a request (notch.rs `facts`).
+#[tauri::command(async)]
+fn notch_facts() -> Result<Value, String> {
+    let touch = passbook_biometric::status();
+    Ok(notch::facts(&state()?, touch.available, touch.kind.map(|kind| kind.label())))
+}
+
+#[tauri::command(async)]
+fn notch_home() -> Result<Value, String> {
+    Ok(notch::home_line(&state()?, vault_state().ok().as_ref()))
+}
+
+/// "Open in PassBook", from the notch: the window, on the request that was showing if there was one.
+#[tauri::command(async)]
+fn notch_open_window(app: tauri::AppHandle, id: String, span: String) {
+    if id.is_empty() {
+        show_window(&app);
+    } else {
+        show_request(&app, answer::AnswerLink { id, span, wide: false });
+    }
+}
+
 /// Confirm a request another app handed over (answer.rs): Touch ID first, naming who, which keys and for how
 /// long, then the answer, given by this app's own command line, which the service takes as this window's.
 /// What a link may not answer is opened in the window instead, in focus, with the span picked. A prompt that
@@ -4894,13 +4990,7 @@ fn answer_from_link(app: tauri::AppHandle, link: answer::AnswerLink) {
         return;
     }
     std::thread::spawn(move || {
-        let in_window = |app: &tauri::AppHandle| {
-            answer::set_focus(link.clone());
-            let _ = app.emit("passbook://focus-request", ());
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus();
-            }
-        };
+        let in_window = |app: &tauri::AppHandle| show_request(app, link.clone());
         // Only the waiting list, not the whole state: Touch ID comes up about a quarter of a second sooner
         // (`approve --json` 0.12 s against `state` 0.39 s on the M2 Max, 2026-12-03).
         let waiting = run_json(&["approve", "--json"])
@@ -5254,10 +5344,30 @@ fn main() {
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true);
             window.build()?;
+            notch::start(app.handle(), port);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Closing the window used to end the app, notch and all. With the notch on, PassBook stays in it, and
+            // the Dock icon, the notch or a request brings the window back. Command-Q still quits.
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && notch::enabled(window.app_handle()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            // With it off, or put away for HivemindOS's, closing the window ends the app as it always has: the
+            // notch's own hidden window must not keep it running.
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            state, request_queue, request_attention, sync_live, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
+            state, request_queue, request_attention, notch_geometry, notch_shape, notch_facts, notch_home, notch_open_window,
+            notch_step_back, notch_setting, set_notch, sync_live, set_mode, set_chat_answers, set_reads, set_stay_open, unlock, lock, resolve, broker, revoke, add_key, remove_key, reveal_key,
             forget_reveal, copy_key, capture_protection,
             key_history, vault_state, vault_signin, vault_signout, vault_create_profile,
             vault_use_profile, vault_seal, vault_unseal, vault_secure, set_key_group, set_key_audience, set_key_scope, set_keys_scope, remove_keys,
@@ -5285,6 +5395,14 @@ fn main() {
             team_invite, team_list, team_remove, team_activity,
             rules_ticket, rules_confirm, rules_confirm_passkey, rules_confirm_touch_id, rules_discard, vault_change_password
         ])
-        .run(tauri::generate_context!())
-        .expect("PassBook failed to start");
+        .build(tauri::generate_context!())
+        .expect("PassBook failed to start")
+        .run(|_app, _event| {
+            // The Dock icon. macOS brings back a closed window by itself only when an app has none on the screen,
+            // and the notch is one.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_window(_app);
+            }
+        });
 }

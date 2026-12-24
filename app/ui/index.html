@@ -1799,6 +1799,7 @@
 <script src="/adddevice.js"></script>
 <script src="/addagent.js"></script>
 <script src="/plan.js"></script>
+<script src="/request.js"></script>
 <script>
 (() => {
   const invoke = window.__TAURI__?.core?.invoke;
@@ -1810,6 +1811,10 @@
   const waitBar = document.getElementById("waitbar");
   const drop = document.getElementById("drop");
   const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+  // What a request says, shared with the notch (request.js). Up here because the notification is drawn from early on.
+  const { askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
+          wideRequest, allowProof: proofFor, answerWords, settledAlong, NEEDS_PASSWORD } = window.createPassbookRequest({
+    esc, settings: () => ({ choices: state?.access?.grant_choices, lateSeconds: lateSeconds(), wide: state?.access?.wide_request }) });
 
   /** How long a revealed value stays on screen before it hides itself.
    *
@@ -2957,6 +2962,15 @@ Use the copy button to put it on the clipboard."
       <h2>${esc(title)}</h2>`;
   }
 
+  /** PassBook's own notch (notch.rs): whether this computer can have it, whether it is on, and whose is out now. */
+  let notch = null;
+  const readNotch = async () => { try { notch = await invoke("notch_setting"); } catch { notch = null; } };
+  function notchLine() {
+    if (notch.holder === "hivemindos") return notch.enabled ? "HivemindOS shows your requests in its notch. PassBook's takes over when HivemindOS is closed."
+      : "HivemindOS shows your requests in its notch";
+    return notch.enabled ? "Requests come out of the top of the screen, to answer there" : "Requests open in this window";
+  }
+
   function settingsPage() {
     const pending = (state?.broker?.pending || []).length;
     return `
@@ -2988,6 +3002,13 @@ Use the copy button to put it on the clipboard."
           <div class="seg" role="group" aria-label="Appearance">${APPEARANCES.map(([id, label]) =>
             `<button data-appearance="${id}" aria-pressed="${appearance === id}">${label}</button>`).join("")}</div>
         </div>
+        ${notch?.supported ? `<div class="row">
+          <span class="statustile plain sm">${icon("inbox")}</span>
+          <div class="grow"><span class="settingname">PassBook in the notch</span>
+            <span class="sub">${esc(notchLine())}</span></div>
+          <div class="seg" role="group" aria-label="PassBook in the notch">${[[true, "On"], [false, "Off"]].map(([on, label]) =>
+            `<button data-notch="${on}" aria-pressed="${notch.enabled === on}">${label}</button>`).join("")}</div>
+        </div>` : ""}
       </div>`;
   }
 
@@ -6164,23 +6185,6 @@ Use the copy button to put it on the clipboard."
   /** The span chosen on each waiting request. Kept here because every repaint rebuilds the
    *  card, and a choice that reset to "once" each time the state refreshed would be a trap. */
   const askSpan = {};
-  // Declared as functions so the notification, which is drawn from earlier in this file, can use them.
-  function askerOf(item) {
-    const names = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", "gemini-cli": "Gemini CLI", hermes: "Hermes" };
-    return item.asker || names[item.agent] || item.agent || item.app || "";
-  }
-  function plainReason(text) {
-    return String(text || "").replace(/\s*\[[a-z]+ caller\]\s*$/, "").replace(/^approved:\s*/, "");
-  }
-  /** The agent's reason and the command PassBook added to it: `passbook run` says
-   *  "deploy the site (run wrangler)", and with no reason of its own "run node (run node)". */
-  function splitReason(text) {
-    const plain = plainReason(text);
-    const found = plain.match(/^(.*?)\s*\(run ([^()]+)\)$/);
-    if (!found) return { why: plain, command: "" };
-    const why = found[1].trim();
-    return { why: why === `run ${found[2]}` ? "" : why, command: found[2].trim() };
-  }
   function timeLeft(seconds) {
     if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))} min left`;
     if (seconds < 172800) return `${Math.round(seconds / 3600)} h left`;
@@ -6194,44 +6198,6 @@ Use the copy button to put it on the clipboard."
    *  under the pointer would be unreadable. */
   const keysOpen = {}, keysScroll = {};
   const KEYS_SHOWN = 5;
-  const AGENT_TINT = { "claude-code": ["#d97757", "#b4532e"], codex: ["#3a3f47", "#16181c"], cursor: ["#3a3f47", "#101114"],
-                       "gemini-cli": ["#4b8bf5", "#7b5cf0"], hermes: ["#7c5cff", "#4b2fd1"] };
-
-  function whenWords(stamp) {
-    const at = Date.parse(stamp || "");
-    if (!at) return "";
-    const ago = Math.max(0, Math.round((Date.now() - at) / 1000));
-    const clock = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    return ago < 45 ? `${clock} · just now` : ago < 3600 ? `${clock} · ${Math.round(ago / 60)} min ago` : clock;
-  }
-
-  /** The face beside a request, by HivemindOS chat's rule (shared core chat-marks.ts and chat-faces.ts):
-   *  the agent's own picture (a HivePunk, any NFT agent, an upload) zoomed to its face; else the logo
-   *  of the coding app it runs in; else its initial. Liam, 2026-11-30: "use logos and agent PFPs if
-   *  they're available. The same logic that we have in hivemind.os.app/chat for our agents". */
-  const APP_MARKS = new Set(["claude-code", "codex", "hermes", "openclaw", "aeon"]);
-  const APP_ALIASES = { claude: "claude-code", claudecode: "claude-code", claude_code: "claude-code",
-                        "openai-codex": "codex", "codex-cli": "codex", "open-claw": "openclaw" };
-  const ALREADY_A_FACE = new Set(["face", "logo", "person", "computer", "scout"]);
-  function requestFace(p) {
-    const name = askerOf(p) || "A program";
-    if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(p.picture || "")) {
-      // HivePunkz art is chest-up with the head ~42% down; anything else is framed as a figure standing in
-      // the square (head about a third down). A picture that is already a face is not zoomed.
-      const kind = String(p.agent_kind || "");
-      const crop = ALREADY_A_FACE.has(kind) ? null : kind === "hivepunkz" ? [1.9, 0.5, 0.42] : [2.2, 0.5, 0.33];
-      const zoom = crop ? `transform:scale(${crop[0]});transform-origin:${crop[1] * 100}% ${crop[2] * 100}%` : "";
-      return `<span class="rq-av pic" aria-hidden="true"><img src="${p.picture}" alt="" style="${zoom}"></span>`;
-    }
-    const id = String(p.agent || "").trim().toLowerCase();
-    const app = APP_ALIASES[id] || id;
-    if (APP_MARKS.has(app)) return `<span class="rq-av logo" aria-hidden="true"><img src="/marks/${app}.png" alt=""></span>`;
-    // `hasOwn`, because the name is the agent's own word: one calling itself "constructor" found a function
-    // here, which is not a pair of colours, and no request card drew at all.
-    const [a, b] = Object.hasOwn(AGENT_TINT, p.agent) ? AGENT_TINT[p.agent] : ["#8a8f98", "#5b6068"];
-    return `<span class="rq-av" style="--rq-a:${a};--rq-b:${b}" aria-hidden="true">${esc(name.trim().charAt(0).toUpperCase() || "?")}</span>`;
-  }
-
   /** The head of a request: the agent, the account it says it is, and when it asked. */
   function requestWho(p) {
     const name = askerOf(p) || "A program";
@@ -6256,19 +6222,14 @@ Use the copy button to put it on the clipboard."
    *  what a key being stolen looks like. Liam, 2026-12-05: a refusal that only his yes could lift should
    *  be a question here, not a command to type. */
   function requestSend(card) {
-    // A `passbook use` card carries its host question too (`sends`), so its one yes answers both.
-    const p = card.kind === "send" ? card : card.sends ? { ...card, ...card.sends, kind: "send" } : null;
+    const p = sendOf(card);
     if (!p) return "";
     const keys = p.keys || [];
-    const strange = Object.entries(p.matches || {}).filter(([, word]) => !word).map(([key]) => key);
+    const { strange, site } = p;
     const them = keys.length === 1 ? "it" : "them";
-    // `risky` (passbook_grant.risky_endpoint): asked every time, and a yes is for this one request. `keeps`: what
-    // a yes adds to the key's page, the site or, for a key allowed one endpoint at a time, this endpoint.
-    const site = p.risky ? `${p.method || ""} ${p.host || "a website"}${p.path || "/"}`.trim()
-      : p.keeps || p.host || "a website";
     const does = p.risky
       ? `<div><b>This request ${esc(p.risky)}.</b> Allow lets this one request through, and PassBook asks again next time.</div>`
-      : `<div>Allow lets ${keys.length === 1 ? "this key" : "these keys"} go to ${p.keeps && p.keeps !== p.host ? "this endpoint" : "this site"} from now on, through PassBook,
+      : `<div>Allow lets ${keys.length === 1 ? "this key" : "these keys"} go to ${p.endpoint ? "this endpoint" : "this site"} from now on, through PassBook,
         without the value ever reaching the agent. It shows on the key's page, where you can take it off.</div>`;
     return `<div class="rq-send"><div class="rq-site mono">${esc(site)}</div>
       ${does}</div>
@@ -6323,8 +6284,7 @@ Use the copy button to put it on the clipboard."
     const facts = [];
     // passbook_broker._signer_of: the system checked who signed the agent that asked.
     if (p.signed_by) facts.push(["Verified", `<span class="rq-signed">${icon("shield")}Signed by${
-      /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/.test(p.signed_logo || "")
-        ? `<img class="rq-signed-logo" src="${esc(p.signed_logo)}" alt="">` : ""} ${esc(p.signed_by)}</span>`]);
+      signerLogo(p) ? `<img class="rq-signed-logo" src="${esc(signerLogo(p))}" alt="">` : ""} ${esc(p.signed_by)}</span>`]);
     if (where.folder) facts.push(["Folder", `<span class="mono">${esc(where.folder)}</span>`]);
     if (where.app) facts.push(["Runs in", esc(where.app + (where.profile && where.profile !== where.app ? ` (${where.profile})` : ""))]);
     const command = splitReason(p.reason).command;
@@ -6335,9 +6295,8 @@ Use the copy button to put it on the clipboard."
     if (until && asked && p.wait && !p.stopped) facts.push(["Waits until", esc(new Date(asked + p.wait * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }))]);
     const warn = [];
     if (where.remote) warn.push("<b>It came in over SSH</b>, from another computer. Allow it only if you started that session.");
-    // access.unvouched: a program that names a signed agent and is not running inside it.
-    const borrowed = String(p.asker || "").match(/^(.*) \(not verified\)$/);
-    if (borrowed) warn.push(`<b>It says it is ${esc(borrowed[1])}, but it is not running inside ${esc(borrowed[1])}.</b> `
+    const claimed = claimedBy(p);
+    if (claimed.borrowed) warn.push(`<b>It says it is ${esc(claimed.name)}, but it is not running inside ${esc(claimed.name)}.</b> `
       + "PassBook could not check who made it. Allow it only if you know what it is.");
     // How many keys it wants is said by `requestWide`, in red, where the answer is given.
     return `${facts.length ? `<dl class="rq-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
@@ -6350,15 +6309,11 @@ Use the copy button to put it on the clipboard."
    *  red ... It's more dangerous. It's not really a small little tip." So it is red, it says what a yes
    *  does, and Allow waits for a tick saying this is not ordinary. A chat never gets the question at all. */
   const wideAck = {}, needsPassword = {};
-  const wideCount = (p) => new Set(p.keys || []).size;
-  const wideRequest = (p) => wideCount(p) > (Number(state?.access?.wide_request) || 10);
-  /** How an Allow is proved here: "touch", "password", or "" when neither exists. Drawn from this, decided by
-   *  answer.rs `proof`, which asks whatever this page drew. */
+  /** How an Allow is proved here (request.js `allowProof`), with what this page knows of the device and the vault. */
   function allowProof(p) {
-    if (biometry.available) return "touch";
     const rows = state?.catalog?.workspace_rows || [];
     const row = rows.find((w) => w.id === (p.workspace || "main")) || activeRow();
-    return row?.has_password || needsPassword[p.id] ? "password" : "";
+    return proofFor({ touch: biometry.available, hasPassword: row?.has_password || needsPassword[p.id] });
   }
   /** The red block, with its tick. */
   function requestWide(p, { gone = false } = {}) {
@@ -6403,7 +6358,6 @@ Use the copy button to put it on the clipboard."
     if (box) box.value = "";
     return typed;
   }
-  const NEEDS_PASSWORD = "Type your PassBook password to allow this.";
 
   /** The "+N more" button, the list's scroll position, and its fades, wherever cards are drawn. */
   function wireKeyLists(root, repaint) {
@@ -6426,42 +6380,6 @@ Use the copy button to put it on the clipboard."
   }
 
   /** What an answer now means, in one line, for the moment it is said back. */
-  function answerWords(p, approve, span) {
-    const who = askerOf(p) || "The program";
-    const keys = (p.keys || []);
-    const what = keys.length === 1 ? keys[0] : `these ${keys.length} keys`;
-    if (!approve) return { title: "Not allowed", line: `${who} was told no. It can ask again if it needs ${keys.length === 1 ? "it" : "them"}.` };
-    const label = (p.choices || state?.access?.grant_choices || []).find((c) => c.for === span)?.label || "";
-    if (p.kind === "send" && p.risky) {
-      // Once, never kept: passbook_broker._send_allowed saves nothing for a risky request.
-      return { title: "Allowed once", line: p.stopped ? `${who} had stopped waiting, so nothing was sent. Its next try asks again.`
-                 : `${who} can make this one request. The next one asks again.` };
-    }
-    if (p.kind === "send") {
-      // Kept, not once: passbook_broker._send_allowed binds the site to the key, late answers included.
-      const sent = keys.length === 1 ? keys[0] : `These ${keys.length} keys`;
-      return { title: "Allowed", line: `${sent} can go to ${p.keeps || p.host || "this site"} from now on.`
-                 + (p.stopped ? ` ${who}'s next try goes through.` : "") };
-    }
-    if (p.stopped && !span) {
-      return { title: "Allowed", line: `${who}'s next try can use ${what}, once, within ${Math.round(lateSeconds() / 60)} minutes.` };
-    }
-    return { title: "Allowed",
-             line: !span ? `${who} can use ${what} this once.`
-               : span === "forever" ? `${who} can use ${what} until you end it in Permissions.`
-               : `${who} can use ${what} for ${label.toLowerCase()} without asking again.` };
-  }
-  /** Other requests a standing answer settled (passbook_broker._settle_covered): what was on the list
-   *  before the answer, for keys this answer covers, and is gone after it. Said on the answered card. */
-  function settledAlong(p, span, before, next) {
-    if (!span) return "";
-    const after = new Set((next?.broker?.pending || []).map((each) => each.id));
-    const covered = new Set(p.keys || []);
-    const gone = (before || []).filter((each) => each.id !== p.id && !after.has(each.id)
-      && (!each.kind || each.kind === "read") && (each.keys || []).every((k) => covered.has(k)));
-    return gone.length ? ` ${gone.length === 1 ? "1 other request" : `${gone.length} other requests`} for `
-      + `${covered.size === 1 ? "this key" : "these keys"} ${gone.length === 1 ? "was" : "were"} settled too.` : "";
-  }
   function doneHtml(words, approve) {
     return `<div class="donebox"><span class="donemark${approve ? "" : " no"}"><svg viewBox="0 0 24 24" aria-hidden="true">
         ${approve ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg></span>
@@ -8903,6 +8821,7 @@ Use the copy button to put it on the clipboard."
     main.querySelectorAll("[data-goto]").forEach((b) => b.onclick = () => {
       page = b.dataset.goto; notice = ""; paint();
       if (page === "updates" && Date.now() - updatesView.checked > 60000) loadUpdates();
+      if (page === "settings") void readNotch().then(() => { if (page === "settings") paint(); });
     });
     main.querySelectorAll("[data-key-filter]").forEach((b) => b.onclick = () => {
       keyFilter = b.dataset.keyFilter; resetRows();
@@ -8971,6 +8890,10 @@ Use the copy button to put it on the clipboard."
     main.querySelectorAll("[data-rotate-finish]").forEach((b) => b.onclick = async () => {
       await rotateStep(b.dataset.rotateFinish, "rotate_finish", { key: b.dataset.key, action: b.dataset.rotateFinish });
       if (!rotateView.error && !rotateView.data?.pending) { rotateView = { key: "", data: null, busy: "", error: "", check: null }; paint(); }
+    });
+    main.querySelectorAll("[data-notch]").forEach((b) => b.onclick = async () => {
+      try { notch = await invoke("set_notch", { enabled: b.dataset.notch === "true" }); } catch (e) { notice = said(e); }
+      paint();
     });
     main.querySelectorAll("[data-appearance]").forEach((b) => b.onclick = async () => {
       applyAppearance(b.dataset.appearance); paint();
@@ -9859,6 +9782,7 @@ Use the copy button to put it on the clipboard."
     }
     // The appearance the app has on record (the hint above is only what this window last saw).
     try { applyAppearance(await invoke("appearance")); } catch { /* an older app: follow the system */ }
+    void readNotch();
     try {
       state = await invoke("state");
       await refreshVault();

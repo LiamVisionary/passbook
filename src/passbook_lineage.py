@@ -42,6 +42,7 @@ answer is `unknown`, and an unknown is never treated as the asker.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import socket
 import struct
@@ -49,7 +50,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
-__all__ = ["chain", "inside", "party", "peer_pid", "table", "where_from"]
+__all__ = ["chain", "inside", "party", "peer_pid", "started_under", "table", "where_from"]
 
 # Far more than any real ancestry, and a stop for a table that loops.
 _MAX_DEPTH = 64
@@ -99,6 +100,34 @@ def chain(pid: int, parents: Mapping[int, int]) -> list[int]:
         out.append(current)
         current = int(parents.get(current, 0))
     return out
+
+
+def _responsible(pid: int) -> int:
+    """The process macOS holds responsible for `pid`, or 0 where that cannot be asked.
+
+    A script started and left running (`nohup`, a background job whose shell has ended) belongs to init, so its
+    ancestry says nothing about who started it. macOS keeps a record of its own, which is how it decides whose
+    name a permission question carries, and it holds after the parent is gone. A process cannot name another as
+    responsible for it; at most it can step out and answer for itself.
+    """
+    if sys.platform != "darwin" or pid <= 1:
+        return 0
+    try:
+        ask = ctypes.CDLL("/usr/lib/libSystem.B.dylib").responsibility_get_pid_responsible_for_pid
+    except (OSError, AttributeError):
+        return 0
+    ask.argtypes, ask.restype = [ctypes.c_int], ctypes.c_int
+    found = int(ask(int(pid)))
+    return found if found > 1 else 0
+
+
+def started_under(pid: int, parents: Mapping[int, int],
+                  responsible: Callable[[int], int] = _responsible) -> list[int]:
+    """`pid` and everything it runs under, nearest first: its ancestry, then what macOS holds responsible for it
+    and that one's ancestry, for a script whose own parent has ended."""
+    above = chain(pid, parents)
+    answers = responsible(int(pid or 0)) if above else 0
+    return above + [each for each in chain(answers, parents) if each not in above]
 
 
 def _session(pid: int) -> int:
@@ -182,7 +211,8 @@ def _app_of(executable: str) -> str:
 
 
 def where_from(pid: int, parents: Mapping[int, int] | None = None,
-               comm: Callable[[int], str] = _comm, cwd: Callable[[int], str] = _cwd) -> dict[str, Any]:
+               comm: Callable[[int], str] = _comm, cwd: Callable[[int], str] = _cwd,
+               responsible: Callable[[int], int] = _responsible) -> dict[str, Any]:
     """The asking process's folder, the app it runs under, and whether it came in over SSH.
 
     `profile` names which copy of an app's data the agent runs from, where an app keeps
@@ -195,7 +225,7 @@ def where_from(pid: int, parents: Mapping[int, int] | None = None,
     folder = cwd(pid)
     out["folder"] = _home(folder)[:200] if folder else ""
     parents = table() if parents is None else parents
-    for each in chain(int(pid), parents):
+    for each in started_under(int(pid), parents, responsible):
         exe = comm(each)
         name = exe.rsplit("/", 1)[-1]
         if name in ("sshd", "sshd-session", "sshd-auth"):

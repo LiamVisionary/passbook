@@ -669,7 +669,7 @@ def test_every_script_the_window_loads_is_embedded_and_served():
     undefined, and the first statement that called it threw before `boot()` was
     ever reached. Nothing here failed, because nothing here looked.
     """
-    page = UI.read_text(encoding="utf-8")
+    page = UI.read_text(encoding="utf-8") + (REPO / "app/ui/notch.html").read_text(encoding="utf-8")
     rust = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="(/[^"]+)"', page)
     assert scripts, "no script tags found: has the page changed shape?"
@@ -1307,6 +1307,13 @@ def _window_source(*names: str) -> str:
     return "\n".join(parts)
 
 
+def _request_words() -> str:
+    """app/ui/request.js, which the window and the notch both speak from, as `words`."""
+    return ("const window = {}; const settings = {choices: [{for: '7d', label: '1 week'}], lateSeconds: 1800, wide: 10};\n"
+            + (REPO / "app/ui/request.js").read_text(encoding="utf-8")
+            + "\nconst words = window.createPassbookRequest({esc: String, settings: () => settings});\n")
+
+
 def _run_in_node(script: str):
     import shutil
     import tempfile
@@ -1323,10 +1330,39 @@ def _run_in_node(script: str):
     return json.loads(done.stdout)
 
 
+def test_a_request_says_the_same_in_the_window_and_in_the_notch():
+    """One file has the words and the readings of a request. A second copy in either page would drift from it."""
+    for page in ("index.html", "notch.js"):
+        source = (REPO / "app/ui" / page).read_text(encoding="utf-8")
+        assert "createPassbookRequest(" in source
+        for name in ("askerOf", "splitReason", "requestFace", "answerWords", "wideRequest", "sendOf"):
+            assert not re.search(rf"function {name}\(|const {name} =", source), f"{page} has its own {name}"
+    said = _run_in_node(_request_words() + """
+        const site = {host: "api.example.com", matches: {MY_KEY: null, EXAMPLE_KEY: "example"}};
+        const many = Array.from({length: 11}, (_, i) => "K" + i);
+        console.log(JSON.stringify({
+          borrowed: words.claimedBy({asker: "Claude Code (not verified)"}), signed: words.claimedBy({asker: "Claude Code"}),
+          reason: words.splitReason("deploy the site (run wrangler) [agents caller]"),
+          bare: words.splitReason("run node (run node)"),
+          send: words.sendOf({kind: "read", sends: site}), none: words.sendOf({kind: "read"}),
+          wide: [words.wideRequest({keys: many}), words.wideRequest({keys: many.slice(1)})],
+          week: words.answerWords({agent: "codex", keys: ["A"]}, true, "7d").line,
+        }));
+    """)
+    assert said["borrowed"] == {"name": "Claude Code", "borrowed": True}
+    assert said["signed"] == {"name": "Claude Code", "borrowed": False}
+    assert said["reason"] == {"why": "deploy the site", "command": "wrangler"}
+    assert said["bare"] == {"why": "", "command": "node"}
+    assert said["send"]["site"] == "api.example.com" and said["send"]["strange"] == ["MY_KEY"]
+    assert said["none"] is None and said["wide"] == [True, False]
+    assert said["week"] == "Codex can use A for 1 week without asking again."
+
+
 def test_every_allow_on_the_page_shows_the_proof_the_app_will_ask_for():
     """The window drew a plain Allow for "Just once" and "1 hour", and the app took it with no proof (Liam, 2026-12-22).
     The rule is answer.rs `proof`; the page draws it, for one key as for sixty."""
-    shown = _run_in_node(_window_source("allowProof", "passwordFrom") + """
+    shown = _run_in_node(_request_words() + _window_source("allowProof", "passwordFrom") + """
+        const proofFor = words.allowProof;
         let biometry = {available: true}, needsPassword = {};
         const state = {catalog: {workspace_rows: [{id: "main", has_password: true}, {id: "bare", has_password: false}]}};
         const activeRow = () => state.catalog.workspace_rows[0];
@@ -2142,7 +2178,7 @@ def test_every_app_logo_the_window_draws_is_embedded_and_served():
     import re
 
     rust = (REPO / "app/src-tauri/src/main.rs").read_text(encoding="utf-8")
-    html = (REPO / "app/ui/index.html").read_text(encoding="utf-8")
+    html = (REPO / "app/ui/request.js").read_text(encoding="utf-8")
     marks = re.search(r'const APP_MARKS = new Set\(\[(.*?)\]\)', html)
     assert marks
     for name in re.findall(r'"([a-z-]+)"', marks.group(1)):

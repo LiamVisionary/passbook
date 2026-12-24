@@ -1319,6 +1319,111 @@ fn agent_approve_password(invite_id: String, number: u32, password: String) -> R
                line.as_str())
 }
 
+// ── sharing one key with an agent ─────────────────────────────────────────
+//
+// The owner's yes comes first here, so everything `agent_approve` holds to is held to before the message exists:
+// Touch ID (or the password) names the key and how long, and only then is `agent share` run, as this app's own
+// child, which is what the service checks. The message goes straight to the clipboard, marked as a secret.
+
+/// How long a key may be shared for, and how Touch ID says it. Nothing else is passed on.
+fn share_span(span: &str) -> Option<&'static str> {
+    match span {
+        "once" => Some("for one request"),
+        "1h" => Some("for 1 hour"),
+        "24h" => Some("for 1 day"),
+        "7d" => Some("for 1 week"),
+        "30d" => Some("for 1 month"),
+        "forever" => Some("until you end it"),
+        _ => None,
+    }
+}
+
+/// Put a share's message on the clipboard and say so in the answer. The page shows the message when it could not.
+fn share_made(app: &tauri::AppHandle, mut answer: Value) -> Value {
+    let message = answer["message"].as_str().unwrap_or("").to_string();
+    if answer["ok"].as_bool() != Some(true) || message.is_empty() {
+        return answer;
+    }
+    #[cfg(target_os = "macos")]
+    let copied = {
+        let _ = app;
+        match pasteboard::put(&message) {
+            Some(change) => {
+                std::thread::spawn(move || {
+                    // As long as its code is good for, and only if nothing was copied since.
+                    std::thread::sleep(std::time::Duration::from_secs(15 * 60));
+                    pasteboard::clear_if_unchanged(change);
+                });
+                true
+            }
+            None => false,
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let copied = {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        app.clipboard().write_text(message).is_ok()
+    };
+    answer["copied"] = Value::Bool(copied);
+    answer
+}
+
+/// Share a key for a while, after Touch ID.
+#[tauri::command(async)]
+async fn agent_share(app: tauri::AppHandle, key: String, span: String) -> Result<Value, String> {
+    let (key, span) = (key.trim().to_string(), span.trim().to_string());
+    if !is_key_name(&key) {
+        return Err("Choose a valid key.".into());
+    }
+    let how_long = share_span(&span).ok_or("Choose how long to share it for.")?;
+    if !passbook_biometric::status().available {
+        return Err("Touch ID is not available on this Mac. Use your password instead.".into());
+    }
+    let prompt = format!("let an agent use {key} {how_long}");
+    tauri::async_runtime::spawn_blocking(move || {
+        passbook_biometric::authenticate(&prompt)?;
+        let answer = agent_json(&["agent", "share", key.as_str(), "--for", span.as_str(), "--json"], "")?;
+        Ok(share_made(&app, answer))
+    })
+    .await
+    .map_err(|error| format!("Could not wait for {error}"))?
+}
+
+/// The same, proved with the vault's password instead. It reaches the CLI on stdin, never an argument.
+#[tauri::command(async)]
+fn agent_share_password(app: tauri::AppHandle, key: String, span: String, password: String) -> Result<Value, String> {
+    let password = Zeroizing::new(password);
+    let (key, span) = (key.trim(), span.trim());
+    if !is_key_name(key) {
+        return Err("Choose a valid key.".into());
+    }
+    share_span(span).ok_or("Choose how long to share it for.")?;
+    if password.is_empty() {
+        return Err("Type your PassBook password to share this.".into());
+    }
+    let line = Zeroizing::new(format!("{}\n", password.as_str()));
+    let answer = agent_json(&["agent", "share", key, "--for", span, "--password-stdin", "--json"], line.as_str())?;
+    Ok(share_made(&app, answer))
+}
+
+/// Has an agent used the message yet, and which.
+#[tauri::command(async)]
+fn agent_share_status(invite_id: String) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) {
+        return Err("Which share?".into());
+    }
+    agent_json(&["agent", "share-status", invite_id.trim(), "--json"], "")
+}
+
+/// Take the message back before any agent used it.
+#[tauri::command(async)]
+fn agent_share_cancel(invite_id: String) -> Result<Value, String> {
+    if !is_relay_id(invite_id.trim()) {
+        return Err("Which share?".into());
+    }
+    agent_json(&["agent", "share-cancel", invite_id.trim(), "--json"], "")
+}
+
 /// The agents paired with this PassBook: names, keys and times, never a value.
 #[tauri::command(async)]
 fn agent_list() -> Result<Value, String> {
@@ -2197,7 +2302,8 @@ struct Veiled {
 }
 
 #[tauri::command(async)]
-fn reveal_key(name: String, px: f32, scale: f32, ink: String) -> Result<Veiled, String> {
+fn reveal_key(app: tauri::AppHandle, name: String, px: f32, scale: f32, ink: String, prove: Option<bool>,
+              workspace: Option<String>, profile: Option<String>) -> Result<Veiled, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Which key?".into());
@@ -2220,7 +2326,14 @@ fn reveal_key(name: String, px: f32, scale: f32, ink: String) -> Result<Veiled, 
     // comes back here is pixels. On a machine that has not sealed reads there
     // is nothing to honour and the extra process would only be ceremony, so the
     // value is read and drawn here and dropped on the next line.
-    let (picture, length) = if sealed_reads() {
+    //
+    // A key kept to certain sites or commands (`passbook guard`) is never printed by the command line, whoever asks.
+    // Its owner can still see it: Touch ID, then the same road Copy takes. The page only picks the road (`prove`).
+    // Say it wrongly and the command line refuses, as it does everybody.
+    let (picture, length) = if prove.unwrap_or(false) && !sealed_reads() {
+        let value = owner_reveal(&app, name, workspace.as_deref().unwrap_or(""), profile.as_deref().unwrap_or(""))?;
+        (veil::draw(&value, &ask)?, value.chars().count())
+    } else if sealed_reads() {
         draw_through_broker(name, &ask)?
     } else {
         let value = run_secret(&["reveal", name, "--confirm", name])?;
@@ -2456,7 +2569,7 @@ fn forget_reveal(token: String) -> bool {
 /// identifies this signed app as the socket peer. The CLI checks the other end
 /// on the very same connection and exits before a request or response exists.
 #[cfg(target_os = "macos")]
-fn owner_copy(name: &str, workspace: &str, profile: &str) -> Result<Zeroizing<String>, String> {
+fn owner_copy(name: &str, workspace: &str, profile: &str, purpose: &str) -> Result<Zeroizing<String>, String> {
     use std::io::{Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -2474,7 +2587,8 @@ fn owner_copy(name: &str, workspace: &str, profile: &str) -> Result<Zeroizing<St
         .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
         return Err(unavailable.into());
     }
-    let request = serde_json::json!({"op":"owner-copy", "workspace":workspace, "profile":profile, "name":name});
+    let request = serde_json::json!({"op":"owner-copy", "workspace":workspace, "profile":profile, "name":name,
+                                    "purpose":purpose});
     writeln!(stream, "{request}").map_err(|_| unavailable)?;
     let mut bytes = Zeroizing::new(Vec::new());
     stream.take(1024 * 1024).read_to_end(&mut bytes).map_err(|_| unavailable)?;
@@ -2486,6 +2600,27 @@ fn owner_copy(name: &str, workspace: &str, profile: &str) -> Result<Zeroizing<St
         Value::String(text) if !text.is_empty() => Ok(Zeroizing::new(text)),
         _ => Err(unavailable.into()),
     }
+}
+
+/// A key's value for its owner to look at, after Touch ID.
+#[cfg(target_os = "macos")]
+fn owner_reveal(app: &tauri::AppHandle, name: &str, workspace: &str, profile: &str) -> Result<Zeroizing<String>, String> {
+    if !is_key_name(name) {
+        return Err("Choose a valid key.".into());
+    }
+    if workspace.is_empty() || profile.is_empty() {
+        return Err("Unlock this vault first.".into());
+    }
+    if !app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
+        return Err("Bring PassBook to the front first.".into());
+    }
+    passbook_biometric::authenticate(&format!("show {name}"))?;
+    owner_copy(name, workspace, profile, "show")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn owner_reveal(_app: &tauri::AppHandle, name: &str, _workspace: &str, _profile: &str) -> Result<Zeroizing<String>, String> {
+    run_secret(&["reveal", name, "--confirm", name])
 }
 
 /// The webview supplies the row identity, never proof. One OS prompt per
@@ -2521,7 +2656,7 @@ fn copy_key(app: tauri::AppHandle, name: String, workspace: String, profile: Str
             return Err("Bring PassBook to the front before copying.".into());
         }
         passbook_biometric::authenticate(&format!("copy {name} from PassBook to this Mac’s clipboard"))?;
-        let value = owner_copy(name, &workspace, &profile)?;
+        let value = owner_copy(name, &workspace, &profile, "copy")?;
         let change = pasteboard::put(value.as_str()).ok_or("Could not reach the clipboard.")?;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_SECONDS));
@@ -4313,6 +4448,7 @@ mod ui {
     // line that used it. tests/test_passbook_app_contract.py now checks both for every script tag.
     const ADDDEVICE: &[u8] = include_bytes!("../../ui/adddevice.js");
     const ADDAGENT: &[u8] = include_bytes!("../../ui/addagent.js");
+    const SHAREKEY: &[u8] = include_bytes!("../../ui/sharekey.js");
     const PLAN: &[u8] = include_bytes!("../../ui/plan.js");
     const REQUEST: &[u8] = include_bytes!("../../ui/request.js");
     const NOTCH_PAGE: &[u8] = include_bytes!("../../ui/notch.html");
@@ -4577,6 +4713,7 @@ mod ui {
             "/rules.js" => ("200 OK", "text/javascript; charset=utf-8", RULES),
             "/adddevice.js" => ("200 OK", "text/javascript; charset=utf-8", ADDDEVICE),
             "/addagent.js" => ("200 OK", "text/javascript; charset=utf-8", ADDAGENT),
+            "/sharekey.js" => ("200 OK", "text/javascript; charset=utf-8", SHAREKEY),
             "/plan.js" => ("200 OK", "text/javascript; charset=utf-8", PLAN),
             "/request.js" => ("200 OK", "text/javascript; charset=utf-8", REQUEST),
             "/notch.js" => ("200 OK", "text/javascript; charset=utf-8", NOTCH),
@@ -5388,6 +5525,7 @@ fn main() {
             update_state, update_install, set_automatic_updates,
             link_choices, link_invite, link_complete, link_cancel, link_refresh,
             agent_invite, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
+            agent_share, agent_share_password, agent_share_status, agent_share_cancel,
             agent_list, agent_end,
             plan_status, plan_subscribe, plan_cancel, plan_resume, plan_seats, plan_billing,
             backup_list, backup_passphrase, backup_store, backup_restore, backup_remove,

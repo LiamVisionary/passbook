@@ -36,6 +36,8 @@ timer, so a clock change or a sleeping laptop cannot leave one open forever.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -408,7 +410,7 @@ def mode_for(app: str, key: str, policy: Mapping[str, Any], *, agent: bool = Fal
     apps = policy.get("apps")
     if not isinstance(apps, dict):
         apps = {}
-    entry = apps.get(str(app))
+    entry = next((apps[name] for name in (str(app), *rule_names(app)) if isinstance(apps.get(name), dict)), None)
     own = isinstance(entry, dict)
     if not own:
         entry = apps.get("*") if isinstance(apps.get("*"), dict) else {}
@@ -604,17 +606,41 @@ def clean_picture(value: Any) -> str:
 UNVOUCHED = " unverified"
 
 
+# An agent paired with this PassBook (passbook_agents). The name is the agent's own word and two may choose the same
+# one, so what it is kept under ends in an id made from its signing key: a yes to one "Claude Code" is not a yes to
+# another. Only PassBook's own service names one; anybody else who does is `unvouched` (passbook_broker
+# `_with_true_agent`).
+PAIRED = "paired "
+_PAIRED_ID = re.compile(r" id-[a-z2-7]{16}$")
+
+
 def unvouched(name: str) -> str:
-    return agent_name(agent_name(name) + UNVOUCHED)
+    # Shortened first: a name long enough to push the mark off its end would read as the real one.
+    return agent_name(agent_name(name)[:60 - len(UNVOUCHED)] + UNVOUCHED)
+
+
+def paired_agent(name: Any, did: str) -> str:
+    """The name one paired agent is kept under: what it calls itself, and which agent it is."""
+    mark = " id-" + base64.b32encode(hashlib.sha256(did.encode("utf-8")).digest()[:10]).decode("ascii").lower()
+    said = agent_name(name) or "agent"
+    return PAIRED + said[:60 - len(PAIRED) - len(mark)].rstrip() + mark
+
+
+def rule_names(app: Any) -> tuple[str, ...]:
+    """The names a rule about this app may be written under. For a paired agent also its name without the id, which is
+    how such rules were written before the id: a refusal its owner set must go on refusing."""
+    name = str(app).strip()
+    plain = _PAIRED_ID.sub("", name) if name.startswith(PAIRED) else name
+    return (name,) if plain == name else (name, plain)
 
 
 def agent_label(name: str) -> str:
     known = agent_name(name)
     # An agent paired from Give an agent access (passbook_agents): named so only PassBook's service can name it.
-    if known.startswith("paired ") and not known.endswith(UNVOUCHED):
-        return f"{known[len('paired '):]} (paired agent)"
+    if known.startswith(PAIRED) and not known.endswith(UNVOUCHED):
+        return f"{_PAIRED_ID.sub('', known[len(PAIRED):])} (paired agent)"
     if known.endswith(UNVOUCHED):
-        base = known[:-len(UNVOUCHED)]
+        base = _PAIRED_ID.sub("", known[:-len(UNVOUCHED)])
         return f"{AGENT_LABELS.get(base, base)} (not verified)"
     return AGENT_LABELS.get(known, str(name))
 
@@ -827,14 +853,15 @@ def audience_allows(app: str, key: str, policy: Mapping[str, Any]) -> dict[str, 
     """May this agent see this key at all, before any mode is considered?"""
     rule = audience_for(key, policy)
     name = str(app).strip()
+    named = any(known in rule["agents"] for known in rule_names(app))
     if rule["mode"] == "all":
         return {"allowed": True, "why": "every agent"}
     if rule["mode"] == "include":
-        if name in rule["agents"]:
+        if named:
             return {"allowed": True, "why": f"{name} is on this key's list"}
         return {"allowed": False,
                 "why": f"this key is limited to {', '.join(rule['agents'])}"}
-    if name in rule["agents"]:
+    if named:
         return {"allowed": False, "why": f"{name} is excluded from this key"}
     return {"allowed": True, "why": "not excluded"}
 

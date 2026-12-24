@@ -180,7 +180,8 @@ def test_the_connector_pairs_with_a_real_passbook_and_its_request_runs_as_passbo
                       "isError": False}, answer
 
     operation, vouched = calls[0]
-    assert vouched == "paired Claude" and operation["agentName"] == "paired Claude"
+    name = pa.paired_name(pa.agents()[0])
+    assert name.startswith("paired Claude id-") and vouched == name and operation["agentName"] == name
     assert operation["keys"] == ["OPENAI_API_KEY"]
     assert operation["parameters"]["headers"] == {"Authorization": "Bearer {{OPENAI_API_KEY}}"}
     assert operation["parameters"]["body"] == body
@@ -228,3 +229,25 @@ def test_a_forged_code_never_reaches_the_number(world):
     thread.join(40)
     assert "had not read your message" in seen["error"]
     assert out["answer"]["isError"] and "number" not in out["answer"]
+
+
+def test_a_shared_key_connects_through_the_connector_with_no_number(world):
+    """The owner said yes when they made the message (tests/test_passbook_share.py), so pair itself says connected."""
+    app = Connector(world["url"])
+    app.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-ai"}})
+    given: list = []
+    pa._SHARES.clear()
+    made = pa.share("OPENAI_API_KEY", seconds=3600, once=False, workspace="main",
+                    grant=lambda agent, share: given.append((agent["name"], share["key"])) or (lambda: None))
+    thread, out = _in_thread(lambda: app.tool("pair", code=made["code"]))
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and pa._advance_shares():
+        time.sleep(0.05)
+    thread.join(40)
+    said = out["answer"]
+    if said["state"] == "connecting":  # a chat app's tool call is short; the next one has it
+        said = app.tool("pair_status", wait_seconds=10)
+    assert said["state"] == "connected" and "number" not in said and not said["isError"], said
+    assert said["keys"] == ["OPENAI_API_KEY"] and said["shared"]["key"] == "OPENAI_API_KEY"
+    assert "{{OPENAI_API_KEY}}" in said["say"] and given == [("Claude", "OPENAI_API_KEY")]
+    pa._SHARES.clear()

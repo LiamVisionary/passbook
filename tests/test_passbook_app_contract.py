@@ -2267,3 +2267,64 @@ def test_the_agent_sheet_calls_only_commands_the_app_has_and_proves_the_owner_fi
     typed = _rust_function("agent_approve_password")
     assert '"--password-stdin"' in typed and "Zeroizing::new(password)" in typed
     assert "password.as_str()" not in typed.split("agent_json(")[1].split("line.as_str()")[0], "the password is on argv"
+
+
+SHARE_UI = REPO / "app" / "ui" / "sharekey.js"
+
+
+def test_the_share_sheet_proves_the_owner_before_a_message_exists():
+    """The message is the access: whoever has it is connected without another word. So it is made only after the same
+    proof an approval takes, for a length PassBook offers, and it goes on the clipboard marked as a secret."""
+    commands = _commands()
+    called = _called_from(SHARE_UI.read_text(encoding="utf-8"))
+    assert called == {"agent_share", "agent_share_password", "agent_share_status", "agent_share_cancel"}
+    rust = RUST.read_text(encoding="utf-8")
+    handler = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", re.search(r"tauri::generate_handler!\[(.*?)\]", rust, re.S).group(1)))
+    assert called <= set(commands) and called <= handler
+    touch, typed = _rust_function("agent_share"), _rust_function("agent_share_password")
+    assert touch.index("passbook_biometric::authenticate") < touch.index('"share"'), "shared before Touch ID"
+    assert "{key} {how_long}" in touch, "Touch ID says which key and how long"
+    assert '"--password-stdin"' in typed and "Zeroizing::new(password)" in typed
+    assert "password.as_str()" not in typed.split("agent_json(")[1].split("line.as_str()")[0], "the password is on argv"
+    for body in (touch, typed):
+        assert "is_key_name" in body and "share_span" in body
+    made = _rust_function("share_made")
+    assert "pasteboard::put" in made and "clear_if_unchanged" in made
+
+
+def test_the_share_sheet_offers_every_length_a_request_does():
+    """Liam, 2026-12-25: "Same settings, as the handshake settings"."""
+    import passbook_access
+    offered = re.findall(r'\["(\w+)", "[^"]+"\]', re.search(r"const SPANS = (.*?);", SHARE_UI.read_text(encoding="utf-8"), re.S).group(1))
+    assert offered == ["once", "1h", "24h", "7d", "30d", "forever"]
+    spans = re.search(r"fn share_span.*?\n}", RUST.read_text(encoding="utf-8"), re.S).group(0)
+    for span in offered:
+        assert f'"{span}" =>' in spans
+        assert span == "once" or passbook_access.parse_grant_duration(span) >= 0
+
+
+def test_a_keys_settings_share_no_class_with_another_screen():
+    """`.drow` was this area's grid row, then a list of devices took the name and gave it a border and `display: flex`:
+    the fields landed on top of one another (Liam, 2026-12-25: "everything is collapsed into each other"). What lays
+    these fields out is named `ks…`, styled once, and used nowhere else."""
+    page = UI.read_text(encoding="utf-8")
+    detail = page[page.index("  function keyDetail(k) {"):page.index("  /** Where a key is, in a sentence. */")]
+    account = page[page.index("  function accountRows(k) {"):page.index("  async function accountStep(")]
+    assert not re.search(r'class="[^"]*\b(drow|dlabel|dfull)\b', detail + account)
+    laid = set(re.findall(r'class="(ks\w+)"', detail + account))
+    assert {"kscards", "kscard", "ksfield", "kslabel", "kshint", "ksbuttons", "ksfoot"} <= laid
+    elsewhere = page.replace(detail, "").replace(account, "").split("</style>", 1)[1]
+    others = "".join(path.read_text(encoding="utf-8") for path in (REPO / "app/ui").glob("*.js"))
+    for name in laid:
+        assert len(re.findall(r"^  \.%s \{" % name, page, re.M)) == 1, f".{name} is styled once"
+        assert not re.search(r'class="[^"]*\b%s\b' % name, elsewhere + others), f".{name} belongs to a key's settings"
+
+
+def test_the_owner_can_see_and_copy_a_key_that_is_kept_to_some_sites():
+    """Liam, 2026-12-25: "i try to copy a key and it says guarded ... just keep keys locked with Touch ID"."""
+    page = UI.read_text(encoding="utf-8")
+    shown = re.sub(r"/\*.*?\*/|^\s*//[^\n]*", "", page, flags=re.S | re.M)
+    assert not re.search(r"(?i)(?<!\.)\bguarded\b", shown), "the window has no such word for its owner"
+    reveal, road = _rust_function("reveal_key"), _rust_function("owner_reveal")
+    assert "owner_reveal(" in reveal
+    assert road.index("passbook_biometric::authenticate") < road.index("owner_copy(name,"), "read before Touch ID"

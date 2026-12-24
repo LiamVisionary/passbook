@@ -152,9 +152,16 @@ def test_copy_requires_the_signed_socket_peer_and_scoped_open_vault(open_vault, 
                   {"name": "FAKE\n"}, {"name": "ABSENT"}):
         assert "value" not in request(**field)
     assert request() == {"ok": True, "value": "synthetic"}
-    for rules in ({"reads": "sealed"}, {"guards": {"FAKE": {}}}):
-        monkeypatch.setattr(broker, "read_policy", lambda _: rules)
-        assert not request()["ok"]
+    # A guard is on where agents may take a key, never on its owner, who has just used Touch ID (Liam, 2026-12-25).
+    guarded = {"guards": {"FAKE": {"destinations": ["api.example.com"]}}}
+    monkeypatch.setattr(broker, "read_policy", lambda _: guarded)
+    assert request() == {"ok": True, "value": "synthetic"}
+    assert request(purpose="show") == {"ok": True, "value": "synthetic"}
+    monkeypatch.setattr(passbook_peer, "satisfies", lambda *_: False)
+    assert not request()["ok"], "anything but the signed window is still refused"
+    monkeypatch.setattr(passbook_peer, "satisfies", lambda pid, req: pid == 123 and req == passbook_peer.PASSBOOK_APP)
+    monkeypatch.setattr(broker, "read_policy", lambda _: {"reads": "sealed"})
+    assert not request()["ok"]
     monkeypatch.setattr(broker, "read_policy", lambda _: {})
     monkeypatch.delitem(broker._VAULT_STATE, "main")
     assert not request()["ok"]

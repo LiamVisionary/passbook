@@ -33,6 +33,7 @@ import passbook_link as link
 HOME_ENV = "PASSBOOK_AGENT_HOME"
 REVEAL_WAIT = 90
 POLL = 1.5
+SHARE_WAIT = 45  # PassBook answers a shared key by itself, in seconds
 # PassBook looks for requests every two to six seconds. One it has not taken by now is not being looked for, and
 # nothing is said about it sooner: "that computer is asleep" has to be true.
 PICKUP_SECONDS = 20
@@ -124,7 +125,8 @@ def _agent_name(explicit: str = "") -> str:
 
 
 def pair(code: str, *, name: str = "", wait: float = REVEAL_WAIT, opener=None) -> dict[str, Any]:
-    """Join the pairing in `code` and return the number to show its owner."""
+    """Join the pairing in `code` and return the number to show its owner. A shared key's code has its owner's yes in
+    it already, so there is no number: this waits the few seconds PassBook takes, and returns connected."""
     invite_id, secret, relay = pa.parse_code(code)
     relay = relay or pa.default_relay()
     me = identity()
@@ -165,6 +167,12 @@ def pair(code: str, *, name: str = "", wait: float = REVEAL_WAIT, opener=None) -
                                      {"nonce": pa.b64(nonce)}, me, opener=opener)
     if status != 200 or not revealed.get("ok"):
         raise pa._refused(revealed, "The pairing ended. Ask for a new message.")
+    if hmac.compare_digest(owner_nonce, pa.share_nonce(secret, invite_id)):
+        with _changing() as state:
+            state.pop("ended", None)
+            state["pending"][invite_id] = {"relay": relay, "owner": owner_did, "ownerSeal": owner_seal,
+                                           "ownerLabel": owner_label, "share": True, "at": _now()}
+        return _wait_for(invite_id, SHARE_WAIT, me, opener=opener)
     number, _ = pa.number_of(invite_id, me["did"], seal, owner_did, owner_seal, pa.b64(nonce), owner_nonce)
     with _changing() as state:
         state.pop("ended", None)
@@ -187,6 +195,9 @@ def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], o
     if status != 200 or not seen.get("ok"):
         raise pa._refused(seen, "PassBook could not be reached. Try again in a moment.")
     if seen.get("status") != "answered" or not seen.get("answer"):
+        if pending.get("share"):
+            return {"ok": True, "state": "connecting", "ownerLabel": pending.get("ownerLabel", "PassBook"),
+                    "say": "PassBook is still connecting this shared key. Its owner has nothing to do."}
         return {"ok": True, "state": "waiting-for-owner", "number": pending.get("number"),
                 "say": f"Waiting for its owner to tap {pending.get('number')} in PassBook."}
     accepted = pa.open_box(str(seen["answer"]), seal_private=me["_seal_private"], my_seal=pa.b64(me["seal_public"]),
@@ -202,10 +213,32 @@ def _finish(invite_id: str, pending: Mapping[str, Any], me: Mapping[str, Any], o
         state["active"] = pending["owner"]
         state["pending"].pop(invite_id, None)
         state.pop("ended", None)
+    shared = accepted.get("share") if isinstance(accepted.get("share"), dict) else None
     return {"ok": True, "state": "connected", "ownerLabel": pending.get("ownerLabel", "PassBook"),
-            "keys": accepted.get("keys") or []}
+            "keys": accepted.get("keys") or [], **({"shared": shared, "say": _shared_words(shared)} if shared else {})}
 
 
+def _shared_words(shared: Mapping[str, Any]) -> str:
+    how_long = ("for one request" if shared.get("once") else f"until {shared['until']}" if shared.get("until")
+                else "until its owner ends it")
+    return (f"Connected. You can use {shared.get('key')} {how_long}: put {{{{{shared.get('key')}}}}} in an authentication "
+            "header. Its owner has nothing to tap. Carry on with what they asked for.")
+
+
+def _wait_for(invite_id: str, seconds: float, me: Mapping[str, Any], opener=None) -> dict[str, Any]:
+    """Until PassBook answers this one pairing, or `seconds` pass."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        pending = _links()["pending"].get(invite_id)
+        if pending is None:
+            return wait(0, opener=opener)
+        answer = _finish(invite_id, pending, me, opener=opener)
+        if answer.get("state") not in IN_PROGRESS or time.monotonic() >= deadline:
+            return answer
+        time.sleep(POLL)
+
+
+IN_PROGRESS = ("waiting-for-owner", "connecting")
 ENDED_PAIRING_SECONDS = 3600  # how long pair_status speaks of a pairing that did not go through
 
 
@@ -242,7 +275,7 @@ def wait(seconds: float = 120, *, opener=None) -> dict[str, Any]:
                     "error": "Not paired. Ask your owner for a message from PassBook's Give an agent access."}
         invite_id, pending = sorted(state["pending"].items(), key=lambda item: item[1].get("at", ""))[-1]
         answer = _finish(invite_id, pending, me, opener=opener)
-        if answer.get("state") != "waiting-for-owner" or time.monotonic() >= deadline:
+        if answer.get("state") not in IN_PROGRESS or time.monotonic() >= deadline:
             return answer
         time.sleep(POLL)
 
@@ -326,8 +359,9 @@ def _said_by(owner: Mapping[str, Any], answer: dict[str, Any]) -> dict[str, Any]
         answer["pairing"] = {"state": ended["state"], "ownerLabel": ended["ownerLabel"]}
     if state["pending"]:
         newest = sorted(state["pending"].values(), key=lambda item: item.get("at", ""))[-1]
-        answer["pairing"] = {"state": "waiting-for-owner", "ownerLabel": newest.get("ownerLabel") or "PassBook",
-                             "number": newest.get("number")}
+        answer["pairing"] = {"state": "connecting" if newest.get("share") else "waiting-for-owner",
+                             "ownerLabel": newest.get("ownerLabel") or "PassBook",
+                             **({} if newest.get("share") else {"number": newest.get("number")})}
     return answer
 
 
@@ -510,7 +544,8 @@ def unpair(*, opener=None) -> dict[str, Any]:
 TOOLS = [
     {"name": "pair", "description": (
         "Pair with the user's PassBook using the code from the message they pasted (it starts with pba1.). "
-        "Returns a two-digit number. You are NOT connected yet: show the user that number in your reply and ask "
+        "A message that shares one key returns state \"connected\": carry on, there is nothing to tap. Any other returns "
+        "a two-digit number and you are NOT connected yet: show the user that number in your reply and ask "
         "them to tap it in PassBook, then call pair_status. Only state \"connected\" means paired."),
      "inputSchema": {"type": "object", "properties": {
          "code": {"type": "string", "description": "The pba1. code from the PassBook message."},
@@ -552,11 +587,15 @@ def lead_of(payload: Mapping[str, Any]) -> str:
     pairing = payload.get("pairing")
     if isinstance(pairing, Mapping):
         there = pairing.get("ownerLabel") or "the other computer"
-        what = {"declined": "was declined", "expired": "ran out of time and is not connected"}.get(
+        what = {"declined": "was declined", "expired": "ran out of time and is not connected",
+                "connecting": "is NOT CONNECTED YET: PassBook there is still connecting it"}.get(
             str(pairing.get("state")),
             f"is NOT CONNECTED YET: the user has not tapped {pairing.get('number')} there")
         return (f"This answer came from PassBook on {payload.get('passbook')}, which this agent was already paired with. "
                 f"The new pairing with {there} {what}. Do not say that it went through.")
+    if payload.get("state") == "connecting":
+        return (f"NOT CONNECTED YET. PassBook on {payload.get('ownerLabel') or 'your computer'} is still connecting this "
+                "shared key. The user has nothing to tap. Call pair_status in a few seconds.")
     if payload.get("state") != "waiting-for-owner":
         return ""
     owner = str(payload.get("ownerLabel") or "your computer")
@@ -570,8 +609,9 @@ def lead_of(payload: Mapping[str, Any]) -> str:
 
 
 INSTRUCTIONS = (
-    "PassBook lets you use the user's API keys without ever seeing them. If you are not paired yet and the user "
-    "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
+    "PassBook lets you use the user's API keys without ever seeing them. When the user "
+    "gives you a PassBook message with a pba1. code, call pair with it, even if you are paired already. If it returns "
+    "connected, carry on. If it returns a number, show it to the user and "
     "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
     "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
     "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
@@ -636,7 +676,7 @@ def handle(message: Mapping[str, Any], state: dict[str, Any]) -> dict[str, Any] 
         text = (lead + "\n\n" if lead else "") + json.dumps(payload, indent=2, sort_keys=True)
         return result({"content": [{"type": "text", "text": text}], "structuredContent": payload,
                        **({"isError": True} if not payload.get("ok") and payload.get("state") != "pending"
-                          and payload.get("state") != "waiting-for-owner" else {})})
+                          and payload.get("state") not in IN_PROGRESS else {})})
     if request_id is None:
         return None
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"unknown method: {method}"}}

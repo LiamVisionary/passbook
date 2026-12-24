@@ -465,6 +465,11 @@ def _open_request(app: str, agent: str, keys: list[str], workspace: str, project
     return None
 
 
+def _late_words(by: str) -> str:
+    return ("allowed once, by the message you shared" if by == SHARED else
+            f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})")
+
+
 def _spend_late_pass(app: str, agent: str, keys: Iterable[str], workspace: str, project: str,
                      command: str = "") -> str:
     """Spend a pass left by a late Allow that covers these keys. Returns who allowed it, or "".
@@ -956,6 +961,68 @@ def _agent_approve(payload: Mapping[str, Any], root: Path | None,
     _record("approve", ["*"], app="give an agent access", granted=True,
             reason=f"paired {answer['agent']['name']} ({proof})"[:200], workspace="", root=root)
     return answer
+
+
+def _agent_share(payload: Mapping[str, Any], root: Path | None,
+                 caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Share one key with the next agent that uses the message this makes: the owner's yes, given before the request
+    instead of on its card. So it takes the same proof as that card, and leaves the same yes behind."""
+    import passbook_agents
+    key, span = str(payload.get("key") or "").strip(), str(payload.get("for") or "").strip()
+    once = span == "once"
+    try:
+        seconds = 0 if once else access.parse_grant_duration(span)
+    except ValueError as error:
+        return {"ok": False, "code": "bad-duration", "error": str(error)}
+    workspace = _operation_workspace([key], str(payload.get("workspace") or ""), root) if key else ""
+    if not workspace:
+        return {"ok": False, "code": "missing-key", "error": f"No workspace on this computer holds {key or 'that key'}."}
+    if _held_dek(workspace)[0] is None:
+        return {"ok": False, "code": "locked", "error": "PassBook is locked. Sign in, then share the key."}
+    verdict = access.decide_key("codex", key, read_policy(root), root=root, workspace=workspace, project="")
+    if verdict["outcome"] == "refuse":  # said now, and not to the agent later
+        return {"ok": False, "code": "refused", "error": f"{key} has a rule that would refuse every agent: "
+                                                         f"{verdict['why']}. Change it on the key first."}
+    proof, why = _answer_proof([], dict(caller or {}), password=str(payload.get("password") or ""),
+                               workspace=workspace, root=root)
+    if not proof:
+        return {"ok": False, "code": OWNER_REQUIRED, "error": why}
+    how_long = "for one request" if once else access.describe_grant(seconds)
+
+    def grant(agent: Mapping[str, Any], share: Mapping[str, Any]) -> Callable[[], None]:
+        name = passbook_agents.paired_name(agent)
+        if once:
+            held = {"app": name, "agent": name, "keys": [key], "workspace": workspace, "project": "",
+                    "approved_by": SHARED, "command": "", "expires": float(share["until"])}
+            with _PENDING_LOCK:
+                _LATE_PASSES.append(held)
+
+            def undo() -> None:
+                with _PENDING_LOCK:
+                    _LATE_PASSES[:] = [row for row in _LATE_PASSES if row is not held]
+        else:
+            unlock = access.open_session(duration=seconds, keys=[key], app=name, agent=name, workspace=workspace,
+                                         reason="you shared it from PassBook", approved_by=proof, root=store_root(root))
+
+            def undo() -> None:
+                access.close_session(unlock["id"], root=store_root(root))
+        _record("unlock", [key], app=name, granted=True, workspace=workspace, root=root,
+                reason=f"{access.agent_label(name)} connected with the message you shared, and may use this {how_long}")
+        return undo
+
+    try:
+        answer = passbook_agents.share(key, seconds=seconds, once=once, workspace=workspace, grant=grant,
+                                       root=store_root(root))
+    except passbook_agents.AgentError as error:
+        return {"ok": False, "code": error.code, "error": str(error)}
+    import passbook_grant
+    _record("approve", [key], app="share a key", granted=True, workspace=workspace, root=root,
+            reason=f"made a message that lets one agent use it {how_long} ({proof})")
+    return {**answer, "sites": passbook_grant.destinations_for(key, read_policy(root))}
+
+
+# Who allowed a use, when it was a share its owner made (`_agent_share`) and not an answer to a card.
+SHARED = "a key you shared"
 
 
 def _answer_proof(parties: Iterable[int], answerer: Mapping[str, Any] | None, *,
@@ -1870,7 +1937,6 @@ def _owner_copy(payload, root, caller):
     result. This operation does not change agent rights or create a grant.
     """
     import passbook_peer
-    import passbook_grant
     from passbook_managed_use import _values
 
     pid = (caller or {}).get("pid")
@@ -1882,9 +1948,10 @@ def _owner_copy(payload, root, caller):
     if (not isinstance(name, str) or not passbook._KEY.fullmatch(name)
             or name.startswith(_GUARD_SYNC_PREFIX) or payload.get("workspace") != workspace):
         return {"ok": False, "error": "Reopen this key in the current workspace."}
-    policy = read_policy(root)
-    if reads_mode(policy) == "sealed" or name in passbook_grant.guarded(policy):
-        return {"ok": False, "error": "The protection rules for this key prohibit clipboard access."}
+    # A guard (`passbook guard`) says where agents and programs may take a key. This is its owner, in PassBook's own
+    # signed window, after Touch ID, so it does not apply (Liam, 2026-12-25: "just keep keys locked with Touch ID").
+    if reads_mode(read_policy(root)) == "sealed":
+        return {"ok": False, "error": "This computer is set never to show or copy key values."}
     dek, profile = _held_dek(workspace)
     if not dek or profile != payload.get("profile"):
         return {"ok": False, "error": "Unlock the selected vault before copying."}
@@ -1892,7 +1959,8 @@ def _owner_copy(payload, root, caller):
     held, current = _held_dek(workspace)
     if not value or not held or current != profile or not secrets.compare_digest(held, dek):
         return {"ok": False, "error": "This key is unavailable in the signed-in workspace."}
-    _record("reveal", [name], app="PassBook", granted=True, reason="Authenticated clipboard copy",
+    _record("reveal", [name], app="PassBook", granted=True, reason="Shown to its owner after Touch ID" if payload.get("purpose") == "show"
+            else "Authenticated clipboard copy",
             workspace=workspace, root=root)
     return {"ok": True, "value": value}
 
@@ -3067,7 +3135,7 @@ def _decide_many(keys: Iterable[str], *, app: str, policy: Mapping[str, Any],
         by = _spend_late_pass(app, agent, asked, workspace, project, command=exact_action)
         if by:
             _record("approve", asked, app=app, granted=True,
-                    reason=f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})"[:200],
+                    reason=_late_words(by)[:200],
                     workspace=workspace, root=root)
             allowed.extend(asked)
             asked = []
@@ -3349,6 +3417,10 @@ def _with_true_agent(payload: Mapping[str, Any], caller: Mapping[str, Any] | Non
     display_claim = claimed or str(payload.get("app") or "").strip()
     if display_claim.casefold() in {access.SCAN_AGENT, access.SCAN_NAME.casefold()}:
         payload = {**payload, "agent": access.unvouched(access.SCAN_AGENT)}
+    if claimed.startswith(access.PAIRED):
+        # A paired agent reaches this service through the relay and never through this socket, so nobody here is one:
+        # a program that said it was could spend what its owner allowed that agent.
+        payload = {**payload, "agent": access.unvouched(claimed)}
     if str(payload.get("op") or "").strip().lower() not in _AGENT_MATTERS or not _signed_agents_on():
         return payload
     signed = _signed_agent_of(int((caller or {}).get("pid") or 0))
@@ -3907,7 +3979,7 @@ def _review_operation(request_id: str, operation: Mapping[str, Any], asker: str,
     # under a name of its own, `access.unvouched`), or nobody. A program with no name is allowed one use at a time.
     agent = access.agent_name(asker)
     app = agent or OPERATION_APP
-    _ASKING.paired = agent.startswith("paired ") and not agent.endswith(access.UNVOUCHED)
+    _ASKING.paired = agent.startswith(access.PAIRED) and not agent.endswith(access.UNVOUCHED)
     outcome, detail = "deny", "PassBook could not ask about this request."
     try:
         url = str(operation["destination"])
@@ -4972,6 +5044,14 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": False, "error": "PassBook's own scan does not ask for keys"}
     if operation == "agent_approve":
         return _agent_approve(payload, root, caller)
+    if operation == "agent_share":
+        return _agent_share(payload, root, caller)
+    if operation in ("agent_share_status", "agent_share_cancel"):
+        # Neither gives anything away, so neither asks who is calling.
+        import passbook_agents
+        invite_id = str(payload.get("inviteId") or "")
+        return (passbook_agents.share_status(invite_id) if operation == "agent_share_status"
+                else passbook_agents.share_cancel(invite_id, root=store_root(root)))
     if operation == "managed":
         import passbook_integrations
         # Which agent is asking `passbook use` for a key, by the signature of the program its caller runs under,
@@ -5141,7 +5221,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         by = _spend_late_pass(app, agent, asked, asking_workspace, asking_project)
         if by:
             _record("approve", asked, app=app, granted=True,
-                    reason=f"allowed in PassBook after it had stopped waiting: this try, once (answered by {by})"[:200],
+                    reason=_late_words(by)[:200],
                     workspace=asking_workspace, root=root)
             allowed.extend(asked)
             asked = []
@@ -5267,8 +5347,11 @@ def active_call():
 
 
 def _active_calls() -> int:
+    # A shared key's message is good only while this process runs, so one that is out holds a swap up too.
+    agents = sys.modules.get("passbook_agents")
+    out = agents.shares_waiting() if agents else 0
     with _CALL_LOCK, _OPERATION_LOCK:
-        return _CALLS + len(_OPERATION_REVIEWS)
+        return _CALLS + len(_OPERATION_REVIEWS) + out
 
 
 def _upload_size(payload: Mapping[str, Any]) -> int:

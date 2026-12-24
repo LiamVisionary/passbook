@@ -35,6 +35,12 @@ with the agent's name on it, the spans its owner picks, Touch ID, a key only in 
 redirects, the value scrubbed from the answer (passbook_managed_use, passbook_broker `review_operation`).
 The answer goes back sealed to the agent.
 
+**Sharing one key** (`share`) is the same handshake with the owner's yes given first: they pick a key and how long,
+prove it is them, and the message that comes out carries that yes. This service answers the agent by itself
+(`_advance_shares`), with no number to tap, because the code is the proof: it works once, for fifteen minutes, and the
+agent that joins with it is the only one it is ever good for. The owner's yes is then an ordinary standing one, for
+that agent and that key, so everything else a request goes through is unchanged.
+
 What the relay learns: which agent talks to which PassBook, when, and how much. Never a key, a request,
 an answer, or the code's secret.
 """
@@ -64,7 +70,6 @@ INVITE_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
 B64_32 = re.compile(r"^[A-Za-z0-9_-]{43}$")
 BOX_PREFIX = "pbbox1."
 STATE_FILENAME = "passbook-agents.json"
-PAIRED_PREFIX = "paired "
 REQUEST_SKEW_SECONDS = 600
 # The longest boxes the relay carries, relay/src/agents.ts MAX_BOX and MAX_ANSWER, and a test holds them together: any
 # box, and the answer to an agent's request. Sealing encodes twice, so 36,000 bytes of answer fill the first. The second
@@ -74,6 +79,11 @@ MAX_ANSWER = 1_500_000
 # The longest answer an agent opens when its request does not say (`room`): every agent before 1.10.95, and chat apps.
 AGENT_ROOM = 200_000
 DEFAULT_WAIT = 170
+INVITE_SECONDS = 15 * 60
+# A single-use share is used within the hour, or not at all.
+SHARE_ONCE_SECONDS = 3600
+# An agent that was only ever given shares leaves the list this long after the last one ran out.
+SHARE_KEPT_SECONDS = 86_400
 # How long PassBook keeps a paired agent's card up, however short the agent's own wait is. The agent is not a command
 # held open: it hears "waiting" and reads the answer later (`credential_status`). Under the ten minutes a saved request
 # lasts (passbook_managed_authorize LIFETIME_MS), so a yes always finds its request.
@@ -124,6 +134,12 @@ def reveal_mac(secret: bytes, invite_id: str, owner_did: str, owner_seal: str, o
 
 def commit_of(nonce: bytes) -> str:
     return b64(hashlib.sha256(b"passbook-agent-commit:v1\n" + nonce).digest())
+
+
+def share_nonce(secret: bytes, invite_id: str) -> str:
+    """The owner's random value in a share. Nobody taps a number there, so instead of being random it says, to an
+    agent that has the message and to nobody else, that no number is needed. The relay cannot tell."""
+    return _mac(secret, "passbook-agent-share:v1", invite_id)
 
 
 def number_of(invite_id: str, agent_did: str, agent_seal: str, owner_did: str, owner_seal: str,
@@ -426,9 +442,23 @@ def message_for(code: str, owner_label: str, connector: str = "") -> str:
     )
 
 
+def _open_invite(relay: str, root: Path | None, opener) -> tuple[str, str, dict[str, Any]]:
+    """An invite on the relay: (its id, its code, what this side keeps of it)."""
+    import passbook_join
+    chosen = passbook_join.relay_url(relay)
+    label = passbook_join.machine_label()
+    status, answer = relay_call(chosen, "POST", "/api/passbook/agent-invites", {"label": label}, _owner(root),
+                                opener=opener)
+    if status != 200 or not answer.get("ok") or not INVITE_ID.match(str(answer.get("inviteId") or "")):
+        raise _refused(answer, "The PassBook relay did not open a pairing. Try again in a moment.")
+    invite_id, secret = str(answer["inviteId"]), os.urandom(16)
+    return invite_id, make_code(invite_id, secret, chosen, default_relay()), {
+        "secret": b64(secret), "relay": chosen, "label": label, "expiresAt": str(answer.get("expiresAt") or ""),
+        "expires": time.time() + INVITE_SECONDS, "status": "open"}
+
+
 def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, opener=None) -> dict[str, Any]:
     """Open an invite on the relay and keep its secret here. Returns the code and the message to paste."""
-    import passbook_join
     if keys != "all":
         wanted = [str(key).strip() for key in (keys or []) if str(key).strip()]
         known = set(passbook.key_names())
@@ -438,44 +468,42 @@ def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, open
         if unknown:
             raise AgentError("This PassBook has no key named " + ", ".join(sorted(unknown)) + ".", "unknown-key")
         keys = sorted(set(wanted))
-    chosen = passbook_join.relay_url(relay)
-    me = _owner(root)
-    label = passbook_join.machine_label()
-    status, answer = relay_call(chosen, "POST", "/api/passbook/agent-invites", {"label": label}, me, opener=opener)
-    if status != 200 or not answer.get("ok") or not INVITE_ID.match(str(answer.get("inviteId") or "")):
-        raise _refused(answer, "The PassBook relay did not open a pairing. Try again in a moment.")
-    invite_id = str(answer["inviteId"])
-    secret = os.urandom(16)
-    code = make_code(invite_id, secret, chosen, default_relay())
+    invite_id, code, record = _open_invite(relay, root, opener)
     with _changing(root) as state:
         now = time.time()
         state["invites"] = {key: value for key, value in state["invites"].items()
                             if float(value.get("expires") or 0) > now}
-        state["invites"][invite_id] = {
-            "secret": b64(secret), "relay": chosen, "keys": keys, "label": label,
-            "expiresAt": str(answer.get("expiresAt") or ""), "expires": now + 15 * 60, "status": "open",
-        }
-    connector = connector_url(chosen)
+        state["invites"][invite_id] = {**record, "keys": keys}
+    connector = connector_url(record["relay"])
     return {"ok": True, "inviteId": invite_id, "code": code, "connectorUrl": connector,
-            "message": message_for(code, label, connector),
-            "expiresAt": str(answer.get("expiresAt") or ""), "keys": keys}
+            "message": message_for(code, record["label"], connector),
+            "expiresAt": record["expiresAt"], "keys": keys}
 
 
 def _invite_record(invite_id: str, root: Path | None) -> dict[str, Any]:
     if not INVITE_ID.match(str(invite_id or "")):
         raise AgentError("That pairing was not found.", "not-found")
-    record = _read_state(root)["invites"].get(invite_id)
+    share = _share_of(invite_id)
+    record = dict(share["record"]) if share else _read_state(root)["invites"].get(invite_id)
     if not record:
         raise AgentError("That pairing has ended. Start again from Give an agent access.", "not-found")
     return record
 
 
 def _save_invite(invite_id: str, record: Mapping[str, Any], root: Path | None) -> None:
+    share = _share_of(invite_id)
+    if share:
+        share["record"] = dict(record)
+        return
     with _changing(root) as state:
         state["invites"][invite_id] = dict(record)
 
 
 def _drop_invite(invite_id: str, root: Path | None) -> None:
+    share = _share_of(invite_id)
+    if share:
+        share["record"] = {}  # its secret is of no more use
+        return
     with _changing(root) as state:
         state["invites"].pop(invite_id, None)
 
@@ -509,7 +537,8 @@ def invite_status(invite_id: str, *, root: Path | None = None, opener=None) -> d
                     "error": "Something that had not read your message tried to connect, so PassBook ended it."}
         record.update(agentDid=agent_did, agentSeal=agent_seal, commit=commit, agentName=agent_name)
         if state == "joined":
-            nonce = record.get("ownerNonce") or b64(os.urandom(32))
+            nonce = record.get("ownerNonce") or (share_nonce(secret, invite_id) if record.get("share")
+                                                 else b64(os.urandom(32)))
             record["ownerNonce"] = nonce
             _save_invite(invite_id, record, root)
             seal = _owner_seal(me)
@@ -570,45 +599,238 @@ def approve(invite_id: str, number: int, *, root: Path | None = None, opener=Non
     """The owner tapped `number` and was checked (Touch ID or the vault password, by the caller). Accept the
     agent if it is the number both sides derived; on any other number, end the pairing."""
     record = _invite_record(invite_id, root)
+    if record.get("share"):
+        raise AgentError("A shared key needs no number.", "not-ready")
     if record.get("status") != "matching" or "number" not in record:
         raise AgentError("This agent has not finished connecting yet.", "not-ready")
     if int(number) != int(record["number"]):
         decline(invite_id, root=root, opener=opener)
         raise AgentError("That was not the number the agent showed, so it was not connected.", "wrong-number")
-    me = _owner(root)
-    names = _scope_names(record.get("keys", "all"), root)
-    payload = {"kind": "paired", "owner": me["did"], "ownerLabel": record.get("label", "PassBook"),
-               "scope": record.get("keys", "all"), "keys": names, "at": _stamp(_now())}
-    box = seal_answer(payload, me=me, to_did=record["agentDid"], to_seal=record["agentSeal"], rid=invite_id)
-    agent = {"did": record["agentDid"], "name": record.get("agentName") or "An agent", "seal": record["agentSeal"],
-             "keys": record.get("keys", "all"), "relay": record["relay"], "pairedAt": _stamp(_now()),
-             "lastUsed": ""}
+    return {"ok": True, "agent": _public_agent(_connect(invite_id, record, root, opener))}
+
+
+def _connect(invite_id: str, record: Mapping[str, Any], root: Path | None, opener,
+             share: Mapping[str, Any] | None = None, grant: Callable[[Mapping[str, Any]], Callable[[], None]] | None = None,
+             ) -> dict[str, Any]:
+    """Save the agent that joined this invite, and tell it so.
+
+    A pairing says which keys the agent may use, so it takes the place of the last one's. A `share` adds its one key
+    to what the agent already has. Either way what was shared with it before stays until it runs out. `grant` leaves
+    the owner's yes for the agent, and gives back what takes it away again."""
+    me, did = _owner(root), record["agentDid"]
     # Known here before the relay links it: its first request can arrive the moment it does, and a request from an
     # agent this PassBook does not know ends that agent's link (`_end_unknown`).
     with _changing(root) as state:
-        before = state["agents"].get(agent["did"])
-        state["agents"][agent["did"]] = agent
-        state["ending"].pop(agent["did"], None)  # ended before and paired again: the new link is not to be closed
+        before = state["agents"].get(did)
+        shares = [held for held in (before or {}).get("shares") or [] if _share_live(held)]
+        agent = {"did": did, "name": record.get("agentName") or "An agent", "seal": record["agentSeal"],
+                 "keys": record.get("keys", "all"), "relay": record["relay"], "pairedAt": _stamp(_now()), "lastUsed": ""}
+        if share:
+            shares = [held for held in shares if held["key"] != share["key"]] + [dict(share)]
+            agent["keys"] = []
+            if before:
+                agent.update({name: before[name] for name in ("name", "keys", "pairedAt", "lastUsed") if name in before})
+        if shares:
+            agent["shares"] = shares
+        state["agents"][did] = agent
+        state["ending"].pop(did, None)  # ended before and paired again: the new link is not to be closed
+    undo: Callable[[], None] | None = None
     try:
+        undo = grant(agent) if grant else None
+        payload = {"kind": "paired", "owner": me["did"], "ownerLabel": record.get("label", "PassBook"),
+                   "scope": agent["keys"], "keys": sorted(_allowed_names(agent, root)), "at": _stamp(_now())}
+        if share:
+            payload["share"] = _public_share(share)
+        box = seal_answer(payload, me=me, to_did=did, to_seal=record["agentSeal"], rid=invite_id)
         status, answer = relay_call(record["relay"], "POST", f"/api/passbook/agent-invites/{invite_id}/answer",
                                     {"answer": box}, me, opener=opener)
         if status != 200 or not answer.get("ok"):
             raise _refused(answer, "PassBook could not finish connecting the agent. Try again.")
-    except AgentError:
+    except Exception:
+        if undo:
+            undo()
         with _changing(root) as state:
-            state["agents"].pop(agent["did"], None)
+            state["agents"].pop(did, None)
             if before:
-                state["agents"][agent["did"]] = before
+                state["agents"][did] = before
         raise
     _drop_invite(invite_id, root)
     _LOOK_NOW.set()
-    return {"ok": True, "agent": _public_agent(agent)}
+    return agent
+
+
+# ── sharing one key ────────────────────────────────────────────────────────
+#
+# Liam, 2026-12-25: "I can find the key, and there can be a share button on that, and then I can set the duration ...
+# And then all I do is use my fingerprint ... to get the copy link, and then I send it to the agent."
+#
+# What a share is good for is kept in this process and nowhere else. passbook-agents.json can be written by anything
+# running as the owner, so a yes read from there would be a yes anybody could write. A restart forgets the shares
+# nobody has used yet, and the owner shares again.
+
+_SHARES: dict[str, dict[str, Any]] = {}
+_SHARES_LOCK = threading.RLock()
+
+
+def _share_of(invite_id: str) -> dict[str, Any] | None:
+    with _SHARES_LOCK:
+        return _SHARES.get(str(invite_id))
+
+
+def _share_live(share: Mapping[str, Any]) -> bool:
+    until = float(share.get("until") or 0)
+    return not share.get("usedAt") and (not until or until > time.time())
+
+
+def _public_share(share: Mapping[str, Any]) -> dict[str, Any]:
+    until = float(share.get("until") or 0)
+    return {"key": share["key"], "once": bool(share.get("once")), "live": _share_live(share),
+            "until": _stamp(datetime.fromtimestamp(int(until), timezone.utc)) if until else ""}
+
+
+def _allowed_names(agent: Mapping[str, Any], root: Path | None) -> set[str]:
+    """Every key this agent may ask for: what it was paired with, and what is shared with it now."""
+    return set(_scope_names(agent.get("keys", "all"), root)) | {
+        share["key"] for share in agent.get("shares") or [] if _share_live(share)}
+
+
+def share_message(code: str, owner_label: str, key: str, how_long: str, connector: str) -> str:
+    """What its owner pastes into the agent's chat to share one key."""
+    return (
+        f"I'm sharing {key} with you from PassBook on {owner_label}, {how_long}.\n"
+        "You can make API calls with it. You never see the key itself.\n\n"
+        "Do the first of these you can:\n"
+        "1. If you have the PassBook plugin or connector, call its pair tool with this code.\n"
+        "2. If you can run commands, run:\n"
+        f"   uvx --from git+https://github.com/LiamVisionary/passbook passbook agent pair {code}\n"
+        "3. Otherwise, ask me to add this connector in this app's settings (Connectors, Add custom connector): "
+        f"{connector}\n   Then use step 1.\n\n"
+        f"Code: {code}\n"
+        "It works once, for 15 minutes. I have already approved it, so there is no number to tap: once you are "
+        f"connected, use {{{{{key}}}}} in a request and carry on."
+    )
+
+
+def share(key: str, *, seconds: int, once: bool, workspace: str, grant: Callable[..., Callable[[], None]],
+          relay: str = "", root: Path | None = None, opener=None) -> dict[str, Any]:
+    """Make the message that shares `key`. Only PassBook's service calls this, once the owner has proved it is them
+    (passbook_broker `_agent_share`). `grant(agent, share)` leaves their yes for the agent that joins."""
+    import passbook_access as access
+    invite_id, code, record = _open_invite(relay, root, opener)
+    how_long = "for one request" if once else access.describe_grant(seconds).replace("you end it", "I end it")
+    with _SHARES_LOCK:
+        old = time.time() - 3600
+        for stale in [name for name, held in _SHARES.items() if held["expires"] < old]:
+            _SHARES.pop(stale)
+        _SHARES[invite_id] = {"record": {**record, "share": True}, "key": key, "seconds": int(seconds), "once": once,
+                              "workspace": workspace, "grant": grant, "status": "waiting", "agentName": "", "error": "",
+                              "expires": record["expires"], "expiresAt": record["expiresAt"]}
+    _LOOK_NOW.set()
+    connector = connector_url(record["relay"])
+    return {"ok": True, "inviteId": invite_id, "code": code, "expiresAt": record["expiresAt"], "key": key,
+            "howLong": how_long, "message": share_message(code, record["label"], key, how_long, connector)}
+
+
+def share_status(invite_id: str) -> dict[str, Any]:
+    """Whether an agent has used a share's message yet: waiting, connected, declined, expired, or ended."""
+    held = _share_of(invite_id)
+    if not held:
+        return {"ok": True, "status": "ended"}
+    return {"ok": True, "status": held["status"], "key": held["key"], "agentName": held["agentName"],
+            "expiresAt": held["expiresAt"], **({"error": held["error"]} if held["error"] else {})}
+
+
+def share_cancel(invite_id: str, *, root: Path | None = None, opener=None) -> dict[str, Any]:
+    """Take a share back before an agent used it."""
+    held = _share_of(invite_id)
+    if not held:
+        return {"ok": True, "status": "ended"}
+    with _SHARES_LOCK:
+        if held["status"] != "waiting":
+            return share_status(invite_id)
+        held["status"] = "cancelled"
+    decline(invite_id, root=root, opener=opener)
+    return share_status(invite_id)
+
+
+def _advance_shares(root: Path | None = None, opener=None) -> bool:
+    """Move every share that is out as far as it goes, and connect the agent that joined. Whether any still waits."""
+    with _SHARES_LOCK:
+        waiting = [(name, held) for name, held in _SHARES.items() if held["status"] == "waiting"]
+    for invite_id, held in waiting:
+        try:
+            if held["expires"] < time.time():
+                raise AgentError("", "expired")
+            seen = invite_status(invite_id, root=root, opener=opener)
+            held["agentName"] = seen.get("agentName") or held["agentName"]
+            if seen["status"] in ("expired", "declined"):
+                held["error"] = str(seen.get("error") or "")
+                raise AgentError("", seen["status"])
+            if seen["status"] == "answered":
+                # The relay passed the yes on and its reply to that was lost, so the agent was not kept here.
+                held["error"] = "The connection was cut while the agent was joining. Share the key again."
+                raise AgentError("", "declined")
+            if seen["status"] == "matching":
+                _accept_share(invite_id, held, root, opener)
+        except AgentError as error:
+            if error.code in ("expired", "declined"):
+                with _SHARES_LOCK:
+                    if held["status"] == "waiting":
+                        held["status"] = error.code
+                _drop_invite(invite_id, root)
+            # anything else is the relay being away for a moment: the next round asks again
+        except Exception as error:  # noqa: BLE001 - one share that cannot be finished must not hold up the others
+            _log(root, "a shared key", "an agent could not be connected: " + _where(error), every=60)
+    return shares_waiting() > 0
+
+
+def shares_waiting() -> int:
+    """How many messages are out that no agent has used yet."""
+    with _SHARES_LOCK:
+        return sum(held["status"] in ("waiting", "connecting") for held in _SHARES.values())
+
+
+def _accept_share(invite_id: str, held: dict[str, Any], root: Path | None, opener) -> None:
+    now = time.time()
+    seconds = SHARE_ONCE_SECONDS if held["once"] else held["seconds"]
+    share_ = {"id": invite_id, "key": held["key"], "workspace": held["workspace"], "once": held["once"],
+              "until": now + seconds if seconds else 0}
+    with _SHARES_LOCK:
+        if held["status"] != "waiting":
+            return  # taken back while the agent was joining
+        held["status"] = "connecting"
+    try:
+        agent = _connect(invite_id, _invite_record(invite_id, root), root, opener, share=share_,
+                         grant=lambda agent: held["grant"](agent, share_))
+    except Exception:
+        with _SHARES_LOCK:
+            held["status"] = "waiting"
+        raise
+    held.update(status="connected", agentName=agent["name"])
+
+
+def _use_up(state: dict[str, Any], did: str, keys: Iterable[str]) -> None:
+    """A request with these keys is going out: a single-use share of one of them is spent, whatever comes back."""
+    for held in (state["agents"].get(did) or {}).get("shares") or []:
+        if held.get("once") and held["key"] in keys and not held.get("usedAt"):
+            held["usedAt"] = time.time()
+
+
+def _forget_run_out(root: Path | None, opener=None) -> None:
+    """End agents that only ever had shares, a day after the last of them ran out."""
+    old = time.time() - SHARE_KEPT_SECONDS
+    for did, agent in _read_state(root)["agents"].items():
+        shares = agent.get("shares") or []
+        if agent.get("keys") == [] and shares and not any(_share_live(held) for held in shares) and all(
+                float(held.get("usedAt") or held.get("until") or 0) < old for held in shares):
+            end(did, root=root, opener=opener)
 
 
 def _public_agent(agent: Mapping[str, Any]) -> dict[str, Any]:
     keys = agent.get("keys", "all")
     return {"did": agent["did"], "name": agent.get("name", ""), "keys": keys if isinstance(keys, list) else "all",
-            "pairedAt": agent.get("pairedAt", ""), "lastUsed": agent.get("lastUsed", "")}
+            "pairedAt": agent.get("pairedAt", ""), "lastUsed": agent.get("lastUsed", ""),
+            "shares": [_public_share(held) for held in agent.get("shares") or []]}
 
 
 def agents(*, root: Path | None = None) -> list[dict[str, Any]]:
@@ -627,6 +849,12 @@ def end(did: str, *, root: Path | None = None, opener=None) -> dict[str, Any]:
         if agent:
             state["ending"][did] = agent["relay"]
     if agent:
+        # And what its owner had allowed it to do without asking, or pairing it again would bring that back.
+        import passbook_access as access
+        name = paired_name(agent)
+        for held in access.sessions(root=root):
+            if held.get("agent") == name:
+                access.close_session(held["id"], root=root)
         _finish_endings(root, opener=opener)
     return {"ok": True, "ended": bool(agent)}
 
@@ -651,17 +879,21 @@ def _finish_endings(root: Path | None, opener=None) -> None:
 
 def paired_name(agent: Mapping[str, Any]) -> str:
     import passbook_access as access
-    return access.agent_name(PAIRED_PREFIX + str(agent.get("name") or "agent"))
+    return access.paired_agent(agent.get("name"), str(agent["did"]))
 
 
 def _list_answer(agent: Mapping[str, Any], root: Path | None, search: str = "") -> dict[str, Any]:
     import passbook_mcp
     entries = passbook_mcp._tool_list_credentials({"search": search}, {"root": root, "client": paired_name(agent)})
-    allowed = set(_scope_names(agent.get("keys", "all"), root))
+    allowed = _allowed_names(agent, root)
     keep = []
     for entry in entries.get("credentials") or []:
         if entry.get("name") in allowed:
             keep.append({name: entry[name] for name in ("name", "note", "group", "service") if entry.get(name)})
+    # A shared key can be in another workspace than the one this service lists.
+    listed = {row["name"] for row in keep}
+    keep += [{"name": name} for name in sorted({held["key"] for held in agent.get("shares") or [] if _share_live(held)})
+             if name not in listed and search.lower() in name.lower()]
     # Said here, by the PassBook that will do it, and not in the agent's own instructions: an agent that wrote this
     # header to a PassBook from before it could sign would have the secret itself sent in it.
     import passbook_aws
@@ -689,12 +921,17 @@ def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path
             return {"ok": False, "error": passbook_aws.HOW}
         return {"ok": False, "error": "Name the key to use as {{KEY_NAME}} in an authentication header, "
                                       "for example Authorization: Bearer {{OPENAI_API_KEY}}."}
-    allowed = set(_scope_names(agent.get("keys", "all"), root))
+    allowed = _allowed_names(agent, root)
     outside = [key for key in keys if key not in allowed]
+    over = sorted({held["key"] for held in agent.get("shares") or [] if held["key"] in outside})
+    if over:
+        return {"ok": False, "code": "share-over",
+                "error": ", ".join(over) + " was shared with this agent, and that has been used or has run out. Ask its "
+                         "owner to share it again: the Share button on the key, in PassBook."}
     if outside:
         return {"ok": False, "code": "not-shared",
                 "error": "This agent was not given " + ", ".join(outside) + ". Its owner can pair it again with "
-                         "that key, from Give an agent access in PassBook."}
+                         "that key, from Give an agent access in PassBook, or share just that key with it."}
     operation: dict[str, Any] = {
         "keys": keys,
         "operation": f"{method} {urllib.parse.urlsplit(url).hostname or ''}{urllib.parse.urlsplit(url).path}"[:100],
@@ -706,6 +943,11 @@ def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path
     }
     if "body" in request and request["body"] is not None:
         operation["parameters"]["body"] = request["body"]
+    shared = [held for held in agent.get("shares") or [] if held["key"] in keys and _share_live(held)]
+    if shared:
+        # The key its owner pressed Share on, and not one of the same name in another workspace.
+        operation["workspace"] = shared[0]["workspace"]
+    _HERE.keys = keys
     run = use or _authorize_here
     answer = run(operation, OWNER_WAIT, vouched=paired_name(agent), root=root)
     return _trim(answer)
@@ -791,6 +1033,7 @@ def _now_doing(what: str, root: Path | None) -> None:
         with _changing(root) as state:
             if "|".join(key) in state["open"]:
                 state["open"]["|".join(key)]["sent"] = True
+            _use_up(state, key[0], getattr(_HERE, "keys", ()))
 
 
 def _keep_answer(key: tuple[str, str], answer: Mapping[str, Any], room: int, size: int) -> None:
@@ -984,7 +1227,7 @@ def _answer_one(agent: Mapping[str, Any], rid: str, box: str, me: Mapping[str, A
         if key in _WORKING:
             return  # offered again while its card is still up, or its answer is still on its way
         _WORKING[key] = "working"
-    _HERE.request, _HERE.sent, _HERE.room = key, False, AGENT_ROOM
+    _HERE.request, _HERE.sent, _HERE.room, _HERE.keys = key, False, AGENT_ROOM, ()
     try:
         with passbook_broker.active_call():
             result = _kept_answer(key)
@@ -1098,9 +1341,12 @@ def serve(stop: threading.Event | None = None, *, root: Path | None = None) -> N
                 busy_until = time.time() + 300
             # With no agent paired this only reads a local file: nothing is asked of the relay.
             delay = 2.0 if time.time() < busy_until else 6.0
+            _forget_run_out(root)
         except Exception as error:  # noqa: BLE001 - tried again later
             _log(root, "PassBook", "requests could not be collected: " + _where(error), every=900)
             delay = 6.0
+        if _advance_shares(root):
+            delay = 1.0  # a message was just copied, and its agent joins in seconds
         if _LOOK_NOW.wait(delay):
             _LOOK_NOW.clear()
             busy_until = time.time() + 300

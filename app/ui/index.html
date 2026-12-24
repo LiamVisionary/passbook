@@ -548,22 +548,28 @@
      that says which of a few hundred is the one you opened. */
   .disclose svg { transition: transform .18s cubic-bezier(.2,.8,.3,1); }
   .keyrow.open .disclose svg { transform: rotate(90deg); }
-  /* Two columns: the labels, then a column exactly as wide as the widest
-     control in it. Laying these out as flex rows with the control pushed right
-     put a hand's width of nothing between a label and the thing it labels, and
-     made it worse on a wider window. `display: contents` on the row lets both
-     of its children join the grid, so every control starts at the same x. */
-  .keydetail {
-    margin: 9px 0 0; padding: 6px 0 0;
-    display: grid; grid-template-columns: 150px minmax(0, max-content);
-    gap: 5px 14px; align-items: center; justify-content: start; justify-items: start;
-    border-top: 1px solid var(--line);
-  }
-  .drow { display: contents; }
-  .dfull { grid-column: 1 / -1; }
-  .usedline { margin: 2px 0 6px; font-size: 12px; color: var(--ink3); }
-  .dlabel { font-size: 12.5px; color: var(--ink2); min-height: 28px; display: flex;
-            align-items: center; }
+  /* A key's settings: two cards, each a stack of fields with the name over its control, so nothing has to be
+     lined up across a wide window and nothing runs into its neighbour in a narrow one. The names start with `ks`
+     and belong to this area alone. It used to share `.drow` with the lists of what to give a device, and when that
+     list got a style of its own it landed here too and laid these fields over one another (Liam, 2026-12-25). */
+  .keydetail { margin: 10px 0 0; display: grid; gap: 12px; cursor: default; }
+  .kscards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; align-items: start; }
+  .kscard { background: var(--card); border: 1px solid var(--line2); border-radius: 12px; padding: 14px 16px 16px;
+    display: grid; gap: 16px; min-width: 0; }
+  .kscard > h4 { margin: 0; font-size: 13px; font-weight: 650; color: var(--ink1); }
+  .ksfield { display: grid; gap: 6px; min-width: 0; }
+  .kslabel { font-size: 12px; font-weight: 600; color: var(--ink2); }
+  .kshint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink3); overflow-wrap: anywhere; }
+  .kshint strong { color: var(--ink1); font-weight: 600; }
+  .keydetail .seg { display: flex; width: 100%; }
+  .keydetail .seg button { flex: 1 1 0; min-width: 0; min-height: 30px; padding: 3px 6px; cursor: pointer; }
+  .keydetail .seg button:focus-visible, .keydetail select.scope:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .keydetail select.scope { width: 100%; max-width: none; min-height: 34px; font-size: 12.5px; padding: 4px 10px; border-radius: 8px; }
+  .keydetail .scope.locked { justify-self: start; }
+  .ksfield .addrow { margin: 0; padding: 0; border: 0; }
+  .ksbuttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ksfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .ksfoot .kshint { flex: 1 1 200px; }
   /* Names to choose from, as things you press rather than a column of
      checkboxes — the same shape as the switch above them. */
   .pickrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 0 6px; }
@@ -576,7 +582,6 @@
   .pickchip[aria-pressed="true"] {
     background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
   }
-  .keydetail .addrow { margin: 0 0 6px; }
   .confirmstrip {
     display: flex; align-items: center; gap: 10px; margin-top: 8px;
     padding: 8px 10px; border-radius: 8px; background: var(--warn-soft);
@@ -703,10 +708,6 @@
     color: var(--warn); background: var(--warn-soft);
     border-radius: 5px; padding: 2px 7px;
   }
-  /* Guarded is the good state and must not wear the warning colour `bare`
-     uses — they sit on the same row, and amber beside amber would read as two
-     problems rather than one problem and one protection. */
-  .bare.guarded { color: var(--ink2); background: var(--chip); }
   .masked {
     font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .1em;
     color: var(--ink3); background: var(--chip); border-radius: 5px;
@@ -1499,6 +1500,12 @@
     font-size: 12px; line-height: 1.55; color: var(--ink); max-height: 220px; overflow: auto; white-space: pre-wrap;
     overflow-wrap: anywhere; user-select: text; }
   .agwide { width: 100%; min-height: 44px; border: 0; border-radius: 10px; font: 600 14px inherit; font-family: inherit; cursor: pointer; }
+  .shspans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .shspans button { min-height: 40px; border: 1px solid var(--line2); border-radius: 10px; background: var(--paper);
+    color: var(--ink); font: 500 13px inherit; font-family: inherit; cursor: pointer; }
+  .shspans button[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  .shspans button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .shspans button:disabled { opacity: .55; cursor: default; }
   .agcenter { justify-self: center; min-height: 32px; }
   .agback { justify-self: start; background: none; border: 0; padding: 0; min-height: 32px; cursor: pointer;
     color: var(--accent); font: 600 12.5px inherit; font-family: inherit; }
@@ -1798,6 +1805,7 @@
 <script src="/rules.js"></script>
 <script src="/adddevice.js"></script>
 <script src="/addagent.js"></script>
+<script src="/sharekey.js"></script>
 <script src="/plan.js"></script>
 <script src="/request.js"></script>
 <script>
@@ -1812,7 +1820,7 @@
   const drop = document.getElementById("drop");
   const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
   // What a request says, shared with the notch (request.js). Up here because the notification is drawn from early on.
-  const { askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
+  const { appName, askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
           wideRequest, allowProof: proofFor, answerWords, settledAlong, NEEDS_PASSWORD } = window.createPassbookRequest({
     esc, settings: () => ({ choices: state?.access?.grant_choices, lateSeconds: lateSeconds(), wide: state?.access?.wide_request }) });
 
@@ -1910,6 +1918,7 @@ Use the copy button to put it on the clipboard."
     doc: '<rect x="4.5" y="3.5" width="15" height="17" rx="2.2"/><path d="M8 8.5h8M8 12h8M8 15.5h5"/>',
     eye: '<path d="M2.6 12S6.2 5.9 12 5.9 21.4 12 21.4 12 17.8 18.1 12 18.1 2.6 12 2.6 12Z"/><circle cx="12" cy="12" r="2.9"/>',
     eyeOff: '<path d="M4 4 20 20"/><path d="M9.7 6.3A9.9 9.9 0 0 1 12 5.9c5.8 0 9.4 6.1 9.4 6.1a17.6 17.6 0 0 1-3.3 4"/><path d="M6.4 8.1A17.4 17.4 0 0 0 2.6 12s3.6 6.1 9.4 6.1a9.7 9.7 0 0 0 3.2-.5"/><path d="M9.9 9.9a2.9 2.9 0 0 0 4.1 4.1"/>',
+    share: '<path d="M12 14.5V4"/><path d="M8 7.6 12 3.6l4 4"/><path d="M8 11H6.6A1.6 1.6 0 0 0 5 12.6v6.2a1.6 1.6 0 0 0 1.6 1.6h10.8a1.6 1.6 0 0 0 1.6-1.6v-6.2a1.6 1.6 0 0 0-1.6-1.6H16"/>',
     copy: '<rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M15 6.7V5.6A1.6 1.6 0 0 0 13.4 4H5.6A1.6 1.6 0 0 0 4 5.6v7.8A1.6 1.6 0 0 0 5.6 15h1.1"/>',
     history: '<path d="M3.6 12a8.4 8.4 0 1 0 2.7-6.2"/><path d="M3.2 4.2v4.2h4.2"/><path d="M12 7.8V12l3 1.8"/>',
     trash: '<path d="M4.5 7h15"/><path d="M9.6 7V5.3a1.3 1.3 0 0 1 1.3-1.3h2.2a1.3 1.3 0 0 1 1.3 1.3V7"/><path d="M6.7 7l.8 12a1.6 1.6 0 0 0 1.6 1.5h5.8a1.6 1.6 0 0 0 1.6-1.5l.8-12"/><path d="M10.4 11v6M13.6 11v6"/>',
@@ -2438,7 +2447,7 @@ Use the copy button to put it on the clipboard."
   function waitingBlocked() {
     const el = document.activeElement;
     return Boolean(focusReq.id || settling || busy || !gate.hidden
-      || (!ask.hidden && !addAgent.settled())
+      || (!ask.hidden && !addAgent.settled() && !shareKey.settled())
       || (typing(el) && !el.classList.contains("search"))
       || main.querySelector(".addrow, .valedit"));
   }
@@ -2511,7 +2520,7 @@ Use the copy button to put it on the clipboard."
     const sending = shown.kind === "send"
       ? `wants to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
       : shown.command
-      ? `wants to use ${keys.length === 1 ? "this guarded key" : `these ${keys.length} guarded keys`} in a command they are not set for: ${shown.command}`
+      ? `wants to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} in a command you have not allowed before: ${shown.command}`
       : "";
     const doing = sending || ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`);
@@ -2772,7 +2781,6 @@ Use the copy button to put it on the clipboard."
     ["apart", "Not on every device", (k) => lackingDevices(k).length > 0],
     ["open", "Needs encryption", (k, readable) => readable.has(k) && !readable.settings.has(k)],
     ["settings", "Readable by rule", (k, readable) => readable.settings.has(k)],
-    ["guarded", "Guarded", (k) => isGuarded(k)],
     ["rejected", "Refused by its service", (k, readable, refused) => refused.has(k)],
     ["unused", "Never used", (k) => !((state?.usage || {})[k]?.last)],
   ];
@@ -2931,7 +2939,7 @@ Use the copy button to put it on the clipboard."
       ${rows.slice().reverse().map((r) => `
         <div class="ev">
           <span class="when">${esc(ago(r.at))}</span>
-          <span class="who">${esc(r.app || "unknown")}${r.reason ? ` — ${esc(r.reason)}` : ""}</span>
+          <span class="who">${esc(appName(r.app) || "unknown")}${r.reason ? ` — ${esc(r.reason)}` : ""}</span>
           <span class="op">${esc(r.op)}${r.granted === false ? " · denied" : ""}</span>
         </div>
         <div class="proof">${esc(r.proof || "")}</div>`).join("")}
@@ -3150,26 +3158,20 @@ Use the copy button to put it on the clipboard."
   // Mirrors the HivemindOS agent-env card: name and actions on one line, the
   // value on its own line underneath — masked until revealed, editable in
   // place, saved on blur.
-  /** Is this key one the machine never prints?
+  /** The sites and commands this key is kept to (`passbook guard`), in words, or "".
    *
-   *  A guarded key has no eye icon, and the missing icon has to explain itself
-   *  — an affordance that silently disappears reads as a bug, and somebody
-   *  chasing a bug goes looking for the store file, which is the one outcome
-   *  this whole feature exists to prevent.
+   *  A limit is on where agents and programs may take a key. It says nothing about its owner, who sees and copies
+   *  this key like any other, with Touch ID. It used to be a "guarded" badge that also took the eye and the copy
+   *  button away (Liam, 2026-12-25: "what does guarded key even mean? ... just keep keys locked with Touch ID").
    */
-  function isGuarded(k) {
-    return !!(state?.access?.guarded && state.access.guarded[k]);
-  }
-
-  function guardedWhy(k) {
+  const isLimited = (k) => !!state?.access?.guarded?.[k];
+  function limitOf(k) {
     const rule = state?.access?.guarded?.[k];
     if (!rule) return "";
-    const into = (rule.commands || []).join(", ");
-    const to = (rule.destinations || []).join(", ");
-    return "Guarded: used, never shown."
-      + (into ? ` May be injected into: ${into}.` : "")
-      + (to ? ` May be sent to: ${to}.` : "")
-      + " Run what needs it with passbook run.";
+    const names = (list) => list.map((name) => `<strong>${esc(name)}</strong>`).join(", ");
+    const to = rule.destinations || [], into = rule.commands || [];
+    return [to.length ? `Only sent to ${names(to)}.` : "", into.length ? `Only used in the command ${names(into)}, or one you allow.` : "",
+            "Agents never see it. You can, with Touch ID."].filter(Boolean).join(" ");
   }
 
   /** Keys sitting in the clear, as a set the rows can ask cheaply.
@@ -3230,12 +3232,8 @@ Use the copy button to put it on the clipboard."
           ${bare ? readable.settings.has(k)
             ? `<span class="tag" title="An exception keeps this setting readable on disk, even when locked. Review it in Vault.">Readable by rule</span>`
             : `<span class="bare" title="Unencrypted on disk without a matching exception. Review it in Vault.">${icon("unlock", "tinyicon")} unencrypted</span>` : ""}
-          ${isGuarded(k) ? `<span class="bare guarded" title="${esc(guardedWhy(k))}">${icon("lock", "tinyicon")} guarded</span>` : ""}
           ${refusedWhy(k) ? `<span class="bare refused" title="${esc(refusedWhy(k))}">${icon("alert", "tinyicon")} refused</span>` : ""}</span>
-        ${isGuarded(k)
-          ? `<button class="iconbtn" disabled title="${esc(guardedWhy(k))}"
-               aria-label="Guarded: never shown">${icon("lock")}</button>`
-          : revealing[k]
+        ${revealing[k]
           ? `<button class="iconbtn working" disabled aria-busy="true"
                title="Reading ${esc(k)}…" aria-label="Reading ${esc(k)}">
                <span class="spinner"></span></button>`
@@ -3243,9 +3241,12 @@ Use the copy button to put it on the clipboard."
           title="${shown ? "Hide value" : "Reveal value"}"
           aria-label="${shown ? "Hide value" : "Reveal value"}">${icon(shown ? "eyeOff" : "eye")}</button>`}
         <button class="iconbtn ${copied[k] ? "done" : ""}" data-copy="${esc(k)}"
-          ${isGuarded(k) || copyingKey ? "disabled" : ""}
-          title="${isGuarded(k) ? "Guarded keys cannot be copied" : copied[k] ? "Copied" : biometry.available ? "Copy with " + esc(biometry.label) : "Copy value"}"
+          ${copyingKey ? "disabled" : ""}
+          title="${copied[k] ? "Copied" : biometry.available ? "Copy with " + esc(biometry.label) : "Copy value"}"
           aria-label="${copied[k] ? "Copied" : "Copy value"}">${icon(copied[k] ? "check" : "copy")}</button>
+        <button class="iconbtn ${shareKey.waiting(k) ? "on" : ""}" data-sharekey="${esc(k)}"
+          title="${shareKey.waiting(k) ? "Shared: waiting for the agent" : "Share with an agent"}"
+          aria-label="Share ${esc(k)} with an agent">${icon("share")}</button>
         <button class="iconbtn ${saved ? "done" : edit ? "on" : ""}" data-edit="${esc(k)}"
           title="${saved ? "Saved" : edit ? "Keep the current value" : "Change value"}"
           aria-label="${saved ? "Saved" : edit ? `Keep the current value of ${esc(k)}` : `Change the value of ${esc(k)}`}"
@@ -3320,14 +3321,17 @@ Use the copy button to put it on the clipboard."
       `<button data-${attr}="${id}" data-key="${esc(k)}" aria-pressed="${chosen === id}"
         ${busy ? "disabled" : ""}>${esc(label)}</button>`).join("")}</div>`;
 
-    const chips = (attr, all, chosen, empty) => `<div class="dfull pickrow">
+    const chips = (attr, all, chosen, empty) => `<div class="pickrow">
       ${all.length ? all.map((name) => `
         <button class="pickchip" data-${attr}="${esc(name)}" data-key="${esc(k)}"
           aria-pressed="${chosen.includes(name)}" ${busy ? "disabled" : ""}
-          >${esc(name)}</button>`).join("")
-        : `<span class="sub">${esc(empty)}</span>`}
-      ${chosen.length ? "" : `<span class="sub">Pick at least one — nothing changes until you do.</span>`}
+          >${esc(appName(name))}</button>`).join("")
+        : `<span class="kshint">${esc(empty)}</span>`}
+      ${chosen.length || !all.length ? "" : `<span class="kshint">Pick at least one. Nothing changes until you do.</span>`}
     </div>`;
+
+    const field = (label, inner) => `<div class="ksfield"><span class="kslabel">${label}</span>${inner}</div>`;
+    const limit = limitOf(k);
 
     const known = cat.agents || [];
     const seenProjects = [...new Set([...(cat.projects_seen || []),
@@ -3335,44 +3339,31 @@ Use the copy button to put it on the clipboard."
                                       ...projDraft.projects])].sort();
 
     return `<div class="keydetail">
-      ${used ? `<p class="usedline dfull">${esc(used)}</p>` : ""}
-
-      <div class="drow"><span class="dlabel">When something asks</span>
-        ${seg("mode", mode, [["always", MODE.always[0]], ["ask", MODE.ask[0]],
-                             ["never", MODE.never[0]]])}</div>
-
-      <div class="drow"><span class="dlabel">Shared with</span>${scopePicker(k)}</div>
-
-      <div class="drow"><span class="dlabel">Apps</span>
-        ${seg("audmode", audDraft.mode, [["all", "Every app"], ["include", "Only chosen"],
-                                         ["exclude", "All except"]])}</div>
-      ${audDraft.mode === "all" ? ""
-        : chips("audagent", known, audDraft.agents,
-                "No app has asked for a credential yet, so there is nobody to choose.")}
-
-      <div class="drow"><span class="dlabel">Projects</span>
-        ${seg("projmode", projDraft.mode, [["all", "Every project"], ["include", "Only these"],
-                                           ["exclude", "All except"]])}</div>
-      ${projDraft.mode === "all" ? "" : `
-        ${chips("projname", seenProjects, projDraft.projects, "")}
-        <div class="dfull addrow two">
-          <input id="proj-new" placeholder="Another project name" spellcheck="false"
-            value="${esc(projectTyped)}" />
-          <button class="act" data-projadd data-key="${esc(k)}">${icon("plus")} Add</button>
-        </div>`}
-
-      <div class="drow"><span class="dlabel">On your devices</span>
-        <span class="sub">${esc(whereLine(k))}</span></div>
-
-      ${accountRows(k)}
-
-      <div class="drow"><span class="dlabel">Replace it</span>
-        <button class="act" data-rotate-open="${esc(k)}">${rotateView.key === k ? "Close" : "Rotate…"}</button></div>
-      ${rotateView.key === k ? `<div class="dfull">${rotatePanel(k)}</div>` : ""}
-
-      <div class="drow"><span class="dlabel">History</span>
-        <button class="act" data-hist="${esc(k)}">${history[k] ? "Hide" : "Who has used this"}</button></div>
-      ${history[k] ? `<div class="dfull">${historyBlock(k)}</div>` : ""}
+      <div class="kscards">
+        <section class="kscard"><h4>Who can use it</h4>
+          ${field("When something asks", seg("mode", mode, [["always", MODE.always[0]], ["ask", MODE.ask[0]], ["never", MODE.never[0]]])
+            + `<p class="kshint">${esc((MODE[mode] || MODE.always)[1])}</p>`)}
+          ${field("Apps", seg("audmode", audDraft.mode, [["all", "Every app"], ["include", "Only chosen"], ["exclude", "All except"]])
+            + (audDraft.mode === "all" ? "" : chips("audagent", known, audDraft.agents,
+                "No app has asked for a credential yet, so there is nobody to choose.")))}
+          ${field("Projects", seg("projmode", projDraft.mode, [["all", "Every project"], ["include", "Only these"], ["exclude", "All except"]])
+            + (projDraft.mode === "all" ? "" : `${chips("projname", seenProjects, projDraft.projects, "")}
+              <div class="addrow two">
+                <input id="proj-new" placeholder="Another project name" spellcheck="false" value="${esc(projectTyped)}" />
+                <button class="act" data-projadd data-key="${esc(k)}">${icon("plus")} Add</button>
+              </div>`))}
+        </section>
+        <section class="kscard"><h4>About this key</h4>
+          ${field("Available on", `${scopePicker(k)}<p class="kshint">${esc(whereLine(k))}</p>`)}
+          ${limit ? field("Where it may go", `<p class="kshint">${limit}</p>`) : ""}
+          ${accountRows(k)}
+        </section>
+      </div>
+      <div class="ksfoot"><p class="kshint">${esc(used)}</p>
+        <button class="act" data-hist="${esc(k)}" aria-expanded="${!!history[k]}">${history[k] ? "Hide history" : "Who has used this"}</button>
+        <button class="act" data-rotate-open="${esc(k)}" aria-expanded="${rotateView.key === k}">${rotateView.key === k ? "Hide the steps" : "Replace with a new key\u2026"}</button></div>
+      ${rotateView.key === k ? rotatePanel(k) : ""}
+      ${history[k] ? historyBlock(k) : ""}
     </div>`;
   }
 
@@ -3412,27 +3403,26 @@ Use the copy button to put it on the clipboard."
     const entry = acc.entries?.[k], askable = (acc.askable || []).includes(k), v = accountEdit;
     const busy = v.key === k && !!v.busy;
     const ask = askable ? `<button class="act" data-account-lookup="${esc(k)}" ${busy ? "disabled" : ""}>${v.key === k && v.busy === "lookup" ? "Asking…" : "Ask the provider"}</button>` : "";
-    const said = v.key === k && (v.error || v.said) ? `<p class="note flat dfull">${esc(v.error || v.said)}</p>` : "";
+    const said = v.key === k && (v.error || v.said) ? `<p class="kshint" role="status">${esc(v.error || v.said)}</p>` : "";
     if (v.key !== k || !v.draft) {
-      return `<div class="drow"><span class="dlabel">Account</span>
-        <div><span class="sub">${entry ? `${esc(entry.line)} <small>(${esc(entry.said)})</small>` : "Not recorded: which account is this key made in?"}</span>
-        <span class="chips inline">${ask}<button class="act" data-account-edit="${esc(k)}">${entry ? "Change" : "Add"}</button></span></div></div>${said}`;
+      return `<div class="ksfield"><span class="kslabel">Account it belongs to</span>
+        <p class="kshint">${entry ? `<strong>${esc(entry.line)}</strong> (${esc(entry.said)})` : "Not recorded yet."}</p>
+        <div class="ksbuttons">${ask}<button class="act" data-account-edit="${esc(k)}">${entry ? "Change" : "Add"}</button></div>${said}</div>`;
     }
     const d = v.draft, vias = Object.entries(acc.via || {});
-    return `<div class="drow"><span class="dlabel">Account</span><span class="sub">The provider account this key was made in. Kept on this device only.</span></div>
-      <div class="dfull addrow two">
-        <input id="acct-email" data-account-field="email" placeholder="Email it signs in with" spellcheck="false" autocomplete="off" value="${esc(d.email)}" />
-        <select id="acct-via" data-account-field="via"><option value="">Signs in with…</option>${vias.map(([id, label]) =>
+    return `<div class="ksfield"><span class="kslabel">Account it belongs to</span>
+      <p class="kshint">The provider account this key was made in. Kept on this device only.</p>
+      <div class="addrow one">
+        <input id="acct-email" data-account-field="email" aria-label="Email" placeholder="Email it signs in with" spellcheck="false" autocomplete="off" value="${esc(d.email)}" />
+        <select id="acct-via" data-account-field="via" aria-label="How it signs in"><option value="">Signs in with\u2026</option>${vias.map(([id, label]) =>
           `<option value="${esc(id)}" ${d.via === id ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
+        <input id="acct-name" data-account-field="account" aria-label="Account or team name" placeholder="Account or team name (optional)" spellcheck="false" autocomplete="off" value="${esc(d.account)}" />
+        <input id="acct-note" data-account-field="note" aria-label="Note for agents" placeholder="Note for agents: what it is for (optional)" spellcheck="false" autocomplete="off" value="${esc(d.note)}" />
       </div>
-      <div class="dfull addrow two" style="grid-template-columns: minmax(0,1fr) minmax(0,1fr)">
-        <input id="acct-name" data-account-field="account" placeholder="Account or team name (optional)" spellcheck="false" autocomplete="off" value="${esc(d.account)}" />
-        <input id="acct-note" data-account-field="note" placeholder="Note for agents: what it is for, when not to use it (optional)" spellcheck="false" autocomplete="off" value="${esc(d.note)}" />
-      </div>
-      <div class="dfull chips inline">
-        <button class="act" data-account-save="${esc(k)}" ${busy ? "disabled" : ""}>${v.busy === "save" ? "Saving…" : "Save"}</button>
+      <div class="ksbuttons">
+        <button class="act primary" data-account-save="${esc(k)}" ${busy ? "disabled" : ""}>${v.busy === "save" ? "Saving\u2026" : "Save"}</button>
         <button class="act" data-account-cancel ${busy ? "disabled" : ""}>Cancel</button>${ask}
-      </div>${said}`;
+      </div>${said}</div>`;
   }
 
   async function accountStep(k, command, args, busyAs) {
@@ -3653,7 +3643,7 @@ Use the copy button to put it on the clipboard."
   /** Put a key's value on the clipboard, from its button or from the keyboard. */
   let copyingKey = "";
   async function copyValue(k) {
-    if (copyingKey || appLocked || !gate.hidden || isGuarded(k)) return;
+    if (copyingKey || appLocked || !gate.hidden) return;
     copyingKey = k;
     try {
       await invoke("copy_key", { name: k, workspace: vault?.workspace || "", profile: vault?.signed_in_profile || "" });
@@ -4453,7 +4443,7 @@ Use the copy button to put it on the clipboard."
 
   function readsBlock() {
     const mode = state?.access?.reads || "open";
-    const guarded = Object.keys(state?.access?.guarded || {});
+    const limited = Object.keys(state?.access?.guarded || {});
     const sealed = mode === "sealed";
     return `
       <div class="group">
@@ -4464,12 +4454,10 @@ Use the copy button to put it on the clipboard."
             ? `credentials go only into processes PassBook starts, so an agent can
                use them and cannot read them.`
             : `anything running as you can ask for a value and receive it.`}
-          ${guarded.length
-            ? `<div class="sub">${guarded.length} key${guarded.length === 1 ? " is" : "s are"}
-               guarded and never printed whatever this is set to:
-               ${guarded.map(esc).join(", ")}.</div>`
-            : `<div class="sub">No keys are individually guarded.
-               <code>passbook guard NAME --to host</code> binds one.</div>`}
+          ${limited.length
+            ? `<div class="sub">${limited.length} key${limited.length === 1 ? " is" : "s are"} kept to certain sites or
+               commands, and never handed out whatever this is set to:
+               ${limited.map(esc).join(", ")}.</div>` : ""}
           ${pinnedLine()}
         </div>
         <button class="act" data-reads="${sealed ? "open" : "sealed"}"
@@ -5371,7 +5359,7 @@ Use the copy button to put it on the clipboard."
         ...(r.missingThere.length ? [`lacks ${r.missingThere.length} of this device's`] : []),
         ...(r.missingHere.length ? [`has ${r.missingHere.length} this device lacks`] : []),
         ...(r.heldBack.length ? [`holds ${r.heldBack.length} it cannot hand over yet`] : []),
-        ...((r.guardedThere || []).length ? [`keeps ${r.guardedThere.length} guarded`] : []),
+        ...((r.guardedThere || []).length ? [`keeps ${r.guardedThere.length} to certain sites or commands`] : []),
       ];
       // A device that is not paired both ways receives nothing, so it is not "catching up": nothing is on its way.
       const paired = !!(r.pairing && r.pairing.pairedHere && r.pairing.pairedThere);
@@ -5387,8 +5375,8 @@ Use the copy button to put it on the clipboard."
             ${r.missingHere.length ? `<div class="synclist"><span class="dlabel">Not on this device yet</span><div class="chips inline">${names(r.missingHere)}</div></div>` : ""}
             ${r.heldBack.length ? `<div class="synclist"><span class="dlabel">Held there, not handed over</span><div class="chips inline">${names(r.heldBack)}</div>
               <div class="note flat">${r.restartWouldServe.length ? "It will hand these over once its background collector restarts, which it now does by itself." : "That device keeps these to itself, or cannot open them until someone signs in there."}</div></div>` : ""}
-            ${(r.guardedThere || []).length ? `<div class="synclist"><span class="dlabel">Guarded there</span><div class="chips inline">${names(r.guardedThere)}</div>
-              <div class="note flat">Shared keys keep their guards on paired devices.</div></div>` : ""}` : ""}
+            ${(r.guardedThere || []).length ? `<div class="synclist"><span class="dlabel">Kept to certain sites or commands there</span><div class="chips inline">${names(r.guardedThere)}</div>
+              <div class="note flat">A key keeps its limits on every paired device.</div></div>` : ""}` : ""}
         </div>
         <span class="tag ${tag[0]}">${tag[1]}</span>
         ${detail ? `<button class="act" data-sync-open="${esc(r.host)}">${open ? "Hide" : "Which keys"}</button>` : ""}
@@ -5470,7 +5458,7 @@ Use the copy button to put it on the clipboard."
         detail: "Keys cannot move to or from it until it does.", go: ["machines", "See devices"] });
       for (const r of pairRows().filter((row) => row.pairing?.asksMe && !row.pairing.pairedHere)) {
         items.push({ tone: "warn", glyph: "monitor", title: `${deviceName(r.host)} asks to pair with this device`,
-          detail: "Paired, guarded keys travel between the two sealed, and stay guarded on both.", go: ["machines", "Review"] });
+          detail: "Once paired, keys travel between the two encrypted, and keep the limits you set.", go: ["machines", "Review"] });
       }
       const apart = Object.keys(d.missingOnPaired || d.notEverywhere || {}).length;
       if (apart) items.push({ tone: "plain", glyph: "monitor", title: `${apart} key${apart === 1 ? " is" : "s are"} not on every device`,
@@ -6015,7 +6003,7 @@ Use the copy button to put it on the clipboard."
             const asks = (cat.agent_activity || {})[a] || 0;
             // A name alone cannot be judged: a daemon asking every minute and a
             // one-off from a test read identically without this.
-            return `<span class="chip mono" title="${asks} recorded read${asks === 1 ? "" : "s"}">${esc(a)}
+            return `<span class="chip mono" title="${asks} recorded read${asks === 1 ? "" : "s"}">${esc(appName(a))}
               <span class="asks">${asks}</span></span>`;
           }).join("")}</div>`
           : `<p class="note">None yet. An app appears here the first time it asks —
@@ -6068,7 +6056,7 @@ Use the copy button to put it on the clipboard."
         <div class="matrixwrap">
           <table class="matrix">
             <thead><tr><th>Key</th>${grid.agents.map((a) =>
-              `<th class="mono">${esc(a)}</th>`).join("")}</tr></thead>
+              `<th class="mono">${esc(appName(a))}</th>`).join("")}</tr></thead>
             <tbody>
               ${rows.map((r) => `<tr>
                 <td class="mono kname">${esc(r.key)}
@@ -6509,7 +6497,7 @@ Use the copy button to put it on the clipboard."
             <div class="sub">${{
               off: "The question appears here, on your phone and in HivemindOS. Never in the chat.",
               once: "The chat that asked shows the question: once, an hour or a day is answered there. A week or longer is answered here, with Touch ID.",
-            }[a.chat || "once"]} A guarded key is always answered here.</div></div>
+            }[a.chat || "once"]} A key kept to certain sites or commands is always answered here.</div></div>
           <div class="seg">
             ${[["off", "Never"], ["once", "In the chat"]].map(([id, label]) =>
               `<button data-chat="${id}" aria-pressed="${(a.chat || "once") === id}" ${busy ? "disabled" : ""}>${label}</button>`).join("")}
@@ -6910,7 +6898,7 @@ Use the copy button to put it on the clipboard."
             <span class="statustile ${wrong ? "warn" : "plain"} sm"
               title="${esc(row.op || "")}">${icon(OP_ICON[row.op] || "doc")}</span>
             <div class="grow">
-              <div><strong>${esc(row.app || "unknown")}</strong> ${esc(verb)} ${what}${
+              <div><strong>${esc(appName(row.app) || "unknown")}</strong> ${esc(verb)} ${what}${
                 times > 1 ? ` <span class="sub">\u00d7${times}</span>` : ""}</div>
               ${aside ? `<div class="sub">${esc(aside)}</div>`
                 : total > 1 && total <= 4 ? `<div class="sub mono">${esc(names.join(", "))}</div>` : ""}
@@ -7968,6 +7956,7 @@ Use the copy button to put it on the clipboard."
     if (addDevice.paint()) return;
     if (addPerson.paint()) return;
     if (addAgent.paint()) return;
+    if (shareKey.paint()) return;
     if (plan.paint()) return;
     if (ghShouldShow()) { paintGithub(); return; }
     if (impShouldShow() || impView.done) { paintImport(); return; }
@@ -9566,7 +9555,8 @@ Use the copy button to put it on the clipboard."
       const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
       try {
         revealed[k] = { dpr, ...await invoke("reveal_key",
-          { name: k, px: 12, scale: dpr, ink: inkHex() }) };
+          { name: k, px: 12, scale: dpr, ink: inkHex(), prove: isLimited(k),
+            workspace: vault?.workspace || "", profile: vault?.signed_in_profile || "" }) };
         notice = ""; holdFor(k);
       } catch (e) { notice = String(e); }
       finally { delete revealing[k]; }
@@ -9587,6 +9577,7 @@ Use the copy button to put it on the clipboard."
       catch (e) { notice = String(e); }
       paint();
     });
+    main.querySelectorAll("[data-sharekey]").forEach((b) => b.onclick = () => shareKey.start(b.dataset.sharekey));
     main.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => copyValue(b.dataset.copy));
     main.querySelectorAll("[data-remove]").forEach((b) => b.onclick = () => {
       confirming = b.dataset.remove; paint();
@@ -9772,6 +9763,14 @@ Use the copy button to put it on the clipboard."
   const addAgent = window.createPassbookAddAgent({ invoke, container: ask, esc, icon, repaint: paint,
     touchId: () => (biometry.available ? biometry.label || "Touch ID" : ""),
     onPaired: () => addAgent.reloadList() });
+  // Sharing one key with an agent, from the key's own row.
+  const shareKey = window.createPassbookShareKey({ invoke, container: ask, esc, icon, repaint: paint,
+    touchId: () => (biometry.available ? biometry.label || "Touch ID" : ""),
+    announce: (body) => {
+      sayWell(body);
+      if (canNotify && !document.hasFocus()) try { window.__TAURI__?.notification?.sendNotification({ title: "PassBook", body }); } catch { /* it is in the record */ }
+    },
+    onShared: () => { addAgent.reloadList(); void call("state"); } });
 
   async function boot() {
     if (!invoke) {

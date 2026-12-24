@@ -7,8 +7,14 @@
 // (access.late_seconds) and `wide` (access.wide_request).
 window.createPassbookRequest = function ({ esc, settings }) {
   const NAMES = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", "gemini-cli": "Gemini CLI", hermes: "Hermes" };
+  /** A paired agent is kept under a name that ends in its id (passbook_access `paired_agent`). People read the name. */
+  function appName(name) {
+    const paired = /^paired (.+) id-[a-z2-7]{16}( unverified)?$/.exec(String(name || ""));
+    return paired ? `${paired[1]} (${paired[2] ? "not verified" : "paired agent"})` : String(name || "");
+  }
+
   function askerOf(item) {
-    return item.asker || NAMES[item.agent] || item.agent || item.app || "";
+    return item.asker || NAMES[item.agent] || appName(item.agent) || item.app || "";
   }
   /** The agent's name with the broker's own mark taken off it, and whether that mark was there: a program that
    *  names a signed agent and is not running inside it (access.unvouched). */
@@ -132,7 +138,7 @@ window.createPassbookRequest = function ({ esc, settings }) {
       + `${covered.size === 1 ? "this key" : "these keys"} ${gone.length === 1 ? "was" : "were"} settled too.` : "";
   }
 
-  return { askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
+  return { appName, askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
            wideRequest, allowProof, answerWords, settledAlong,
            NEEDS_PASSWORD: "Type your PassBook password to allow this." };
 };

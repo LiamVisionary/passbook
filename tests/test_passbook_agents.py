@@ -249,7 +249,8 @@ def test_a_request_goes_sealed_and_runs_as_passbook_use_with_the_agents_name(wor
                                "body": {"model": "gpt"}, "reason": "summarise the notes"}, use=use)
     assert answer == {"ok": True, "result": {"status": 200, "body": '{"id":"chatcmpl-1"}'}}
     operation, vouched = calls[0]
-    assert vouched == "paired Claude Duet" and operation["agentName"] == "paired Claude Duet"
+    name = access.paired_agent("Claude Duet", pa.agents()[0]["did"])
+    assert vouched == name and operation["agentName"] == name
     assert operation["keys"] == ["OPENAI_API_KEY"]
     assert operation["parameters"]["headers"] == {"Authorization": "Bearer {{OPENAI_API_KEY}}"}
     assert operation["destination"] == "https://api.openai.com/v1/chat/completions"
@@ -335,7 +336,7 @@ def test_a_paired_agents_request_is_its_owners_card_with_the_agents_name(asked, 
     assert answer["ok"] and answer["result"]["status"] == 200, answer
     assert set(answer) <= {"ok", "state", "error", "code", "result"}
     [card] = shown
-    assert card["agent"] == "paired Claude Duet" and card["asker"] == "Claude Duet (paired agent)"
+    assert card["agent"] == access.paired_agent("Claude Duet", agent["did"]) and card["asker"] == "Claude Duet (paired agent)"
     assert card["keys"] == ["API_KEY"] and asked.windows == [] and len(asked.calls) == 1
 
 
@@ -977,7 +978,7 @@ def test_a_waiting_agent_repeats_what_is_on_the_screen(world, quick, monkeypatch
     import passbook_broker
     _connected(world)
     monkeypatch.setattr(passbook_broker, "pending",
-                        lambda kept=False: [{"agent": "paired Claude Duet"}] if on_screen else [])
+                        lambda kept=False: [{"agent": pa.paired_name(pa.agents()[0])}] if on_screen else [])
     answered = threading.Event()
 
     def use(operation, wait, *, vouched, root):

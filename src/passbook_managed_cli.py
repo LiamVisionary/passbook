@@ -170,6 +170,8 @@ def authorize_use(operation: dict[str, Any], wait_seconds: float, *, transport=N
             here = passbook.workspace() or ""
         except Exception:  # noqa: BLE001 - no workspace chosen is the common case
             here = ""
+        if transport is not None:  # the service knows which workspace a paired agent's shared key is in
+            here = str(operation.get("workspace") or here)
         # Where to look for the keys first. The service picks a workspace that holds them; this decides nothing.
         begin = {**begin, "operation": {**operation, "workspace": here} if here else operation, "surface": "requests"}
     deadline = time.monotonic() + min(540, max(1, wait_seconds))

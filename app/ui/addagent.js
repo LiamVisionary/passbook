@@ -464,7 +464,9 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     if (agents === null) return `<p class="note">${listLoading ? "Reading the agents you paired…" : ""}</p>`;
     const rows = agents.map((row) => {
       const name = row.name || "An agent";
-      const facts = [keysLabel(row.keys), row.pairedAt ? `paired ${when(row.pairedAt)}` : "",
+      const shares = (row.shares || []).map((held) => `${held.key} ${!held.live ? "(shared, now over)" : held.once ? "(shared for one request)"
+        : held.until ? `(shared until ${when(held.until)})` : "(shared until you end it)"}`);
+      const facts = [Array.isArray(row.keys) && !row.keys.length && shares.length ? "" : keysLabel(row.keys), ...shares, row.pairedAt ? `paired ${when(row.pairedAt)}` : "",
                      row.lastUsed ? `last used ${when(row.lastUsed)}` : "not used yet"].filter(Boolean);
       return `<div class="prow"><span class="grow"><b>${esc(name)}</b><span class="dsub">${esc(facts.join(" · "))}</span></span>
           <button class="act danger" data-agent-end="${esc(row.did)}" ${listBusy ? "disabled" : ""}>End access</button></div>

@@ -1,6 +1,6 @@
 ---
 name: passbook-keys
-description: Use when the user pastes a PassBook pairing message (it contains a code starting with pba1.), or when a task needs one of the user's API keys and this Claude is paired with their PassBook. Pairs with PassBook and makes HTTPS calls with the key filled in by PassBook, so Claude never sees the key.
+description: Use when the user pastes a message from PassBook, to pair or to share one key (it contains a code starting with pba1.), or when a task needs one of the user's API keys and this Claude is paired with their PassBook. Pairs with PassBook and makes HTTPS calls with the key filled in by PassBook, so Claude never sees the key.
 ---
 
 # Using the user's keys through PassBook
@@ -17,6 +17,11 @@ and gives you the response. The user approves in PassBook the first time you use
 3. It returns a two-digit number. Tell the user, in one short line: "Tap **47** in PassBook." Never guess or
    change the number. If PassBook shows them different numbers, they should not tap anything.
 4. Call `pair_status` until it says `connected`, or the user says they tapped it.
+
+A message that starts "I'm sharing KEY with you from PassBook" is one key the user has already approved. Call `pair`
+with its code in the same way, even if you are paired already. It returns `connected`, with the key's name and how
+long you have it: there is no number, and nothing for the user to tap. Carry on with what they asked for. If a later
+call says `share-over`, the share was used or ran out: ask the user to share the key again.
 
 You may already be paired with another of the user's computers. Then `list_credentials` and `credential_use` keep
 working through that one while a new number waits, and the answer says so: `passbook` is the computer it came from,

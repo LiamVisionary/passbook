@@ -7656,6 +7656,18 @@ def cmd_agent(args: argparse.Namespace) -> int:
                                   "password": password}, root=passbook.root(), timeout=60) or {
                 "ok": False, "code": "broker-unavailable",
                 "error": "PassBook's background service is not running. Open PassBook and try again."}
+        elif action in ("share", "share-status", "share-cancel"):
+            password = sys.stdin.readline().rstrip("\n") if getattr(args, "password_stdin", False) else ""
+            said = ({"op": "agent_share", "key": args.key, "for": args.duration, "password": password,
+                     "workspace": passbook.workspace() or ""} if action == "share" else
+                    {"op": "agent_" + action.replace("-", "_"), "inviteId": args.invite_id})
+            answer = broker._ask(said, root=passbook.root(), timeout=60) or {
+                "ok": False, "code": "broker-unavailable",
+                "error": "PassBook's background service is not running. Open PassBook and try again."}
+            if action == "share" and str(answer.get("error") or "").startswith("unknown op"):
+                answer = {"ok": False, "code": "old-service",
+                          "error": "PassBook's background service is older than this and cannot share a key yet. "
+                                   "Restart PassBook and try again."}
         elif action == "check":
             answer = pa.check(args.invite_id, args.number)
         elif action in ("decline", "cancel"):
@@ -7689,12 +7701,17 @@ def cmd_agent(args: argparse.Namespace) -> int:
         answer = {"ok": False, "error": str(error)}
     if action in ("use", "status", "keys") and isinstance(answer.get("pairing"), dict):
         answer = {"note": client.lead_of(answer), **answer}
-    if getattr(args, "json", False) or action in ("use", "status", "keys", "invite-status", "approve", "check"):
+    if getattr(args, "json", False) or action in ("use", "status", "keys", "invite-status", "approve", "check",
+                                                        "share-status", "share-cancel"):
         print(json.dumps(answer, indent=2, ensure_ascii=False))
-    elif not answer.get("ok") and answer.get("state") not in ("pending", "waiting-for-owner"):
+    elif not answer.get("ok") and answer.get("state") not in ("pending", *client.IN_PROGRESS):
         print(answer.get("error") or "That did not work.", file=sys.stderr)
-    elif action == "invite":
+    elif action in ("invite", "share"):
         print(answer["message"])
+    elif action == "pair" and answer.get("state") != "waiting-for-owner":
+        print(answer.get("say") or f"Connected to {answer.get('ownerLabel')}.")
+        if answer.get("state") == "connecting":
+            print("Run `passbook agent wait` in a few seconds.")
     elif action == "pair":
         print(f"Paired with {answer['ownerLabel']}, waiting for its owner.\n\nTell the user: {answer['say']}\n\n"
               "Then run `passbook agent wait` to see when they allow it.")
@@ -7709,7 +7726,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("No agents paired. Open PassBook and choose Give an agent access.")
     else:
         print(json.dumps(answer, indent=2, ensure_ascii=False))
-    return 0 if answer.get("ok") or answer.get("state") in ("pending", "waiting-for-owner") else 1
+    return 0 if answer.get("ok") or answer.get("state") in ("pending", *client.IN_PROGRESS) else 1
 
 
 def _wait_for_join(invite_id: str, *, quiet: bool = False) -> int:
@@ -11061,6 +11078,12 @@ def build_parser() -> argparse.ArgumentParser:
            (("--number",), {"type": int, "required": True}))
     _agent("decline", "refuse a pairing", invite_id)
     _agent("cancel", "stop a pairing before it connects", invite_id)
+    _agent("share", "share one key: prints a message that lets the agent you give it to use that key",
+           (("key",), {}), (("--for",), {"dest": "duration", "default": "1h",
+                                          "help": "once, 1h, 24h, 7d, 30d or forever (until you end it)"}),
+           (("--password-stdin",), {"action": "store_true"}))
+    _agent("share-status", "has an agent used a share's message yet?", invite_id)
+    _agent("share-cancel", "take a share back before an agent uses it", invite_id)
     _agent("list", "the agents paired with this PassBook")
     _agent("end", "end an agent's access", (("did",), {"help": "the agent's did:key"}))
     _agent("pair", "agent side: pair with a PassBook using the code from its message",

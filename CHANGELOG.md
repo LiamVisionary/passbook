@@ -4,6 +4,31 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Share one key with an agent
+
+- **Every key has a Share button.** Choose single use, 1 hour, 1 day, 1 week, 1 month or until you end it, then use
+  Touch ID. A message is copied. Paste it to your agent and it connects by itself: no keys to pick, no number to tap.
+- **The agent never gets the key.** It asks PassBook to make each call, and PassBook puts the key in on this Mac.
+- **The message works for one agent, within 15 minutes.** PassBook tells you which agent used it, and you can end its
+  access in Settings, under Apps. A site the key has never been sent to is still asked about, and so is a risky request.
+- Sharing with an agent you already paired adds the key to what it has.
+
+### A key's settings, laid out again
+
+- **The settings under a key are two clear cards**: who can use it, and about this key. The fields had been landing on
+  top of each other. Each now has its name above it and room for its choices, in a wide window or a narrow one.
+- **You can see and copy every key, with Touch ID.** Some keys said "guarded" and refused you as well as your agents.
+  That word is gone. Where a key is kept to certain sites or commands, its settings say which, and that still holds for
+  agents and programs. They still never see it.
+
+### Fixed
+
+- **A yes to one paired agent is no longer a yes to another of the same name.** Two agents that both call themselves
+  "Claude Code" shared what you allowed either of them. What you allow now belongs to the one agent you allowed. Agents
+  you have already paired will ask once more for what they had a standing yes for.
+- **A program on this computer can no longer call itself a paired agent** to use what you allowed that agent.
+- Ending an agent's access also ends any standing yes it had.
+
 ### PassBook in the notch (Mac)
 
 - **A waiting request comes out of the notch**, or down from the top of a screen without one, over the app you are in and

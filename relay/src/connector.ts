@@ -111,6 +111,9 @@ async function hmac(secret: Uint8Array<ArrayBuffer>, ...parts: string[]) {
 export const joinMac = (secret: Uint8Array<ArrayBuffer>, inviteId: string, agentDid: string, agentSeal: string, commit: string) =>
   hmac(secret, "passbook-agent-join:v1", inviteId, agentDid, agentSeal, commit);
 
+/** passbook_agents.share_nonce: the owner's half says, to whoever has the message, that its yes is already given. */
+export const shareNonce = (secret: Uint8Array<ArrayBuffer>, inviteId: string) =>
+  hmac(secret, "passbook-agent-share:v1", inviteId);
 export const revealMac = (secret: Uint8Array<ArrayBuffer>, inviteId: string, ownerDid: string, ownerSeal: string, ownerNonce: string,
                           agentDid: string, agentSeal: string, commit: string) =>
   hmac(secret, "passbook-agent-reveal:v1", inviteId, ownerDid, ownerSeal, ownerNonce, agentDid, agentSeal, commit);
@@ -238,6 +241,7 @@ type Pending = {
   stage: "joined" | "matching"; ownerLabel: string; at: string;
   secret?: string; nonce?: string; commit?: string;              // while joined: needed to check PassBook's half
   owner?: string; ownerSeal?: string; number?: number;            // once matching
+  share?: boolean;                                                 // one shared key: no number
 };
 type Link = { owner: string; ownerSeal: string; ownerLabel: string; keys: string[]; pairedAt: string };
 type State = {
@@ -382,6 +386,7 @@ async function pair(ctx: Context, code: string, name: string) {
   return reveal(ctx, inviteId, deadlineIn(timing.capMs / 1000));
 }
 
+const inProgress = (state: unknown) => state === "waiting-for-owner" || state === "connecting";
 const dropPending = (ctx: Context, inviteId: string) => update(ctx, s => { delete s.pending[inviteId]; });
 
 /** Steps 4 and 5: check PassBook's half, open the commitment, and work out the number. */
@@ -424,6 +429,17 @@ async function reveal(ctx: Context, inviteId: string, deadline: number): Promise
       throw refused(revealed.body, "The pairing ended. Ask for a new message.");
     }
   }
+  if (await sameText(ownerNonce, await shareNonce(secret, inviteId))) {
+    // The message shares one key and has its owner's yes in it already: there is no number, and PassBook answers by itself.
+    await update(ctx, s => {
+      s.pending[inviteId] = { stage: "matching", owner: ownerDid, ownerSeal, ownerLabel: pending.ownerLabel, share: true, at: pending.at };
+    });
+    while (true) {
+      const answer = await finish(ctx, inviteId);
+      if (answer.state !== "connecting" || Date.now() >= deadline) return answer;
+      await sleep(timing.pollMs);
+    }
+  }
   const [number] = await numberOf(inviteId, state.did, state.sealPublic, ownerDid, ownerSeal, pending.nonce!, ownerNonce);
   state = await update(ctx, s => {
     s.pending[inviteId] = { stage: "matching", owner: ownerDid, ownerSeal, ownerLabel: pending.ownerLabel, number, at: pending.at };
@@ -441,6 +457,13 @@ async function sameText(a: string, b: string) {
   return diff === 0;
 }
 
+/** passbook_agent_client._shared_words. */
+function sharedWords(shared: { key?: string; once?: boolean; until?: string }) {
+  const howLong = shared.once ? "for one request" : shared.until ? `until ${shared.until}` : "until its owner ends it";
+  return `Connected. You can use ${shared.key} ${howLong}: put {{${shared.key}}} in an authentication header. `
+    + "Its owner has nothing to tap. Carry on with what they asked for.";
+}
+
 /** passbook_agent_client._finish. */
 async function finish(ctx: Context, inviteId: string): Promise<Record<string, unknown>> {
   const state = await identity(ctx);
@@ -455,6 +478,10 @@ async function finish(ctx: Context, inviteId: string): Promise<Record<string, un
   }
   if (seen.status !== 200 || !seen.body.ok) throw refused(seen.body, "PassBook could not be reached. Try again in a moment.");
   if (seen.body.status !== "answered" || !seen.body.answer) {
+    if (pending.share) {
+      return { ok: true, state: "connecting", ownerLabel: pending.ownerLabel || "PassBook",
+               say: "PassBook is still connecting this shared key. Its owner has nothing to do." };
+    }
     return { ok: true, state: "waiting-for-owner", number: pending.number, say: `Waiting for its owner to tap ${pending.number} in PassBook.` };
   }
   const { sealKey } = await keysOf(ctx, state);
@@ -467,7 +494,9 @@ async function finish(ctx: Context, inviteId: string): Promise<Record<string, un
     delete s.pending[inviteId];
     delete s.ended;
   });
-  return { ok: true, state: "connected", ownerLabel: pending.ownerLabel || "PassBook", keys };
+  const shared = accepted.share as { key?: string; once?: boolean; until?: string } | undefined;
+  return { ok: true, state: "connected", ownerLabel: pending.ownerLabel || "PassBook", keys,
+           ...(shared && typeof shared === "object" ? { shared, say: sharedWords(shared) } : {}) };
 }
 
 /** How long pair_status speaks of a pairing that did not go through (passbook_agent_client.ENDED_PAIRING_SECONDS). */
@@ -491,7 +520,8 @@ async function saidBy(ctx: Context, link: Link, answer: Record<string, unknown>)
   const ended = endedLately(ctx, state);
   if (Object.keys(state.links).length + pendings.length + (ended ? 1 : 0) < 2) return answer;
   const newest = pendings.at(-1);
-  const pairing = newest ? { state: "waiting-for-owner", ownerLabel: newest.ownerLabel || "PassBook", number: newest.number ?? null }
+  const pairing = newest?.share ? { state: "connecting", ownerLabel: newest.ownerLabel || "PassBook" }
+    : newest ? { state: "waiting-for-owner", ownerLabel: newest.ownerLabel || "PassBook", number: newest.number ?? null }
     : ended ? { state: ended.state, ownerLabel: ended.ownerLabel } : undefined;
   return { ...answer, passbook: link.ownerLabel || "PassBook", ...(pairing ? { pairing } : {}) };
 }
@@ -514,7 +544,7 @@ async function wait(ctx: Context, seconds: number): Promise<Record<string, unkno
     const [inviteId, pending] = pendings.sort((a, b) => byCodePoint(a[1].at || "", b[1].at || "")).at(-1)!;
     // Still at the join: PassBook's half has not been checked yet, so there is no number to show.
     const answer = pending.stage === "joined" ? await reveal(ctx, inviteId, deadline) : await finish(ctx, inviteId);
-    if (pending.stage === "joined" || answer.state !== "waiting-for-owner" || Date.now() >= deadline) return answer;
+    if (pending.stage === "joined" || !inProgress(answer.state) || Date.now() >= deadline) return answer;
     await sleep(timing.pollMs);
   }
 }
@@ -701,7 +731,8 @@ async function unpair(ctx: Context) {
 export const TOOLS = [
   { name: "pair", description: (
       "Pair with the user's PassBook using the code from the message they pasted (it starts with pba1.). "
-      + "Returns a two-digit number. You are NOT connected yet: show the user that number in your reply and ask "
+      + "A message that shares one key returns state \"connected\": carry on, there is nothing to tap. Any other returns "
+      + "a two-digit number and you are NOT connected yet: show the user that number in your reply and ask "
       + "them to tap it in PassBook, then call pair_status. Only state \"connected\" means paired."),
     inputSchema: { type: "object", properties: {
       code: { type: "string", description: "The pba1. code from the PassBook message." },
@@ -742,9 +773,14 @@ export function leadOf(payload: Record<string, unknown>): string {
   const pairing = payload.pairing as { state?: string; ownerLabel?: string; number?: number } | undefined;
   if (pairing && typeof pairing === "object") {
     const what = pairing.state === "declined" ? "was declined" : pairing.state === "expired" ? "ran out of time and is not connected"
+      : pairing.state === "connecting" ? "is NOT CONNECTED YET: PassBook there is still connecting it"
       : `is NOT CONNECTED YET: the user has not tapped ${pairing.number} there`;
     return `This answer came from PassBook on ${payload.passbook}, which this agent was already paired with. The new pairing with `
       + `${pairing.ownerLabel || "the other computer"} ${what}. Do not say that it went through.`;
+  }
+  if (payload.state === "connecting") {
+    return `NOT CONNECTED YET. PassBook on ${payload.ownerLabel || "your computer"} is still connecting this shared key. `
+      + "The user has nothing to tap. Call pair_status in a few seconds.";
   }
   if (payload.state !== "waiting-for-owner") return "";
   const owner = String(payload.ownerLabel || "your computer");
@@ -758,8 +794,9 @@ export function leadOf(payload: Record<string, unknown>): string {
 }
 
 export const INSTRUCTIONS = (
-  "PassBook lets you use the user's API keys without ever seeing them. If you are not paired yet and the user "
-  + "gives you a PassBook message with a pba1. code, call pair with it, show the user the number it returns and "
+  "PassBook lets you use the user's API keys without ever seeing them. When the user "
+  + "gives you a PassBook message with a pba1. code, call pair with it, even if you are paired already. If it returns "
+  + "connected, carry on. If it returns a number, show it to the user and "
   + "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
   + "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
   + "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
@@ -838,7 +875,7 @@ async function handle(ctx: Context, message: Record<string, unknown>): Promise<R
     }
     const lead = leadOf(payload);
     return result({ content: [{ type: "text", text: (lead ? lead + "\n\n" : "") + pretty(payload) }], structuredContent: payload,
-                    ...(!payload.ok && payload.state !== "pending" && payload.state !== "waiting-for-owner" ? { isError: true } : {}) });
+                    ...(!payload.ok && payload.state !== "pending" && !inProgress(payload.state) ? { isError: true } : {}) });
   }
   if (id === undefined || id === null) return null;
   return { jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method: ${method}` } };

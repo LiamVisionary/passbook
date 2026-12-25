@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.101] — 2026-12-25
+
 ### Connect an app once, for every chat
 
 - **PassBook is a plugin for Claude, ChatGPT, Codex and other apps.** Press Add agent and choose Claude. It opens with

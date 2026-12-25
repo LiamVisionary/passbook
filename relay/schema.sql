@@ -166,3 +166,16 @@ CREATE TABLE IF NOT EXISTS passbook_agent_connectors (
   created_at TEXT NOT NULL,
   used_at TEXT NOT NULL
 );
+
+-- The PassBook plugin's sign-in (src/plugin.ts): a request to connect while its page is open, the one-time code it ends
+-- in, and the tokens an app then holds. A row is keyed by SHA-256 of the secret that opens it, and `state` is AES-GCM
+-- sealed under a key derived from that secret, so this table alone opens nothing.
+CREATE TABLE IF NOT EXISTS passbook_plugin_grants (
+  id_hash TEXT PRIMARY KEY,         -- hex SHA-256 of "<kind>:<secret>"
+  kind TEXT NOT NULL,               -- connect, code, access, refresh
+  state TEXT NOT NULL,              -- pbpg1.<nonce>.<AES-GCM ciphertext>, key HKDF(secret, "passbook-plugin:v1\n<kind>")
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_passbook_plugin_grants_expires ON passbook_plugin_grants(expires_at);

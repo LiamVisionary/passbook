@@ -7635,8 +7635,8 @@ def cmd_link_invite(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    """One entry for both sides of an agent pairing. PassBook's side: invite, invite-status, approve, decline,
-    cancel, list, end. The agent's side: pair, wait, use, status, keys, unpair, mcp."""
+    """One entry for both sides of an agent pairing. PassBook's side: invite, connect-info, connect, invite-status,
+    approve, decline, cancel, list, end. The agent's side: pair, wait, use, status, keys, unpair, mcp."""
     import passbook_agents as pa
     import passbook_agent_client as client
     import passbook_broker as broker
@@ -7648,6 +7648,11 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if action == "invite":
             wanted = "all" if args.keys.strip().lower() == "all" else [k for k in args.keys.split(",") if k.strip()]
             answer = pa.invite(keys=wanted, relay=args.relay or "")
+        elif action == "connect-info":
+            answer = pa.connect_info(args.request_id, relay=args.relay or "")
+        elif action == "connect":
+            wanted = "all" if args.keys.strip().lower() == "all" else [k for k in args.keys.split(",") if k.strip()]
+            answer = pa.connect(args.request_id, keys=wanted, relay=args.relay or "")
         elif action == "invite-status":
             answer = pa.invite_status(args.invite_id)
         elif action == "approve":
@@ -11070,6 +11075,11 @@ def build_parser() -> argparse.ArgumentParser:
         return sub
     invite_id = (("invite_id",), {"help": "the pairing's id"})
     _agent("invite", "start a pairing: prints the message to give your agent",
+           (("--keys",), {"default": "all", "help": "all, or KEY1,KEY2"}), (("--relay",), {"default": ""}))
+    connect_id = (("request_id",), {"help": "the request in the passbook://agent link the app's Connect page opened"})
+    _agent("connect-info", "which app is asking to connect with the PassBook plugin", connect_id,
+           (("--relay",), {"default": ""}))
+    _agent("connect", "answer the PassBook plugin's request; then approve it by its number, as any pairing", connect_id,
            (("--keys",), {"default": "all", "help": "all, or KEY1,KEY2"}), (("--relay",), {"default": ""}))
     _agent("invite-status", "where a pairing is (moves it on)", invite_id)
     _agent("approve", "accept a paired agent; PassBook's window runs this after Touch ID", invite_id,

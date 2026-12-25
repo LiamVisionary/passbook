@@ -12,6 +12,9 @@
 // screen has a way back that keeps the code alive, and says what to do if the message was not pasted
 // yet; one wrong number ends the request; every way it can end has a screen that says so.
 //
+// The PassBook plugin in Claude, ChatGPT and other apps comes in here too (`loadConnect`): its Connect page opened this
+// window with a request, so there is no message to copy. The page shows the number, and the rest is the same.
+//
 // It also draws the list of agents already paired, for the Apps page: `listHtml` and `wireList`.
 window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repaint, touchId, onPaired }) {
   const TABS = [["groups", "Groups"], ["projects", "Projects"], ["keys", "Keys"]];
@@ -21,13 +24,15 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
   let invite = null, status = null, number = 0, usePassword = false, paired = null, copied = false;
   // Why the request ended, when PassBook ended it itself (something that never read the message joined).
   let why = "";
+  // The plugin's request this sheet is answering, when a Connect page opened it: { requestId, relay, name, site, kind }.
+  let plugin = null;
   let poll = null, clock = null, checking = false, drawn = "";
   let failed = 0, pollError = false;
 
   function fresh() { return { groups: new Set(), projects: new Set(), umbrellas: new Set(), keys: new Set() }; }
   const said = (caught) => String(caught?.message ?? caught).replace(/^Error:\s*/, "");
   const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
-  const agentName = () => String(status?.agentName || "").trim() || "your agent";
+  const agentName = () => String(status?.agentName || plugin?.name || "").trim() || "your agent";
   const touch = () => (typeof touchId === "function" ? touchId() : "");
 
   /** When something ends, as a time: the CLI may say seconds, milliseconds or an ISO date. */
@@ -92,17 +97,36 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
   const errorHtml = () => (error ? `<p class="aerr" role="alert">${esc(error)}</p>` : "");
   const card = (inner) => `<div class="awrap"><div class="acard agcard${drawn === step ? "" : " agnew"}">${inner}</div></div>`;
 
+  /** Who a plugin says it is, as far as that can be told: by the site its answer goes to, never by its name alone. */
+  function whoAsks() {
+    const name = `<b>${esc(plugin.name)}</b>`;
+    return plugin.kind === "known" ? `${name} (${esc(plugin.site)}) wants to connect.`
+      : plugin.kind === "local" ? `A program that calls itself ${name} wants to connect.`
+      : `<b>${esc(plugin.site)}</b>, a site PassBook does not know, wants to connect.${plugin.called ? ` It calls itself <b>${esc(plugin.called)}</b>.` : ""}`;
+  }
+
+  /** Who shares the connection: an account, or for a program on a computer, its sessions there. */
+  const everyChat = () => (plugin.kind === "local" ? "Every session it runs on that computer" : "Every chat on that account");
+
+  function paintUnavailable() {
+    return card(`<div class="ahead"><div class="amark bad">${icon("cross")}</div><h1>This request can't be opened</h1>
+      <p class="aorigin">${esc(why)}</p></div>
+      <div class="arow agone"><button class="aprimary" data-ag-done>Close</button></div>`);
+  }
+
   function paintWhat() {
     const proof = touch() ? `a number and ${esc(touch())}` : "a number and your password";
-    return card(`<div class="ahead"><div class="amark">${icon("key")}</div><h1>Give an agent access</h1>
-      <p class="aorigin">Any agent, in any app. It can use your keys to make calls, and never sees them. You confirm it with ${proof}.</p></div>
+    return card(`<div class="ahead"><div class="amark">${icon("key")}</div><h1>${plugin ? `Connect ${esc(plugin.name)}?` : "Give an agent access"}</h1>
+      <p class="aorigin">${plugin
+        ? `${whoAsks()} ${everyChat()} can then ask to use your keys, and never sees them. Continue only if you just pressed Connect. You confirm it with ${proof}.`
+        : `Any agent, in any app. It can use your keys to make calls, and never sees them. You confirm it with ${proof}.`}</p></div>
       <div class="agopts" role="radiogroup" aria-label="Which keys">
         <button class="agopt" role="radio" aria-checked="${keysMode === "all"}" data-ag-keys="all"><i></i><span>Any key on this Mac<small>It asks you the first time it calls each new address</small></span></button>
         <button class="agopt" role="radio" aria-checked="${keysMode === "pick"}" data-ag-keys="pick"><i></i><span>Only keys I choose<small>Pick by group, project or key on the next screen</small></span></button>
       </div>
       ${errorHtml()}
       <div class="arow"><button class="aghost" data-ag-close ${busy ? "disabled" : ""}>Cancel</button>
-        <button class="aprimary" data-ag-continue ${busy ? "disabled" : ""}>${busy === "invite" ? "Making the message…" : "Continue"}</button></div>`);
+        <button class="aprimary" data-ag-continue ${busy ? "disabled" : ""}>${busy === "invite" ? (plugin ? "Connecting…" : "Making the message…") : "Continue"}</button></div>`);
   }
 
   function paintPick() {
@@ -115,7 +139,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
       <div id="ag-summary">${pickSummaryHtml()}</div>` : `<p class="aorigin">${busy === "choices" ? "Reading the keys here…" : ""}</p>`}
       ${errorHtml()}
       <div class="arow"><button class="aghost" data-ag-back="what" ${busy ? "disabled" : ""}>Back</button>
-        <button class="aprimary" data-ag-continue ${busy || !chosenKeys().length ? "disabled" : ""}>${busy === "invite" ? "Making the message…" : "Continue"}</button></div>`);
+        <button class="aprimary" data-ag-continue ${busy || !chosenKeys().length ? "disabled" : ""}>${busy === "invite" ? (plugin ? "Connecting…" : "Making the message…") : "Continue"}</button></div>`);
   }
 
   function paintPrompt() {
@@ -129,6 +153,14 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
 
   function paintWait() {
     const time = left();
+    if (plugin) {
+      return card(`<div class="agwait"><div class="agring" role="status" aria-label="Waiting"></div>
+        <div class="ahead"><h1>Look at the Connect page</h1>
+        <p class="aorigin">A number appears on it in a few seconds. Keep that page open in your browser. This screen moves on by itself.</p></div></div>
+      <div class="agtime"><span data-ag-left>${time ? `${time} left on this code.` : ""}</span></div>
+      ${errorHtml()}
+      <button class="alink agcenter" data-ag-cancel ${busy ? "disabled" : ""}>Cancel</button>`);
+    }
     return card(`<button class="agback" data-ag-back="prompt">← Show the message again</button>
       <div class="agwait"><div class="agring" role="status" aria-label="Waiting"></div>
         <div class="ahead"><h1>Waiting for your agent to connect</h1>
@@ -142,9 +174,9 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     const name = esc(agentName()), time = left();
     const numbers = (status?.choices || []).map(Number).filter((n) => Number.isInteger(n) && n >= 10 && n <= 99);
     return card(`<div class="ahead"><p class="aorigin"><b>${name}</b> wants to connect<span data-ag-left>${time ? ` · ${time} left` : ""}</span></p>
-        <h1>Which number is ${name} showing?</h1></div>
+        <h1>Which number is ${plugin ? "the Connect page" : name} showing?</h1></div>
       <div class="aghexes">${numbers.map((n) => `<button class="aghex" data-ag-number="${n}" aria-label="${n}" ${busy ? "disabled" : ""}>${n}</button>`).join("")}</div>
-      <p class="agtiny">Only continue if you pasted the message just now. One wrong number ends this request.</p>
+      <p class="agtiny">Only continue if you ${plugin ? "pressed Connect" : "pasted the message"} just now. One wrong number ends this request.</p>
       ${errorHtml()}
       <button class="alink agcenter" data-ag-decline ${busy ? "disabled" : ""}>Don't allow</button>`);
   }
@@ -156,7 +188,8 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     const lines = ["It makes calls with your keys. It never sees them.",
       keysMode === "all" ? "Any key on this Mac" : `Only the keys you chose (${plural(chosenKeys().length, "key")})`,
       "The first call to each new address asks you here.",
-      "Requests and answers are end-to-end encrypted."];
+      plugin ? `${everyChat()} can ask. PassBook's relay can read requests and answers, never a key.`
+        : "Requests and answers are end-to-end encrypted."];
     return card(`<span class="agchip">Number matched</span>
       <div class="ahead"><h1>Let ${name} use your keys?</h1></div>
       <ul class="aglines">${lines.map((line) => `<li><span aria-hidden="true">✓</span>${esc(line)}</li>`).join("")}</ul>
@@ -174,17 +207,20 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
   function paintResult() {
     const results = {
       done: ["good", "check", `${esc(paired?.name || agentName())} is connected`,
-             "It can use your keys from now on. End its access any time in Settings, under Apps.", "Done", "data-ag-done"],
+             plugin ? `${everyChat()} can ask to use your keys from now on, with nothing to pair again. End its access any time in Settings, under Apps.`
+               : "It can use your keys from now on. End its access any time in Settings, under Apps.", "Done", "data-ag-done"],
       denied: ["bad", "cross", "Not connected",
                why || "That wasn't allowed, so the agent got nothing. Its code no longer works.", "Start again", "data-ag-again"],
       expired: ["bad", "cross", "The code ran out",
                 "No agent connected in its 15 minutes, so it no longer works. Nothing was shared.", "Start again", "data-ag-again"],
     };
+    // The page that asked has ended with it, so there is nothing here to start again from.
+    if (plugin && step !== "done") results[step].splice(3, 3, `${step === "denied" ? why || "That wasn't allowed, so nothing was shared." : "It ran out of time. Nothing was shared."} To try again, press Connect in the app.`, "Close", "data-ag-done");
     const [tone, glyph, title, line, button, attr] = results[step];
     return card(`<div class="ahead"><div class="amark ${tone}">${icon(glyph)}</div><h1>${title}</h1>
       <p class="aorigin">${esc(line)}</p></div>
       <div class="arow agone"><button class="aprimary" ${attr}>${button}</button></div>
-      ${step === "done" ? "" : `<button class="alink agcenter" data-ag-close>Close</button>`}`);
+      ${step === "done" || plugin ? "" : `<button class="alink agcenter" data-ag-close>Close</button>`}`);
   }
 
   // ── what the buttons do ────────────────────────────────────────────────
@@ -211,17 +247,35 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     stopPolling();
     step = "what"; busy = ""; error = ""; keysMode = "all"; tab = "groups"; search = ""; picked = fresh();
     invite = null; status = null; number = 0; usePassword = false; paired = null; copied = false; drawn = ""; why = "";
-    failed = 0; pollError = false;
+    failed = 0; pollError = false; plugin = null;
   }
   function close() {
     reset(); open = false;
     delete container.dataset.addagent; container.hidden = true; repaint();
+    if (missed) void loadConnect();
   }
   /** Put the sheet away with the message still out; the button that opened it brings it back. */
   function hide() { open = false; delete container.dataset.addagent; container.hidden = true; repaint(); }
 
   async function start() {
     reset(); open = true; paint(true);
+  }
+
+  /** A link may have brought the plugin's request. It takes the place of a message nobody has answered yet: the owner
+   *  pressed Connect just now. One already being confirmed is finished first, and the request is asked for again then. */
+  let missed = false;
+  async function loadConnect() {
+    if (busy || step === "confirm") { missed = true; return; }
+    missed = false;
+    let next;
+    try { next = await invoke("pending_agent_connect"); } catch (caught) { next = { ok: false, error: said(caught) }; }
+    if (!next) return;
+    const old = invite?.inviteId;
+    reset();
+    if (old) invoke("agent_cancel", { inviteId: old }).catch(() => { /* it ends on the relay by itself */ });
+    if (next.ok) plugin = next; else { step = "unavailable"; why = next.error || "Press Connect again in the app."; }
+    open = true;
+    paint(true); repaint();
   }
 
   async function loadChoices() {
@@ -235,9 +289,11 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
   async function makeInvite() {
     busy = "invite"; error = ""; paint(true);
     try {
-      const made = await invoke("agent_invite", { keys: keysMode === "all" ? [] : chosenKeys() });
-      if (!made || made.ok === false || !made.inviteId) throw new Error(made?.error || "PassBook could not make the message.");
-      invite = made; status = null; copied = false; step = "prompt";
+      const keys = keysMode === "all" ? [] : chosenKeys();
+      const made = plugin ? await invoke("agent_connect", { requestId: plugin.requestId, relay: plugin.relay, keys })
+        : await invoke("agent_invite", { keys });
+      if (!made || made.ok === false || !made.inviteId) throw new Error(made?.error || (plugin ? "PassBook could not answer that request." : "PassBook could not make the message."));
+      invite = made; status = null; copied = false; step = plugin ? "wait" : "prompt";
       startPolling();
     } catch (caught) { error = said(caught); }
     finally { busy = ""; paint(true); }
@@ -383,7 +439,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
     container.hidden = false;
     const typed = container.querySelector("#ag-password")?.value || "";
     container.innerHTML = { what: paintWhat, pick: paintPick, prompt: paintPrompt, wait: paintWait, match: paintMatch,
-                            confirm: paintConfirm, done: paintResult, denied: paintResult, expired: paintResult }[step]();
+                            confirm: paintConfirm, unavailable: paintUnavailable, done: paintResult, denied: paintResult, expired: paintResult }[step]();
     drawn = step;
     const on = (selector, handler) => container.querySelectorAll(selector).forEach((el) => { el.onclick = handler; });
     on("[data-ag-close]", () => (invite ? void cancel() : close()));
@@ -503,6 +559,7 @@ window.createPassbookAddAgent = function ({ invoke, container, esc, icon, repain
 
   return {
     start,
+    loadConnect,
     paint,
     /** A message is still out: the buttons that open this sheet say so, and pressing one brings it back. */
     waiting: () => Boolean(invite && !open && ["prompt", "wait", "match"].includes(step)),

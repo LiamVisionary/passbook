@@ -1,0 +1,16 @@
+{
+  "name": "passbook",
+  "version": "1.0.0",
+  "description": "Let Claude, ChatGPT and other agents ask to use your API keys through PassBook. Connect once for the whole account. No agent ever sees a key.",
+  "author": {
+    "name": "PassBook"
+  },
+  "homepage": "https://github.com/LiamVisionary/passbook",
+  "license": "Apache-2.0",
+  "keywords": [
+    "credentials",
+    "api keys",
+    "secrets",
+    "passbook"
+  ]
+}

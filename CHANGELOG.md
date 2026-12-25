@@ -4,6 +4,20 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Connect an app once, for every chat
+
+- **PassBook is a plugin for Claude, ChatGPT, Codex and other apps.** Press Connect in the app. A page opens PassBook,
+  you pick the keys, tap the number the page shows, and use Touch ID. Every chat on that account can then ask to use your
+  keys, and none of them pairs again.
+- **Asking is unchanged.** Agents see the names of your keys, never the keys, and requests come up on the same card.
+- **PassBook says who is asking by where the answer goes**, not by the name an app gives itself, and warns you about a
+  site it does not know.
+- Ending its access in Settings, under Apps, disconnects every chat at once, and the app asks to be connected again.
+- Requests from a connected app pass through PassBook's relay, which can read them and their answers, but never a key. A
+  message you paste to an agent that can run commands is still sealed end to end.
+- Relay: chats that share one connection no longer overwrite each other's waiting requests. A self-hosted relay needs the
+  new `passbook_plugin_grants` table from `relay/schema.sql`.
+
 ## [1.10.100] — 2026-12-25
 
 ### Share one key with an agent

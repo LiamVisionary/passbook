@@ -14,6 +14,7 @@ import { handleTeamRoute } from "./team.ts";
 import { handlePlanRoute } from "./plan-route.ts";
 import { handleAgentRoute } from "./agents.ts";
 import { handleConnectorRoute } from "./connector.ts";
+import { handlePluginRoute } from "./plugin.ts";
 import { phonePage } from "./phone-page.ts";
 import { OPEN_PLAN, type RelayOptions } from "./plan.ts";
 
@@ -23,7 +24,8 @@ export type Env = { DB: D1Database; MAX_MACHINES?: string };
 export async function handleRelay(request: Request, database: D1Database, options?: RelayOptions, now = new Date()): Promise<Response | null> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/phone") return phonePage();
-  return (await handleConnectorRoute(request, database, now))
+  return (await handlePluginRoute(request, database, now))
+    ?? (await handleConnectorRoute(request, database, now))
     ?? (await handlePhoneSideRoute(request, database, now))
     ?? (await handlePlanRoute(request, database, now, options))
     ?? (await handleMachineRelayRoute(request, database, now, options))

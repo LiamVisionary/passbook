@@ -129,6 +129,8 @@
     "allow-link-cancel",
     "allow-link-refresh",
     "allow-agent-invite",
+    "allow-pending-agent-connect",
+    "allow-agent-connect",
     "allow-agent-invite-status",
     "allow-agent-check",
     "allow-agent-decline",

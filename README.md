@@ -1318,6 +1318,37 @@ for three keys instead of helping itself to your environment, you can see which
 agent asked for what, and a key that is none of an agent's business can be
 marked so.
 
+### Connect an app once, for every chat
+
+PassBook is a plugin for Claude, ChatGPT, Codex and any other app that can use a remote MCP server. Connecting it is the
+same handshake as Add agent, done once for the account instead of once for each agent:
+
+1. Add PassBook in the app, with the address `https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp`, and press
+   Connect.
+2. A page opens PassBook. Choose which keys the app may ask for.
+3. Tap the number the page shows, and use Touch ID or your password.
+
+Every chat on that account can now see the names of those keys and ask to use one. Each request comes up on the same card
+as always. No chat pairs again, and none is ever given a key.
+
+| App | Where to add it |
+|---|---|
+| Claude (web, desktop, phone, and Claude Code signed in with the same account) | On claude.ai: Settings, Connectors, Add custom connector |
+| ChatGPT | On chatgpt.com: Plugins, +, Add custom MCP server. Which plans allow it is OpenAI's choice |
+| Claude Code on one computer | `/plugin marketplace add LiamVisionary/passbook`, then `/plugin install passbook@passbook` |
+| Codex on one computer | `codex plugin marketplace add LiamVisionary/passbook`, then `codex plugin add passbook@passbook` |
+| Cursor, VS Code and others | Add a remote (HTTP) MCP server with the address |
+
+An app added on one computer is connected on that computer only. If PassBook is on another computer, or older than this,
+the page also takes the message from Add agent.
+
+**What the relay sees.** The app speaks to PassBook's relay, so the relay can read these requests and their answers. It
+never has a key: your PassBook puts the key in and makes the call. When that matters, have an agent that can run commands
+pair with the message from Add agent instead, which is sealed end to end.
+
+**Ending it.** End access in Settings, under Apps, disconnects every chat at once, and the app asks to be connected again.
+So does an account that has not used PassBook for 90 days.
+
 ### Tell agents what a key is for
 
 A key's name says which service it opens. It doesn't say how you want it used.

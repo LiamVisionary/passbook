@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "passbook": {
+      "type": "http",
+      "url": "https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp"
+    }
+  }
+}

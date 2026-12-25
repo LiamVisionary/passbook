@@ -1219,15 +1219,34 @@ fn agent_json(args: &[&str], input: &str) -> Result<Value, String> {
     json_or_complaint(run_with_stdin(args, input)?)
 }
 
-/// A message for an agent: `--keys all`, or only the keys named.
-#[tauri::command(async)]
-fn agent_invite(keys: Vec<String>) -> Result<Value, String> {
+/// What `--keys` is given: `all`, or only the keys named.
+fn chosen_keys(keys: &[String]) -> Result<String, String> {
     let names: Vec<&str> = keys.iter().map(|name| name.trim()).filter(|name| !name.is_empty()).collect();
     if let Some(bad) = names.iter().find(|name| !is_key_name(name)) {
         return Err(format!("{bad} is not the name of a key."));
     }
-    let chosen = if names.is_empty() { "all".to_string() } else { names.join(",") };
+    Ok(if names.is_empty() { "all".to_string() } else { names.join(",") })
+}
+
+/// A message for an agent, for every key or only the keys named.
+#[tauri::command(async)]
+fn agent_invite(keys: Vec<String>) -> Result<Value, String> {
+    let chosen = chosen_keys(&keys)?;
     agent_json(&["agent", "invite", "--keys", chosen.as_str(), "--json"], "")
+}
+
+/// The PassBook plugin's request to connect, if a link just brought one: which app, and where its answer goes.
+#[tauri::command(async)]
+fn pending_agent_connect() -> Result<Option<Value>, String> { plugin::take() }
+
+/// Answer it with these keys (none named is all). What follows is `agent_invite_status`, as for a message.
+#[tauri::command(async)]
+fn agent_connect(request_id: String, relay: String, keys: Vec<String>) -> Result<Value, String> {
+    if !is_relay_id(request_id.trim()) || !relay.starts_with("https://") {
+        return Err("Which request?".into());
+    }
+    let chosen = chosen_keys(&keys)?;
+    agent_json(&["agent", "connect", request_id.trim(), "--relay", relay.trim(), "--keys", chosen.as_str(), "--json"], "")
 }
 
 /// Where a message stands. Asking also moves the handshake on, so the page asks every second and a half.
@@ -4429,6 +4448,7 @@ mod attention;
 mod authorize;
 mod keychain;
 mod notch;
+mod plugin;
 mod signin;
 mod update;
 mod veil;
@@ -5011,6 +5031,12 @@ fn remember_ask(app: &tauri::AppHandle, url: &str) {
         }
         return;
     }
+    // The PassBook plugin in Claude, ChatGPT or another app, asking to connect (plugin.rs).
+    if plugin::remember(url) {
+        let _ = app.emit("passbook://plugin", ());
+        show_window(app);
+        return;
+    }
     if authorize::remember(url) {
         let _ = app.emit("passbook://authorize", ());
         if let Some(window) = app.get_webview_window("main") {
@@ -5524,7 +5550,7 @@ fn main() {
             account_set, account_lookup,
             update_state, update_install, set_automatic_updates,
             link_choices, link_invite, link_complete, link_cancel, link_refresh,
-            agent_invite, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
+            agent_invite, pending_agent_connect, agent_connect, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
             agent_share, agent_share_password, agent_share_status, agent_share_cancel,
             agent_list, agent_end,
             plan_status, plan_subscribe, plan_cancel, plan_resume, plan_seats, plan_billing,

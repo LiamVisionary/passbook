@@ -6024,6 +6024,10 @@ Use the copy button to put it on the clipboard."
         <div class="row"><div class="grow">Any agent, in any app. It uses your keys to make calls, and never sees them.</div>
           ${agentButton()}</div>
         ${addAgent.listHtml()}
+        ${aside(`<p>Connect Claude, ChatGPT or another app once, and every chat on that account can ask. In its settings, under
+          Connectors or Plugins, add a custom connector with this address and press Connect:</p>
+          <pre class="snippet">https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp</pre>
+          <p>PassBook opens, and you tap the number the page shows. Nothing is paired again after that.</p>`, "Every chat at once")}
         ${aside(`<p>An agent on this Mac can also ask directly, one credential at a time:</p>
           <pre class="snippet">claude mcp add passbook -- passbook mcp</pre>
           <p>For anything else, point it at <code>passbook mcp</code> over stdio.</p>`, "Agents on this Mac")}
@@ -9807,6 +9811,7 @@ Use the copy button to put it on the clipboard."
       await loadAsk();
       await authorization.load();
       await webLink.load();
+      await addAgent.loadConnect();
       await loadAgentAsk();
       await loadFocusRequest();
       wireDrop();
@@ -9836,6 +9841,7 @@ Use the copy button to put it on the clipboard."
         events.listen("passbook://ask", () => loadAsk());
         events.listen("passbook://authorize", () => authorization.load());
         events.listen("passbook://weblink", () => webLink.load());
+        events.listen("passbook://plugin", () => addAgent.loadConnect());
         events.listen("passbook://signin", () => loadAgentAsk());
         events.listen("passbook://focus-request", () => loadFocusRequest());
         events.listen("passbook://answered", (e) => answeredByLink(e?.payload));

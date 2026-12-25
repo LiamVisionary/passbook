@@ -22,6 +22,11 @@ It is built so that running one is not a position of trust over anybody's keys.
 | A question for a phone | Which phone, and when | Read it (encrypted to the phone) or answer it (PassBook checks the phone's signature) |
 | A member's report of key use | Which member reported, and when | Read it: it is sealed to the owner |
 
+One route is different, and says so where it is used. The PassBook plugin and the chat-app connector (`/mcp`,
+`src/plugin.ts` and `src/connector.ts`) are agents that run on the relay, for apps that cannot hold a key of their own. The
+relay can read what those apps ask for and what comes back, though never a key. Their keys and pairings are stored sealed
+under a secret only the app holds, so the database alone opens none of it.
+
 One limit, said plainly. The page a phone opens (`/phone`) is served by the relay. Everything in
 the fourth row holds against a relay that stores and forwards. It does not hold against a relay
 changed to serve a different page, because the page is what holds the phone's key. Every answer a

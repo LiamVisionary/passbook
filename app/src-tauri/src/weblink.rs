@@ -29,8 +29,11 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// Exactly `request` (22 URL-safe characters) and `relay` (an https origin), nothing else.
-pub fn parse(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("passbook://link?")?;
+pub fn parse(url: &str) -> Option<(String, String)> { parse_as(url, "passbook://link?") }
+
+/// The same two fields after another action's name (plugin.rs).
+pub fn parse_as(url: &str, prefix: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix(prefix)?;
     let (mut request, mut relay) = (None, None);
     for pair in rest.split('&') {
         let (key, value) = pair.split_once('=')?;

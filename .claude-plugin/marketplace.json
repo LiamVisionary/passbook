@@ -1,12 +1,19 @@
 {
   "name": "passbook",
-  "owner": { "name": "PassBook" },
+  "owner": {
+    "name": "PassBook"
+  },
   "description": "Use your PassBook keys from any agent without the agent ever seeing them.",
   "plugins": [
     {
+      "name": "passbook",
+      "source": "./plugins/passbook",
+      "description": "Let Claude, ChatGPT and other agents ask to use your API keys through PassBook. Connect once for the whole account. No agent ever sees a key."
+    },
+    {
       "name": "passbook-agent",
       "source": "./plugins/passbook-agent",
-      "description": "Pair this Claude with your PassBook, then call APIs with your keys filled in by PassBook. Claude never sees a key."
+      "description": "For one terminal at a time: pair this Claude Code with a message from PassBook, sealed end to end so the relay cannot read requests. For every chat on your account, use passbook instead."
     }
   ]
 }

@@ -10,7 +10,7 @@ import {
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { INSTRUCTIONS, handleConnectorRoute, leadOf, timing, waitingWords } from "../src/connector.ts";
+import { INSTRUCTIONS, contextOf, handleConnectorRoute, leadOf, timing, update, waitingWords } from "../src/connector.ts";
 import { handleRelay } from "../src/index.ts";
 import { publicKeyOf } from "../src/proof.ts";
 import { Database, b64, fixture, machine, proof } from "./helpers.ts";
@@ -390,4 +390,21 @@ test("an answer lost on its way is read from PassBook again, and the request is 
     owner, agentDid, agentSeal, question.id);
   await call("POST", `/api/passbook/agents/${agentDid}/requests/${question.id}/answer`, { answer: again });
   assert.deepEqual(await using, { ok: true, result: { status: 200, body: "done" }, isError: false });
+});
+
+test("calls that overlap keep each other's changes: one account's chats all share this state", async () => {
+  const { database } = fixture(handleConnectorRoute as never);
+  // A database that answers after a moment, as the real one does, so every call reads before any has written.
+  const slow = { prepare: (sql: string) => {
+    const statement = database.prepare(sql);
+    const later = async <T>(run: () => Promise<T>) => { await new Promise(done => setTimeout(done, 3)); return run(); };
+    const bound = { bind: (...values: unknown[]) => { statement.bind(...values); return bound; },
+                    first: () => later(() => statement.first()), run: () => later(() => statement.run()) };
+    return bound;
+  } } as unknown as D1Database;
+  const cid = b64(randomBytes(32)), chats = Array.from({ length: 16 }, (_, n) => `request-${n}`);
+  await Promise.all(chats.map(async id => update(await contextOf(cid, "https://relay.test", slow),
+    state => { state.requests[id] = { owner: "o", at: "2026-12-25T00:00:00Z", kind: "use" }; })));
+  const state = await update(await contextOf(cid, "https://relay.test", slow), () => {});
+  assert.deepEqual(Object.keys(state.requests).sort(), [...chats].sort());
 });

@@ -480,6 +480,58 @@ def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, open
             "expiresAt": record["expiresAt"], "keys": keys}
 
 
+# ── connecting a plugin ────────────────────────────────────────────────────
+#
+# The PassBook plugin in Claude, ChatGPT and the rest is one fixed address (relay/src/plugin.ts). Pressing Connect in
+# the app opens a page on the relay, and the page opens `passbook://agent?request=<id>&relay=<origin>`. The request says
+# who is asking. Answering it is an ordinary invite whose code goes to the page instead of into a chat, so the number,
+# the wrong tap, Touch ID and everything after them are the same. What differs is how long it lasts: the app's account
+# keeps the pairing, so every chat in it is this one agent.
+
+
+def _connect_call(request_id: str, relay: str, method: str, body: Mapping[str, Any] | None, root: Path | None,
+                  opener) -> tuple[str, dict[str, Any]]:
+    """One call about a plugin's request, only ever to a relay this machine already trusts."""
+    import passbook_join
+    if not INVITE_ID.match(str(request_id or "")):
+        raise AgentError("That request was not found. Press Connect again in the app.", "not-found")
+    try:
+        chosen = passbook_join.relay_url(relay)
+    except passbook_join.JoinError:
+        raise AgentError("This request did not come from PassBook's relay, so it was not opened.", "relay-refused") from None
+    status, answer = relay_call(chosen, method, f"/api/passbook/agent-connects/{request_id}", body, _owner(root),
+                                opener=opener)
+    if status != 200 or not answer.get("ok"):
+        raise _refused(answer, "That request has ended. Press Connect again in the app.")
+    return chosen, answer
+
+
+def connect_info(request_id: str, *, relay: str = "", root: Path | None = None, opener=None) -> dict[str, Any]:
+    """Who is asking to connect, for the owner to read before anything is opened: the app's name, and the site the
+    answer goes back to. `kind` is `known` when that site is the app's own, `local` for a program on the computer the
+    page is open on, and `other` for a site nobody vouches for. Only a `known` name is more than what the app says."""
+    _, seen = _connect_call(request_id, relay, "GET", None, root, opener)
+    return {"ok": True, "requestId": request_id, "name": str(seen.get("name") or "An app")[:60],
+            "site": str(seen.get("site") or "")[:120], "called": str(seen.get("called") or "")[:60],
+            "kind": seen["kind"] if seen.get("kind") in ("known", "local") else "other",
+            "expiresAt": str(seen.get("expiresAt") or "")}
+
+
+def connect(request_id: str, *, keys: Any = "all", relay: str = "", root: Path | None = None,
+            opener=None) -> dict[str, Any]:
+    """Answer a plugin's request with an invite. From here it is `invite_status`, `check` and `approve`, as ever."""
+    who = connect_info(request_id, relay=relay, root=root, opener=opener)
+    made = invite(keys=keys, relay=relay, root=root, opener=opener)
+    try:
+        _connect_call(request_id, relay, "POST", {"code": made["code"]}, root, opener)
+    except AgentError:
+        decline(made["inviteId"], root=root, opener=opener)  # nobody else is to use a code that reached no one
+        _drop_invite(made["inviteId"], root)
+        raise
+    return {"ok": True, "inviteId": made["inviteId"], "expiresAt": made["expiresAt"], "keys": made["keys"],
+            **{field: who[field] for field in ("name", "site", "called", "kind")}}
+
+
 def _invite_record(invite_id: str, root: Path | None) -> dict[str, Any]:
     if not INVITE_ID.match(str(invite_id or "")):
         raise AgentError("That pairing was not found.", "not-found")

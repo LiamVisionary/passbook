@@ -2256,7 +2256,7 @@ def test_the_agent_sheet_calls_only_commands_the_app_has_and_proves_the_owner_fi
     rust = RUST.read_text(encoding="utf-8")
     handler = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", re.search(r"tauri::generate_handler!\[(.*?)\]", rust, re.S).group(1)))
     called = _called_from(AGENT_UI.read_text(encoding="utf-8"))
-    assert {"agent_invite", "agent_invite_status", "agent_approve", "agent_approve_password",
+    assert {"agent_invite", "pending_agent_connect", "agent_connect", "agent_invite_status", "agent_approve", "agent_approve_password",
             "agent_decline", "agent_cancel", "agent_list", "agent_end"} <= called
     for name in sorted(called):
         assert name in commands and name in handler, f'addagent.js calls invoke("{name}") and the app does not have it'
@@ -2267,6 +2267,22 @@ def test_the_agent_sheet_calls_only_commands_the_app_has_and_proves_the_owner_fi
     typed = _rust_function("agent_approve_password")
     assert '"--password-stdin"' in typed and "Zeroizing::new(password)" in typed
     assert "password.as_str()" not in typed.split("agent_json(")[1].split("line.as_str()")[0], "the password is on argv"
+
+
+def test_a_plugins_request_is_answered_through_the_same_sheet_and_nothing_else():
+    """The PassBook plugin's link (passbook://agent) names a request and grants nothing: it opens the sheet above, and
+    what lets the app in is still the number, then Touch ID or the password."""
+    page, sheet, rust = (path.read_text(encoding="utf-8") for path in (UI, AGENT_UI, RUST))
+    assert 'events.listen("passbook://plugin", () => addAgent.loadConnect())' in page
+    assert "await addAgent.loadConnect();" in page, "a link that started PassBook came before the window could hear it"
+    link = rust[rust.index("if plugin::remember(url)"):]
+    assert "show_window(app)" in link[:200]
+    answer = _rust_function("agent_connect")
+    assert '"connect"' in answer and '"approve"' not in answer
+    load = sheet[sheet.index("async function loadConnect()"):sheet.index("async function loadChoices()")]
+    assert '"agent_connect"' not in load and "makeInvite" not in load, "opening the link answers nothing by itself"
+    # A relay in the middle of a plugin can read requests; a message pasted into an agent is sealed end to end.
+    assert sheet.index("PassBook's relay can read requests") < sheet.index("Requests and answers are end-to-end encrypted.")
 
 
 SHARE_UI = REPO / "app" / "ui" / "sharekey.js"

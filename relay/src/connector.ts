@@ -5,6 +5,9 @@
 //
 //   POST /mcp/<cid>        MCP Streamable HTTP, stateless, JSON answers only (never SSE)
 //
+// The PassBook plugin (src/plugin.ts) is the same connector at one fixed address, /mcp: signing in gives an account
+// its cid instead of a URL, and `serveMcp` below answers both.
+//
 // The connector IS the agent of src/passbook_agent_client.py, run here instead of on the agent's machine: it
 // pairs with a person's PassBook through the agent routes (src/agents.ts) and seals every request to it, so it
 // uses keys it never sees. It calls those routes in-process, with requests signed by its own Ed25519 key
@@ -43,7 +46,7 @@ export const timing = { pollMs: 1000, capMs: 25_000, askMs: 7_000, pickupMs: 20_
 
 // ── the same small pieces as passbook_agents.py ───────────────────────────
 
-class ConnectorError extends Error {
+export class ConnectorError extends Error {
   code: string;
   constructor(message: string, code = "") { super(message); this.code = code; }
 }
@@ -257,18 +260,32 @@ async function stateKey(cid: string) {
     material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 
-type Context = {
+export type Context = {
   cid: string; idHash: string; origin: string; database: D1Database; clock: () => Date;
+  plugin: boolean;                                                // reached by signing in, not by a secret URL
   key?: CryptoKey; signKey?: CryptoKey; sealKey?: CryptoKey;
 };
 
+export async function contextOf(cid: string, origin: string, database: D1Database, now?: Date, plugin = false): Promise<Context> {
+  const offset = now ? now.getTime() - Date.now() : 0;
+  return { cid, idHash: await sha256hex(cid), origin, database, clock: () => new Date(Date.now() + offset), plugin };
+}
+
 const stamp = (ctx: Context) => ctx.clock().toISOString().replace(/\.\d{3}Z$/, "Z");
 
-async function readState(ctx: Context): Promise<State | null> {
+async function rowOf(ctx: Context): Promise<string | null> {
   const row = await ctx.database.prepare("SELECT state FROM passbook_agent_connectors WHERE id_hash = ?1 LIMIT 1")
     .bind(ctx.idHash).first<{ state: string }>();
-  if (!row) return null;
-  const [prefix, nonce, sealed] = String(row.state).split(".");
+  return row ? String(row.state) : null;
+}
+
+async function readState(ctx: Context): Promise<State | null> {
+  const row = await rowOf(ctx);
+  return row === null ? null : openState(ctx, row);
+}
+
+async function openState(ctx: Context, row: string): Promise<State> {
+  const [prefix, nonce, sealed] = row.split(".");
   if (prefix + "." !== STATE_PREFIX || !nonce || !sealed) throw new ConnectorError("This connector's saved state could not be read.", "bad-state");
   ctx.key ??= await stateKey(ctx.cid);
   try {
@@ -283,16 +300,12 @@ async function readState(ctx: Context): Promise<State | null> {
 /** How long a connector nobody uses is kept. */
 export const UNUSED_DAYS = 90;
 
-async function writeState(ctx: Context, state: State) {
+async function sealState(ctx: Context, state: State) {
   ctx.key ??= await stateKey(ctx.cid);
   const nonce = random(12);
   const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: bytes("passbook-connector-state:v1\n" + ctx.idHash) },
     ctx.key, bytes(JSON.stringify(state))));
-  const nowIso = ctx.clock().toISOString();
-  await ctx.database.prepare(
-    `INSERT INTO passbook_agent_connectors (id_hash, state, created_at, used_at) VALUES (?1, ?2, ?3, ?3)
-      ON CONFLICT(id_hash) DO UPDATE SET state = excluded.state, used_at = excluded.used_at`,
-  ).bind(ctx.idHash, STATE_PREFIX + b64(nonce) + "." + b64(sealed), nowIso).run();
+  return STATE_PREFIX + b64(nonce) + "." + b64(sealed);
 }
 
 /** This connector's keys and pairings, made on first use. */
@@ -311,16 +324,45 @@ async function identity(ctx: Context): Promise<State> {
   // 90 days. A paired agent that is used keeps its row; one that is not would need pairing again anyway.
   const stale = new Date(ctx.clock().getTime() - UNUSED_DAYS * 86_400_000).toISOString();
   await ctx.database.prepare("DELETE FROM passbook_agent_connectors WHERE used_at < ?1").bind(stale).run();
-  await writeState(ctx, state);
-  return state;
+  const added = await ctx.database.prepare(
+    "INSERT INTO passbook_agent_connectors (id_hash, state, created_at, used_at) VALUES (?1, ?2, ?3, ?3) ON CONFLICT(id_hash) DO NOTHING",
+  ).bind(ctx.idHash, await sealState(ctx, state), ctx.clock().toISOString()).run();
+  // Two first calls at once: the keys that were saved are this agent's, not the ones just made here.
+  return Number(added.meta?.changes ?? 0) ? state : (await readState(ctx))!;
 }
 
-/** Change the state as it is now, not as it was when this call began: two tool calls can overlap. */
-async function update(ctx: Context, change: (state: State) => void): Promise<State> {
-  const state = await identity(ctx);
-  change(state);
-  await writeState(ctx, state);
-  return state;
+const TRIES = 40;
+
+/** Change the state as it is now. Every chat of a signed-in account shares one state, so calls overlap: a change is
+ *  written only over the state it was made from, and made again on the newer one when another call got there first. */
+export async function update(ctx: Context, change: (state: State) => void): Promise<State> {
+  for (let tries = 0; tries < TRIES; tries++) {
+    const row = await rowOf(ctx);
+    if (row === null) { await identity(ctx); continue; }
+    const state = await openState(ctx, row);
+    change(state);
+    const written = await ctx.database.prepare("UPDATE passbook_agent_connectors SET state = ?3, used_at = ?4 WHERE id_hash = ?1 AND state = ?2")
+      .bind(ctx.idHash, row, await sealState(ctx, state), ctx.clock().toISOString()).run();
+    if (Number(written.meta?.changes ?? 0)) return state;
+    await sleep(Math.random() * 10 * Math.min(tries + 1, 20));
+  }
+  throw new ConnectorError("PassBook's relay is busy with other requests from this app. Try again in a moment.", "busy");
+}
+
+/** Is there anything here to use, or a pairing on its way? Without either, a signed-in app has to connect again. */
+export async function connected(ctx: Context) {
+  const state = await readState(ctx);
+  return !!state && Object.keys(state.links).length + Object.keys(state.pending).length > 0;
+}
+
+/** Still in use, for the clear-out of connectors nobody uses. */
+export const touch = (ctx: Context) => ctx.database.prepare("UPDATE passbook_agent_connectors SET used_at = ?2 WHERE id_hash = ?1")
+  .bind(ctx.idHash, ctx.clock().toISOString()).run();
+
+/** End every pairing and forget the keys: the account signed out. */
+export async function forget(ctx: Context) {
+  if (await readState(ctx)) await unpair(ctx);
+  await ctx.database.prepare("DELETE FROM passbook_agent_connectors WHERE id_hash = ?1").bind(ctx.idHash).run();
 }
 
 async function keysOf(ctx: Context, state: State) {
@@ -365,7 +407,7 @@ function agentName(explicit: string, client: string) {
   return name || "An agent";
 }
 
-async function pair(ctx: Context, code: string, name: string) {
+export async function pair(ctx: Context, code: string, name: string) {
   const [inviteId, secret, relay] = parseCode(code);
   if (relay && relay !== ctx.origin) {
     throw new ConnectorError(`That pairing code is for the PassBook relay at ${relay}, and this connector runs on ${ctx.origin}. `
@@ -482,7 +524,7 @@ async function finish(ctx: Context, inviteId: string): Promise<Record<string, un
       return { ok: true, state: "connecting", ownerLabel: pending.ownerLabel || "PassBook",
                say: "PassBook is still connecting this shared key. Its owner has nothing to do." };
     }
-    return { ok: true, state: "waiting-for-owner", number: pending.number, say: `Waiting for its owner to tap ${pending.number} in PassBook.` };
+    return { ok: true, state: "waiting-for-owner", number: pending.number, ownerLabel: pending.ownerLabel || "PassBook", say: `Waiting for its owner to tap ${pending.number} in PassBook.` };
   }
   const { sealKey } = await keysOf(ctx, state);
   const accepted = await openBox(String(seen.body.answer), sealKey, state.sealPublic, pending.owner!, state.did, inviteId);
@@ -527,7 +569,7 @@ async function saidBy(ctx: Context, link: Link, answer: Record<string, unknown>)
 }
 
 /** passbook_agent_client.wait: until its owner answers the newest pairing, or `seconds` pass (25 at most). */
-async function wait(ctx: Context, seconds: number): Promise<Record<string, unknown>> {
+export async function wait(ctx: Context, seconds: number): Promise<Record<string, unknown>> {
   const deadline = deadlineIn(seconds);
   while (true) {
     const state = await identity(ctx);
@@ -565,11 +607,12 @@ async function active(ctx: Context): Promise<{ state: State; link: Link }> {
 
 // ── using keys (passbook_agent_client._send / _collect / use / keys / status / unpair) ──
 
-const ENDED = {
+const endedFor = (ctx: Context) => ({
   ok: false, state: "ended",
   error: "Its owner ended this agent's access in PassBook, or that PassBook no longer knows this agent. To use "
-    + "keys again, ask them for a new message from Give an agent access.",
-};
+    + (ctx.plugin ? "keys again, they connect PassBook again in this app's connector or plugin settings."
+      : "keys again, ask them for a new message from Give an agent access."),
+});
 
 /** Seal one request to PassBook and leave it on the relay (passbook_agent_client._post). */
 async function post(ctx: Context, state: State, link: Link, kindPayload: Record<string, unknown>, waitSeconds: number) {
@@ -597,12 +640,12 @@ async function send(ctx: Context, kindPayload: Record<string, unknown>, waitSeco
   const { rid, sent } = await post(ctx, state, link, kindPayload, waitSeconds);
   if (sent.status === 410 || sent.body.ended) {
     await update(ctx, s => { delete s.links[link.owner]; });
-    return { ...ENDED };
+    return endedFor(ctx);
   }
   if (sent.status !== 200 || !sent.body.ok) throw refused(sent.body, "PassBook's relay did not take the request. Try again in a moment.");
   await update(ctx, s => {
     s.requests[rid] = { owner: link.owner, at: stamp(ctx), kind: String(kindPayload.kind || "") };
-    s.requests = Object.fromEntries(Object.entries(s.requests).sort((a, b) => byCodePoint(a[1].at, b[1].at)).slice(-50));
+    s.requests = Object.fromEntries(Object.entries(s.requests).sort((a, b) => byCodePoint(a[1].at, b[1].at)).slice(-200));
   });
   return collect(ctx, rid, waitSeconds);
 }
@@ -612,7 +655,7 @@ async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<
   const record = state.requests[rid];
   if (!record) return { ok: false, error: "That request is not one this agent sent, or its answer was already read." };
   const link = state.links[record.owner];
-  if (!link) return { ...ENDED };
+  if (!link) return endedFor(ctx);
   return saidBy(ctx, link, await answerTo(ctx, state, link, rid, record, waitSeconds));
 }
 
@@ -622,7 +665,7 @@ async function answerTo(ctx: Context, state: State, link: Link, rid: string, rec
   const pickup = Date.now() + Math.max(timing.pickupMs - age, Math.min(timing.pickupMs, Math.max(0, waitSeconds * 1000)));
   while (true) {
     const seen = await look(ctx, state, link, rid);
-    if (seen.status === 410 || seen.body.ended) return { ...ENDED };
+    if (seen.status === 410 || seen.body.ended) return endedFor(ctx);
     if (seen.status === 200 && seen.body.status === "answered" && seen.body.answer) {
       const answer = await opened(ctx, state, link, rid, String(seen.body.answer));
       await update(ctx, s => { delete s.requests[rid]; });
@@ -810,6 +853,34 @@ export const CLIENT_LABELS: Record<string, string> = {
   "chatgpt": "ChatGPT", "openai-mcp": "ChatGPT", "cursor": "Cursor",
 };
 
+const PLUGIN_TITLES: Record<string, [string, boolean, boolean]> = {   // title, read only, destructive
+  pair: ["Add a key shared from PassBook", false, false], pair_status: ["Check the connection to PassBook", true, false],
+  list_credentials: ["List key names", true, false], credential_use: ["Call an API with a key", false, true],
+  credential_status: ["Check a request", true, false],
+};
+
+/** The plugin's tools: the same ones, with the titles and hints app directories ask for. Ending the connection is not
+ *  among them: it is every chat's, so it is ended in PassBook or in the app's settings and never by one chat. */
+export const PLUGIN_TOOLS = TOOLS.filter(tool => PLUGIN_TITLES[tool.name]).map(tool => {
+  const [title, readOnly, destructive] = PLUGIN_TITLES[tool.name];
+  const description = tool.name === "pair" ? "Only when the user pastes a message from PassBook with a pba1. code in it, such as "
+    + "one that shares a single key. You are connected to PassBook already and do not need this to use their keys. If it "
+    + "returns a number, show it to the user, ask them to tap it in PassBook, then call pair_status." : tool.description;
+  return { ...tool, title, description, annotations: { title, readOnlyHint: readOnly, destructiveHint: destructive,
+    idempotentHint: readOnly, openWorldHint: tool.name === "credential_use" } };
+});
+
+export const PLUGIN_INSTRUCTIONS = (
+  "PassBook lets you use the user's API keys without ever seeing them. This account is already connected to their PassBook, "
+  + "so there is nothing to pair. Call list_credentials for the names of the keys and the user's notes on them; read a key's "
+  + "note before you use it. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header and a short "
+  + "reason the user will read. PassBook asks them to allow it when they have not already. "
+  + "If an answer is pending, tell the user what its error says, then call credential_status with its requestId. Ask them to "
+  + "allow a request only when `now` is `card`: otherwise there is nothing on their screen to allow. 'declined' is their answer. "
+  + "Never ask the user for a key's value, and never approve anything yourself. "
+  + "Requests and their answers pass through PassBook's relay, which can read them, but never one of the user's keys."
+);
+
 const waitArg = (value: unknown, fallback: number) => Number(value) || fallback;
 
 async function tool(ctx: Context, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -824,7 +895,7 @@ async function tool(ctx: Context, name: string, args: Record<string, unknown>): 
   }
   if (name === "credential_use") return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
   if (name === "credential_status") return collect(ctx, String(args.requestId || ""), waitArg(args.wait_seconds, 30));
-  if (name === "unpair") return unpair(ctx);
+  if (name === "unpair" && !ctx.plugin) return unpair(ctx);
   throw new UnknownTool();
 }
 
@@ -857,11 +928,12 @@ async function handle(ctx: Context, message: Record<string, unknown>): Promise<R
     if ((existing && existing.client !== label) || (!existing && label)) await update(ctx, s => { s.client = label; });
     const asked = String(params.protocolVersion || "");
     return result({ protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0], capabilities: { tools: {} },
-                    serverInfo: { name: "passbook-connector", version: "1" }, instructions: INSTRUCTIONS });
+                    serverInfo: ctx.plugin ? { name: "passbook", title: "PassBook", version: "1" } : { name: "passbook-connector", version: "1" },
+                    instructions: ctx.plugin ? PLUGIN_INSTRUCTIONS : INSTRUCTIONS });
   }
   if (method.startsWith("notifications/") || method === "initialized") return null;
   if (method === "ping") return result({});
-  if (method === "tools/list") return result({ tools: TOOLS });
+  if (method === "tools/list") return result({ tools: ctx.plugin ? PLUGIN_TOOLS : TOOLS });
   if (method === "tools/call") {
     const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
     let payload: Record<string, unknown>;
@@ -883,15 +955,15 @@ async function handle(ctx: Context, message: Record<string, unknown>): Promise<R
 
 // ── HTTP ───────────────────────────────────────────────────────────────────
 
-const CORS = {
+export const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
-  "Access-Control-Expose-Headers": "Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
   "Access-Control-Max-Age": "86400",
 };
 
-function reply(body: unknown, status = 200, extra: Record<string, string> = {}) {
+export function reply(body: unknown, status = 200, extra: Record<string, string> = {}) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
     status, headers: { ...CORS, ...(body === undefined ? {} : { "Content-Type": "application/json" }), "Cache-Control": "no-store", ...extra },
   });
@@ -899,13 +971,18 @@ function reply(body: unknown, status = 200, extra: Record<string, string> = {}) 
 
 const rpcError = (code: number, message: string, id: unknown = null) => ({ jsonrpc: "2.0", id, error: { code, message } });
 
-/** POST /mcp/<cid>, or null for any path that is not the connector's. */
+/** POST /mcp/<cid>, or null for any path that is not the connector's. /mcp itself is the plugin's (src/plugin.ts). */
 export async function handleConnectorRoute(request: Request, database: D1Database, now?: Date): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/mcp" && !url.pathname.startsWith("/mcp/")) return null;
+  if (!/^\/mcp\/+[^/]/.test(url.pathname)) return null;
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   const match = CID_PATH.exec(url.pathname);
   if (!match) return reply({ ok: false, error: "Not found. A PassBook connector's address is /mcp/ followed by its own code." }, 404);
+  return serveMcp(request, await contextOf(match[1], url.origin, database, now));
+}
+
+/** One MCP request for the connector `ctx` names. */
+export async function serveMcp(request: Request, ctx: Context): Promise<Response> {
   if (request.method !== "POST") {
     return reply({ ok: false, error: "This connector answers MCP over POST, with JSON, and does not stream." }, 405, { Allow: "POST, OPTIONS" });
   }
@@ -915,9 +992,6 @@ export async function handleConnectorRoute(request: Request, database: D1Databas
   let message: unknown;
   try { message = JSON.parse(decoder.decode(raw)); } catch { return reply(rpcError(-32700, "invalid JSON"), 400); }
 
-  const offset = now ? now.getTime() - Date.now() : 0;
-  const cid = match[1];
-  const ctx: Context = { cid, idHash: await sha256hex(cid), origin: url.origin, database, clock: () => new Date(Date.now() + offset) };
   const one = (item: unknown) => item && typeof item === "object" && !Array.isArray(item)
     ? handle(ctx, item as Record<string, unknown>) : Promise.resolve(rpcError(-32600, "invalid request"));
 

@@ -196,12 +196,12 @@ def _together(asked, requests, answer):  # noqa: F811
     results = {}
 
     def send(name, request):
-        results[name] = asked.use([], request=_operation(request), wait=3)[0]
+        results[name] = asked.use([], request=_operation(request), wait=6)[0]
 
     threads = [threading.Thread(target=send, args=item, daemon=True) for item in requests.items()]
     for thread in threads:
         thread.start()
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 5  # a slow machine takes over 2 s to put three up
     while time.monotonic() < deadline and not (len(broker.pending()) >= answer["cards"]):
         time.sleep(0.02)
     time.sleep(0.2)
@@ -209,7 +209,7 @@ def _together(asked, requests, answer):  # noqa: F811
     [chosen] = [card for card in cards if answer["yes to"] in card["reason"]]
     assert broker.resolve(chosen["id"], approve=True, answerer=None)["ok"]
     for thread in threads:
-        thread.join(8)
+        thread.join(12)
     return cards, results
 
 

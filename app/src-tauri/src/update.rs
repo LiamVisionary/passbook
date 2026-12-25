@@ -33,7 +33,7 @@
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Where a person gets a release by hand, for the one install that cannot
 /// replace itself.
@@ -120,29 +120,64 @@ fn mac_asset(url: &str, version: &str, arch: &str) -> bool {
     url == format!("https://github.com/LiamVisionary/passbook/releases/download/v{version}/PassBook_{version}_{chip}.app.tar.gz")
 }
 
-async fn idle(app: &AppHandle) -> bool {
-    let inactive = || app.get_webview_window("main").is_some_and(|w| matches!(w.is_focused(), Ok(false)));
-    if !automatic(app) || !inactive() { return false; }
+/// How long a downloaded release is kept before the newest one is asked for again.
+const KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// A release that was downloaded and verified, waiting for a quiet moment. It used to be thrown away when the
+/// service was busy again by the end of its download, so the next try began with the whole download and
+/// needed two quiet moments, one on each side of it.
+struct Waiting<T>(std::sync::Mutex<Option<(std::time::Instant, T)>>);
+
+impl<T> Waiting<T> {
+    const fn none() -> Self { Self(std::sync::Mutex::new(None)) }
+
+    fn keep(&self, since: std::time::Instant, release: T) {
+        if let Ok(mut held) = self.0.lock() { *held = Some((since, release)); }
+    }
+
+    /// Takes it out, with the moment it was downloaded. One kept too long is dropped.
+    fn take(&self, now: std::time::Instant) -> Option<(std::time::Instant, T)> {
+        self.0.lock().ok()?.take().filter(|(since, _)| now.saturating_duration_since(*since) < KEPT)
+    }
+}
+
+static DOWNLOADED: Waiting<(Update, Vec<u8>)> = Waiting::none();
+
+fn inactive(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| matches!(w.is_focused(), Ok(false)))
+}
+
+/// Whether this copy may replace itself without being asked: the setting is on, nobody is in its window, and
+/// it is where an installed app belongs.
+fn unattended(app: &AppHandle) -> bool {
+    if !automatic(app) || !inactive(app) { return false; }
     // Never attempt an automatic replacement from a disk image or a developer build.
     let Ok(exe) = std::env::current_exe() else { return false };
     let Some(dir) = exe.ancestors().nth(4) else { return false };
-    if dir != std::path::Path::new("/Applications")
-        && !super::home().is_some_and(|h| h.join("Applications") == dir) {
-        return false;
-    }
+    dir == std::path::Path::new("/Applications") || super::home().is_some_and(|h| h.join("Applications") == dir)
+}
+
+/// Nothing is using the service, and nobody came to the window while it was asked.
+async fn idle(app: &AppHandle) -> bool {
     let clear = tauri::async_runtime::spawn_blocking(|| {
         super::run_json(&["broker", "maintenance"]).is_ok_and(|s| s["idle"] == true)
     }).await.unwrap_or(false);
-    clear && inactive() && automatic(app)
+    clear && unattended(app)
 }
 
-/// Download uses Tauri's pinned signature verification. A busy Mac can become
-/// active during that download, so check again before changing any files.
+/// Download uses Tauri's pinned signature verification. A busy Mac can be active
+/// by the end of that download: the verified release is then kept for the next
+/// quiet moment, and no file changes before one.
 pub async fn install(app: &AppHandle, background: bool) -> Result<Option<String>, String> {
     if !replaces_itself() {
         return Err("This copy was installed as a package. Install the new package from the releases page.".into());
     }
-    if background && !idle(app).await { return Ok(None); }
+    if background {
+        if !unattended(app) { return Ok(None); }
+        if let Some((since, (update, data))) = DOWNLOADED.take(std::time::Instant::now()) {
+            return install_when_idle(app, since, update, data).await;
+        }
+    }
     let updater = app.updater_builder().timeout(std::time::Duration::from_secs(120)).build()
         .map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
@@ -154,9 +189,35 @@ pub async fn install(app: &AppHandle, background: bool) -> Result<Option<String>
         return Err("The release does not match this Mac.".into());
     }
     let data = update.download(|_, _| {}, || {}).await.map_err(|error| format!("Could not verify the download. {error}"))?;
-    if background && !idle(app).await { return Ok(None); }
+    if background { return install_when_idle(app, std::time::Instant::now(), update, data).await; }
+    put_in_place(&update, data)
+}
+
+async fn install_when_idle(app: &AppHandle, since: std::time::Instant, update: Update, data: Vec<u8>)
+        -> Result<Option<String>, String> {
+    if !idle(app).await {
+        DOWNLOADED.keep(since, (update, data));
+        return Ok(None);
+    }
+    put_in_place(&update, data)
+}
+
+fn put_in_place(update: &Update, data: Vec<u8>) -> Result<Option<String>, String> {
     update.install(data).map_err(|error| format!("The update could not be installed: {error}"))?;
-    Ok(Some(version))
+    Ok(Some(update.version.clone()))
+}
+
+#[test]
+fn a_downloaded_release_waits_for_a_quiet_moment_but_not_forever() {
+    let (held, start) = (Waiting::none(), std::time::Instant::now());
+    assert!(held.take(start).is_none());
+    held.keep(start, "1.2.4");
+    // Taken, found busy, kept again: its age still counts from the download.
+    let (since, release) = held.take(start + KEPT / 2).expect("kept");
+    assert_eq!(release, "1.2.4");
+    held.keep(since, release);
+    assert!(held.take(start + KEPT).is_none(), "an hour old: ask for the newest release again");
+    assert!(held.take(start).is_none(), "and it is let go");
 }
 
 #[test]

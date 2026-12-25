@@ -4995,6 +4995,8 @@ Use the copy button to put it on the clipboard."
       autoRetryAfter = Date.now() + 15 * 60 * 1000;
     } finally {
       v.working = "";
+      // Tried again at the next quiet moment (readQueue), and no more often than this.
+      autoRetryAfter = Math.max(autoRetryAfter, Date.now() + 10 * 1000);
       if (page === "updates") paint();
     }
   }
@@ -10260,7 +10262,7 @@ Use the copy button to put it on the clipboard."
     readingQueue = true;
     const previous = queueError;
     try {
-      const { pending, sync, sending } = await invoke("request_queue");
+      const { pending, sync, sending, activeCalls } = await invoke("request_queue");
       if (sync && state?.broker) {
         const changed = JSON.stringify(sync) !== JSON.stringify(state.broker.sync);
         state.broker.sync = sync;
@@ -10271,6 +10273,9 @@ Use the copy button to put it on the clipboard."
       if (!Array.isArray(pending) || settling || focusReq.busy) return;
       queueError = false;
       announce(pending);
+      // Where agents use keys all day the service is quiet for seconds at a time, and a look once a minute
+      // kept missing it: on 2026-12-26 a published update waited nearly half an hour. So it is tried when it is quiet.
+      if (!pending.length && activeCalls === 0) void updateWhenIdle();
       const moved = JSON.stringify(sending || []) !== JSON.stringify(state.broker?.sending || []);
       if (!previous && !moved && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) { presentWaiting(); return; }
       state.broker = { ...state.broker, pending, sending: sending || [], running: true };

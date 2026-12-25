@@ -2,6 +2,7 @@
 """Service updates use an existing local collector, never a fleet update."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,6 +95,25 @@ def test_maintenance_distinguishes_finished_commands_from_live_work(active, pend
                "grants": {"ok": True, "grants": grants}}
     module = SimpleNamespace(_ask=lambda payload, **kw: replies[payload["op"]])
     assert cli._maintenance_status(module)["idle"] is idle
+
+
+def test_the_queue_the_window_reads_says_whether_calls_are_open(monkeypatch, tmp_path, capsys):
+    """The window tries a waiting update when this is 0. It used to look once a minute, and on a Mac whose agents
+    leave the service quiet for seconds at a time a published release waited nearly half an hour (2026-12-26)."""
+    import passbook_broker as broker
+
+    def queue():
+        assert cli.main(["approve", "--json", "--with-sync"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.setattr(broker, "_ask", lambda payload, **kw: broker._handle(payload, tmp_path, None))
+    before = queue()["activeCalls"]
+    with broker.active_call():
+        assert queue()["activeCalls"] == before + 1
+    assert queue()["activeCalls"] == before
+    # An older service does not say, and that is never read as quiet.
+    monkeypatch.setattr(broker, "_ask", lambda payload, **kw: {"ok": True, "pending": []})
+    assert "activeCalls" not in queue()
 
 
 def test_failure_to_stop_is_not_reported_as_a_restart(monkeypatch, capsys):

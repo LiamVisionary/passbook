@@ -9098,6 +9098,8 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if not args.id:
         if as_json:
             print(json.dumps({"pending": waiting, "sending": queue.get("sending") or [],
+                              # Left out for a service too old to say: the window must not read that as quiet.
+                              **({"activeCalls": queue["activeCalls"]} if "activeCalls" in queue else {}),
                               **({"sync": queue.get("sync")} if with_sync else {})}))
             return 0
         if not waiting:

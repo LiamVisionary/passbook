@@ -5187,7 +5187,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _guardsync(payload, root, caller)
     if operation == "pending":
         progress = {"sync": _LIVE.status()} if payload.get("sync") and _LIVE else {}
-        return {"ok": True, "pending": pending(kept=bool(payload.get("kept"))), "sending": _sending(), **progress}
+        return {"ok": True, "pending": pending(kept=bool(payload.get("kept"))), "sending": _sending(),
+                "activeCalls": _active_calls(), **progress}
     if operation == "owner-copy":
         return _owner_copy(payload, root, caller)
     if operation == "repair-plaintext":

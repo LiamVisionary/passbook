@@ -60,7 +60,7 @@ async function check() {
             case "state":
               if (sessionStorage.getItem("failed-boot")) throw new Error("Service unavailable");
               return JSON.parse(JSON.stringify(state));
-            case "request_queue": return { pending: state.broker.pending.slice(), sync: JSON.parse(JSON.stringify(state.broker.sync)) };
+            case "request_queue": return { pending: state.broker.pending.slice(), activeCalls: window.activeCalls, sync: JSON.parse(JSON.stringify(state.broker.sync)) };
             case "sync_status": return { pairing: { ready: true }, devices: [
               { host: "hivemindos-laptop", reachable: true, pairing: { ...card, pairedHere: false } },
             ] };
@@ -199,6 +199,25 @@ async function check() {
       return window.updates.length > 0;
     }, null, { timeout: 3000 });
     assert.deepEqual(await page.evaluate(() => window.updates), [{ automatic: true, appOnly: true }]);
+    // A quiet service is taken at once, by the queue read every two seconds, not at the next minute's look. On
+    // 2026-12-26 a release waited nearly half an hour on a Mac whose agents left the service quiet for seconds.
+    const tries = calls => page.evaluate(async n => {
+      window.activeCalls = n; await window.pollQueue(); await new Promise(done => setTimeout(done, 50));
+      return window.updates.length;
+    }, calls);
+    const later = seconds => page.evaluate(s => {
+      const clock = window.clockBefore ||= Date.now, by = window.clockSkips = (window.clockSkips || 0) + s * 1000;
+      Date.now = () => clock.call(Date) + by;
+    }, seconds);
+    assert.equal(await tries(0), 1, "not twice within ten seconds");
+    await later(11);
+    assert.equal(await tries(1), 1, "a call is open");
+    assert.equal(await tries(undefined), 1, "an older service does not say");
+    assert.equal(await tries(0), 2, "quiet: tried at once");
+    await later(11);
+    await page.evaluate(() => { window.foreground = true; });
+    assert.equal(await tries(0), 2, "somebody is in the window");
+    await page.evaluate(() => { window.updates.length = 1; window.activeCalls = undefined; Date.now = window.clockBefore; });
     await page.evaluate(() => { window.foreground = true; });
     await page.click("[data-page=settings]");
     await page.click("[data-goto=broker]", { timeout: 4000 });
@@ -270,6 +289,7 @@ async function check() {
     // (2026-12-20 18:48 UTC: paired at :32, asked at :50, and the request ran out behind that sheet).
     await page.click("[data-page=keys]");
     await page.click("[data-add-agent]");
+    await page.click('[data-ag-app=""]');
     await page.click("[data-ag-continue]");
     await page.getByText("is connected").waitFor({ timeout: 6000 });
     await arrives("first-ask");

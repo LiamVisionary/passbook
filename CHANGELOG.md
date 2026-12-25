@@ -4,6 +4,16 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### An update is installed at the first quiet moment, not at a lucky one
+
+- **Automatic updates no longer wait for a coincidence.** PassBook replaces itself only while nothing is using it,
+  but it looked for that moment once a minute, and then needed a second one right after its download, which it threw
+  away when the second was missed. Where agents use keys all day the service is quiet for seconds at a time, so on
+  2026-12-26 a published update waited nearly half an hour on such a Mac. The window now tries as soon as the last open
+  call ends (it already reads the queue every two seconds), and a downloaded, verified release is kept for up to an hour
+  between tries. What it waits for is unchanged: automatic updates on, nobody in PassBook's window, no request
+  waiting, and no call or approved command running.
+
 ## [1.10.103] — 2026-12-26
 
 ### Sign a transaction an agent proposes, without giving it the key

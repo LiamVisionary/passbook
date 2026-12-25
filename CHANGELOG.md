@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.102] — 2026-12-25
+
 ### A request asks once, and never takes your keyboard
 
 - **A new request no longer brings PassBook's window to the front** while you work in something else. Since the notch, a

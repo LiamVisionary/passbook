@@ -1088,6 +1088,15 @@ def _answer_refusal(parties: Iterable[int], answerer: Mapping[str, Any] | None, 
 
 APP_BUNDLE_ID = "app.hivemindos.passbook"
 
+def _window_is_running() -> bool:
+    """Whether this person's PassBook app is already open here (its window may well be closed)."""
+    try:
+        return subprocess.run(["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), "passbook-app"],
+                              capture_output=True, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _wake_the_window() -> bool:
     """Start PassBook without bringing it forward. True if it is now running.
 
@@ -1099,9 +1108,16 @@ def _wake_the_window() -> bool:
     `-g` leaves the focus where it is and `-j` starts it hidden, so a request
     that arrives mid-sentence does not take the keyboard away from whatever you
     were typing into. The notification is what brings it forward, when you ask.
+
+    Only when it is not running. To an app that is, macOS delivers `open` as a click on its Dock icon, whatever
+    the flags, and since the notch (2026-12-24) PassBook answers that click by showing and
+    focusing its window: every request took the keyboard. Liam, 2026-12-25: "keeps focusing the damn passbook
+    menu i cant work". A running PassBook watches the queue by itself and asks in its notch or a banner.
     """
     if os.environ.get("PASSBOOK_NO_LAUNCH"):
         return False
+    if _window_is_running():
+        return True
     try:
         # Without the agent markers this broker may have inherited (it is often
         # started from an agent's shell): the window `open` starts inherits this

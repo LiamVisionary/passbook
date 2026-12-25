@@ -105,6 +105,7 @@ def _use_broker_for_sealed_values(app: str, reason: str, only: Iterable[str] = (
     # Which names the broker opened: it records those reads itself, so `run`
     # records only the rest (see `_record_run_reads`).
     brokered: set[str] = set()
+    settled: set[str] = set()
     try:
         import passbook_broker
     except ImportError:
@@ -116,12 +117,16 @@ def _use_broker_for_sealed_values(app: str, reason: str, only: Iterable[str] = (
         # With `--only`, ask for those keys and no others: the rest would be
         # dropped before the child saw them, but the broker would still have
         # opened them — and recorded a read — for a command that never asked.
+        # A key its owner has just said no to (or left unanswered) stays shut for the rest of this command: the
+        # next file that holds it, or the next read of this one, must not put the same card back up.
         sealed = [name for name, value in values.items()
-                  if str(value).startswith("hive-sealed:") and (not wanted or name in wanted)]
+                  if str(value).startswith("hive-sealed:") and (not wanted or name in wanted)
+                  and name not in settled]
         if not sealed:
             return values
         brokered.update(sealed)
         granted = passbook_broker.request_through_broker(sealed, app=app, reason=reason) or {}
+        settled.update(name for name in passbook_broker.owner_said(sealed) if name not in granted)
         opened = {name: value for name, value in values.items()
                   if not str(value).startswith("hive-sealed:")}
         opened.update(granted)
@@ -4004,27 +4009,63 @@ def _balance_values(app: str, wanted: list[str], reason: str = BALANCES_REASON) 
     """
     if os.environ.get("PASSBOOK_GRANT"):
         return {name: os.environ.get(name, "") for name in wanted}, set(wanted)
+    # One reading is one question. Keys only a run can be handed (a guarded one, or any on a machine that seals
+    # reads) are asked about as that run and nothing before it: a plain read asked for them first, was refused
+    # them whatever the owner answered, and the run then asked again. Liam, 2026-12-25, got the 43-key card back
+    # two seconds after Deny; Allow would have brought it back too.
+    run_only, guarded = _needs_a_run(wanted)
+    if run_only:
+        again = _rerun_under_grant(app, reason, wanted, guarded=guarded)
+        if again is not None:
+            return again
+    try:
+        import passbook_broker
+
+        passbook_broker.forget_owner_said()  # an answer belongs to one reading
+    except ImportError:
+        pass
     brokered = _use_broker_for_sealed_values(app, reason, wanted) or set()
     values: dict[str, str] = {}
     for path in passbook._scoped_paths():
         values.update({name: value for name, value in passbook._read(path).items() if name in wanted})
-    # Sealed, or not handed over at all (a guarded key is left out of a plain read).
-    shut = [name for name in wanted if not values.get(name) or str(values[name]).startswith("hive-sealed:")]
+    # Sealed, or not handed over at all. One its owner has answered for is settled: asking again is not a repair.
+    settled = _owner_said(wanted)
+    shut = [name for name in wanted if name not in settled
+            and (not values.get(name) or str(values[name]).startswith("hive-sealed:"))]
     if shut:
-        # A guarded key (Stripe's, here) is opened only inside a process the broker starts, even on a
-        # machine whose reads are open: run this reading again as that process, as `run` would.
-        try:
-            import passbook_access as access
-            import passbook_broker
-            import passbook_grant
-
-            guarded = bool(set(passbook_grant.guarded(access.read_policy())).intersection(shut)) and passbook_broker.running()
-        except ImportError:
-            guarded = False
-        again = _rerun_under_grant(app, reason, wanted, guarded=guarded)
+        again = _rerun_under_grant(app, reason, [name for name in wanted if name not in settled],
+                                   guarded=bool(_guarded_keys(shut)) and _broker_running())
         if again is not None:
             return again
     return values, brokered
+
+
+def _broker_running() -> bool:
+    try:
+        import passbook_broker
+    except ImportError:
+        return False
+    return bool(passbook_broker.running())
+
+
+def _needs_a_run(wanted: Iterable[str]) -> tuple[bool, bool]:
+    """Whether some of these keys, as they stand in the store, reach only a process the broker starts, and
+    whether that is because of a guard. Judged on the files alone, so finding out asks nobody anything."""
+    names, closed = set(wanted), set()
+    for path in passbook._scoped_paths():
+        try:
+            held = passbook.parse_env_text(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        closed.update(name for name, value in held.items()
+                      if name in names and str(value).startswith("hive-sealed:"))
+    if not closed or not _broker_running():
+        return False, False
+    guarded = bool(_guarded_keys(closed))
+    import passbook_access as access
+    import passbook_broker
+
+    return guarded or passbook_broker.reads_mode(access.read_policy()) == "sealed", guarded
 
 
 def _balance_line(row: dict) -> str:

@@ -1435,6 +1435,7 @@ def test_the_window_is_never_started_with_an_agents_markers(monkeypatch):
     monkeypatch.setenv("PASSBOOK_AGENT", "codex")
     monkeypatch.setenv("KEEP_ME", "yes")
     monkeypatch.setattr(passbook_broker.subprocess, "run", fake_run)
+    monkeypatch.setattr(passbook_broker, "_window_is_running", lambda: False)
 
     assert passbook_broker._wake_the_window() is True
     assert seen["argv"][:3] == ["open", "-g", "-j"]

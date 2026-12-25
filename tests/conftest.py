@@ -17,7 +17,11 @@ hide the bug, and the bug is a test that forgot to.
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -45,6 +49,21 @@ os.environ["PASSBOOK_RULES_CHECK"] = "off"
 # suite started by Claude Code runs under it, and every request in every test would become Claude Code's.
 # tests/test_passbook_signed_answers.py covers that rule with the signatures stood in for.
 os.environ["PASSBOOK_SIGNED_AGENTS"] = "off"
+# Nor bring PassBook up on the screen of whoever is working at this Mac. A request held by a test's broker opened
+# their real PassBook window, once per test: on 2026-12-25 Liam, with the suite running behind him, "keeps focusing
+# the damn passbook menu i cant work". A test about launching or notifying takes these off and stands in for the call.
+os.environ["PASSBOOK_NO_LAUNCH"] = "1"
+os.environ["PASSBOOK_NO_NOTIFY"] = "1"
+# And if one forgets to stand in for it, on a Mac `open` and `osascript` are stand-ins that do nothing (they say so
+# in PASSBOOK_TEST_SCREEN_LOG), for this process and every one it starts.
+if sys.platform == "darwin" and "PASSBOOK_TEST_SCREEN_LOG" not in os.environ:
+    _quiet = Path(tempfile.mkdtemp(prefix="passbook-quiet-"))
+    os.environ["PASSBOOK_TEST_SCREEN_LOG"] = str(_quiet / "calls.log")
+    for _name in ("open", "osascript"):
+        (_quiet / _name).write_text(f'#!/bin/sh\necho "{_name} $*" >> "{_quiet / "calls.log"}"\n')
+        (_quiet / _name).chmod(0o755)
+    os.environ["PATH"] = f"{_quiet}{os.pathsep}{os.environ.get('PATH', '')}"
+    atexit.register(shutil.rmtree, _quiet, ignore_errors=True)
 # Nor behave differently because the suite itself is being run by a coding agent: a caller says when it
 # is one (passbook_access.agent_runtime), and a run started by Claude Code would say so in every test.
 for _sign in ("PASSBOOK_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",

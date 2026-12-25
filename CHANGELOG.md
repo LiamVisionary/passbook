@@ -4,6 +4,15 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### A request asks once, and never takes your keyboard
+
+- **A new request no longer brings PassBook's window to the front** while you work in something else. Since the notch, a
+  request that arrived while PassBook was running showed and focused its window. It now asks in the notch or a banner.
+- **Deny ends it.** A balance reading, an account lookup and a scan for old copies ask for their keys on one card. They
+  used to ask a second time when any of the keys was guarded, or on a device that seals reads, whether you had pressed
+  Deny or Allow. A card nobody answers is not put up again by the same command either.
+- For contributors: the test suite can no longer open PassBook or post a banner on the Mac it runs on.
+
 ## [1.10.101] — 2026-12-25
 
 ### Connect an app once, for every chat

@@ -503,6 +503,7 @@ def test_a_request_opens_the_window_rather_than_script_editor(monkeypatch):
 
     monkeypatch.delenv("PASSBOOK_NO_NOTIFY", raising=False)
     monkeypatch.delenv("PASSBOOK_NO_LAUNCH", raising=False)
+    monkeypatch.setattr(passbook_broker, "_window_is_running", lambda: False)
     monkeypatch.setattr(passbook_broker.subprocess, "run",
                         lambda args, **k: calls.append(list(args)) or Done())
 

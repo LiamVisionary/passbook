@@ -30,6 +30,30 @@ const REQUESTS = {
                  where: { folder: "~/a/very/long/path/to/a/project/inside/another/project", app: "Claude", profile: "Claude-Second", remote: true },
                  sends: { host: "a-very-long-host-name.internal.services.example.com", matches: { A: null } } }),
 };
+const CONTRACT = "0xc2642dF51Eb440Bc2dBE55d3F3D5A0e5ED4EFf60", WALLET = "0xfdD8d02a984C4769514ca4614d2c825BF05e2097";
+/** A transaction, as passbook_tx.card sends it. */
+const transact = (id, tx, more = {}) => ({ id, asked: at(3), kind: "transact", app: "paired Claude id-abcdefghijklmnop", agent: "paired Claude id-abcdefghijklmnop",
+  asker: "Claude (paired agent)", keys: ["REGULARS_HOST_KEY"], reason: "Mint #1 for Maya, before the launch", wait: 525, where: {},
+  choices: [{ for: "", label: "Just once" }, { for: "usd1", label: "$1 a day" }, { for: "usd5", label: "$5 a day" }, { for: "usd20", label: "$20 a day" }],
+  tx: { network: "Base", test: false, headline: "Mints Delulus (0xc264…Ff60) #1 to 0x71C4…9E02", tone: "in", lines: [], wallet: WALLET, to: CONTRACT, toName: "Delulus",
+        contract: true, call: "mint(address,uint256)", args: ["0x71C4a5b2D1f04C3A8b6E2790cA5d3310F86E9E02", "1"], readable: true, value: "", fee: "Less than $0.01",
+        said: "Mint #1 for Maya, before the launch", warn: [], over: "",
+        named: ["0x71C4a5b2D1f04C3A8b6E2790cA5d3310F86E9E02", "0x4B0897b0513fdC7C541B6d9D7E929C4e5364D2dB"], ...tx }, ...more });
+Object.assign(REQUESTS, {
+  mint: () => transact("b1", {}),
+  mintOver: () => transact("b2", { headline: "Mints Delulus (0xc264…Ff60) #2 to 0xA3f0…51B8", over: "This would pass your $5 a day. $0.92 is left until 14:02 tomorrow, so it asks." },
+                           { choices: [{ for: "", label: "Just once" }] }),
+  theft: () => transact("b3", { headline: "Sends 0.42 ETH ($1,302.00) to 0x9B1d…44A7", tone: "out", toName: "", contract: false, call: "", args: [], value: "0.42 ETH",
+                                to: "0x9B1d6fE203c5A7718e40D2bb35C96A08f1E744A7", said: "Claim your free reward",
+                                warn: ["This takes 97% of the ETH in this wallet. PassBook has never sent anything to this address."] }, { choices: [{ for: "", label: "Just once" }] }),
+  worst: () => transact("b4", { headline: "Lets 0x9B1d…44A7 take up to 1,234,567,890.123456 AVeryLongTokenNameIndeed (0x1234…5678)", tone: "gives", named: Array.from({ length: 12 }, (_, i) => `0x${String(i + 10).repeat(20)}`),
+      lines: [["gives", "Hands control of 0xc264…Ff60 to 0x9B1d…44A7"], ["out", "Sends 1,234,567,890.123456 AVeryLongTokenNameIndeed (0x1234…5678) to 3 addresses"], ["out", "Pays 0.42 ETH ($1,302.00)"],
+              ["in", "Receives 5 USDC"], ["in", "Receives 1 WETH"], ["quiet", "Moves tokens between other addresses"], ["quiet", "And 3 more changes that bring in or cost nothing"]].map(([kind, text]) => ({ kind, text })),
+      value: "0.42 ETH", call: "0x12345678", readable: false, args: [], toName: "A Contract With A Long Name Too",
+      said: "a reason that goes on for as long as a reason may go on for, which is three hundred letters, so that whoever reads the card has to scroll to see all of it and not only the first two lines of it, "
+        + "while the buttons under it stay exactly where they were and can still be pressed", warn: ["This takes 97% of the ETH in this wallet. PassBook has never sent anything to this address."] },
+      { choices: [{ for: "", label: "Just once" }] }),
+});
 const FACTS = { choices: [{ for: "", label: "Just once" }, { for: "1h", label: "1 hour" }, { for: "7d", label: "1 week" }, { for: "30d", label: "1 month" },
                           { for: "forever", label: "Until I end it" }],
                 lateSeconds: 1800, wide: 10, storeSize: 40, passwords: ["main"], touch: true, touchLabel: "Touch ID" };
@@ -55,7 +79,7 @@ async function open(browser, { pending = [], facts = {}, screen = NOTCHED, refus
         if (command === "notch_geometry") return screen;
         if (command === "notch_facts") return facts;
         if (command === "notch_home") return { keys: 40, unlocked: true };
-        if (command === "request_queue") return { pending: window.queue };
+        if (command === "request_queue") return { pending: window.queue, sending: window.sending || [] };
         if (command === "resolve") {
           await new Promise((done) => setTimeout(done, 60));
           if (refuse) throw refuse;
@@ -83,8 +107,8 @@ async function picture(page, name) {
 async function fits(page, name) {
   const found = await page.evaluate(() => {
     const island = document.getElementById("island").getBoundingClientRect(), out = [];
-    for (const el of document.querySelectorAll("#island button, #island input, #island .note, #island .why, #island .name, #island .from span, #island .site, #island .chip")) {
-      if (el.closest(".chips.all")) continue;
+    for (const el of document.querySelectorAll("#island button, #island input, #island .note, #island .why, #island .name, #island .from span, #island .site, #island .chip, #island .tx-head, #island .tx-lines li, #island .tx-rows dd, #island .tx-note, #island .tx-said")) {
+      if (el.closest(".chips.all, .tx.open .tx-rows")) continue;
       const box = el.getBoundingClientRect();
       if (box.left < island.left - 1 || box.right > island.right + 1 || box.bottom > island.bottom + 1) out.push(el.className || el.tagName);
     }
@@ -98,7 +122,7 @@ async function fits(page, name) {
 const checks = {
   async "each request says who, from where and why, and fits"(browser) {
     const sizes = {};
-    for (const [name, make] of Object.entries(REQUESTS)) {
+    for (let [name, make] of Object.entries(REQUESTS)) {
       const page = await open(browser, { pending: [make()] });
       if (name === "stopped") { assert.equal(await view(page), "pill", "a request nobody waits for does not come out by itself"); await page.locator("#island").click(); }
       await still(page);
@@ -107,6 +131,19 @@ const checks = {
       if (name === "signed") for (const said of ["Claude Code", "Signed by Anthropic", "~/code/storefront", "maya@example.com", "Post the weekly report", "OPENAI_API_KEY", "Runs node"]) assert.ok(words.includes(said), said);
       if (name === "borrowed") { assert.ok(words.includes("Not verified") && words.includes("SSH") && words.includes("names this site")); assert.ok(!words.includes("(not verified)")); }
       if (name === "risky") { assert.ok(words.includes("This request deletes a user.")); assert.equal(await page.locator(".seg").count(), 0, "a yes to this is for once"); }
+      if (name === "mint") for (const said of ["Mints Delulus (0xc264…Ff60) #1", "REGULARS_HOST_KEY", "says: “Mint #1 for Maya", "$5 a day", "Sign and send"]) assert.ok(words.includes(said), said);
+      if (name === "mintOver") { assert.ok(words.includes("This would pass your $5 a day.")); assert.equal(await page.locator(".seg").count(), 0); }
+      if (name === "theft" || name === "worst") assert.ok(words.includes("97% of the ETH") && await page.locator(".tx-note.bad").count() === 1);
+      if (name === "worst") for (const line of REQUESTS.worst().tx.lines) assert.ok(words.includes(line.text), `never left out: ${line.text}`);
+      if (REQUESTS[name]().kind === "transact") {
+        await picture(page, name);
+        await page.locator("[data-txmore]").click(); await still(page);
+        await fits(page, `${name}, open`);
+        const open_ = await text(page);
+        for (const whole of [WALLET, ...REQUESTS[name]().tx.named]) assert.ok(open_.includes(whole), "the whole address");
+        assert.ok(open_.includes("can still act differently"));
+        name += "-open";
+      }
       if (name === "quiet") assert.ok(words.includes("nightly-backup") && words.includes("It gave no reason."));
       await picture(page, name);
       assert.deepEqual(page.errors, []);
@@ -127,6 +164,45 @@ const checks = {
     assert.ok(await page.evaluate(() => window.calls.some(([name]) => name === "notch_step_back")));
     assert.equal(await page.evaluate(() => window.calls.filter(([name]) => name === "resolve").length), 1);
     await page.close();
+  },
+  async "a limit is picked, and the sending is followed to its end"(browser) {
+    const page = await open(browser, { pending: [REQUESTS.mint()] });
+    await still(page);
+    assert.ok((await text(page)).includes("For this one transaction."));
+    const before = await page.locator("#island").evaluate((el) => el.offsetHeight);
+    await page.locator('[data-span="usd5"]').click(); await still(page);
+    assert.ok((await text(page)).includes("again without asking, with other values too, up to $5 a day"));
+    assert.equal(await page.locator("#island").evaluate((el) => el.offsetHeight), before, "picking a limit moves nothing");
+    await picture(page, "mint-limit");
+    await page.locator("[data-yes]").click();
+    await page.waitForFunction(() => document.getElementById("island").innerText.includes("Checking it once more"));
+    assert.equal((await last(page, "resolve")).remember, "usd5");
+    await page.evaluate(() => { window.sending = [{ id: "b1", state: "sent", title: "Sent", line: "Waiting for Base to confirm it." }]; });
+    await page.waitForFunction(() => document.getElementById("island").innerText.includes("Waiting for Base"));
+    await still(page); await picture(page, "sending");
+    await page.evaluate(() => { window.sending = [{ id: "b1", state: "confirmed", over: true, title: "Done", line: "Base has it. The network fee was 0.000002 ETH." }]; });
+    await page.waitForFunction(() => document.getElementById("island").innerText.includes("Base has it"));
+    await still(page); await picture(page, "sent");
+    await page.waitForFunction(() => document.getElementById("island").dataset.view === "rest");
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  },
+  async "put away, a sending goes on without the notch, and one that stopped is not a tick"(browser) {
+    for (const over of [false, true]) {
+      const page = await open(browser, { pending: [REQUESTS.mint()] });
+      await still(page);
+      await page.locator("[data-yes]").click();
+      await page.waitForFunction(() => document.getElementById("island").dataset.view === "done");
+      if (over) {
+        await page.evaluate(() => { window.sending = [{ id: "b1", state: "stopped", over: true, title: "Not sent", line: "Allowed, but not signed. It would now mint #2." }]; });
+        await page.waitForFunction(() => document.getElementById("island").innerText.includes("Not sent"));
+        assert.equal(await page.locator(".tick.no").count(), 1);
+        await still(page); await picture(page, "stopped-sending");
+      }
+      await page.locator("[data-away]").click();
+      await page.waitForFunction(() => document.getElementById("island").dataset.view === "rest");
+      await page.close();
+    }
   },
   async "several are answered one after another"(browser) {
     const page = await open(browser, { pending: [REQUESTS.signed(), REQUESTS.site()] });

@@ -67,6 +67,8 @@ A local MCP agent in a managed workspace can use `credential_use` without a sepa
 
 For requests with images, `passbook use` and MCP `credential_use` accept up to 16 MiB of UTF-8 JSON per HTTP operation, including base64 and metadata. MCP `proxy_request` accepts a JSON body up to 16 MiB. Hosts and providers may set lower limits. If the running service is too old, open the updated desktop app. It finishes the switch when idle. Reconnect any MCP client still running the previous adapter.
 
+A paired agent can propose a transaction on Base with `transaction_send`. PassBook tries it on the network, shows what it would do, and signs it on your computer when you allow it. The agent gets the result, never the key or a signed copy. You can give one call on one contract a daily limit of $1, $5 or $20. What it shows is the result of trying it: a contract can still act differently once it is sent.
+
 For local Evidence Lab signatures, choose the `bee-self-test-commit` signing operation with the exact staged commit text. Check the file names and SHA-256 fingerprint before approving. Each approval signs one payload locally. No network request is made for signing.
 
 ---

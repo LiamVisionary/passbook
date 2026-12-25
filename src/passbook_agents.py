@@ -925,6 +925,8 @@ def end(did: str, *, root: Path | None = None, opener=None) -> dict[str, Any]:
         for held in access.sessions(root=root):
             if held.get("agent") == name:
                 access.close_session(held["id"], root=root)
+        import passbook_tx
+        passbook_tx.end_allowances(_home(root), agent=name)
         _finish_endings(root, opener=opener)
     return {"ok": True, "ended": bool(agent)}
 
@@ -974,6 +976,45 @@ def _list_answer(agent: Mapping[str, Any], root: Path | None, search: str = "") 
 HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,80}$")
 
 
+def _not_given(agent: Mapping[str, Any], keys: Iterable[str], root: Path | None) -> dict[str, Any] | None:
+    """What to tell an agent that names a key it was not given, or None."""
+    allowed = _allowed_names(agent, root)
+    outside = [key for key in keys if key not in allowed]
+    over = sorted({held["key"] for held in agent.get("shares") or [] if held["key"] in outside})
+    if over:
+        return {"ok": False, "code": "share-over",
+                "error": ", ".join(over) + " was shared with this agent, and that has been used or has run out. Ask its "
+                         "owner to share it again: the Share button on the key, in PassBook."}
+    if outside:
+        return {"ok": False, "code": "not-shared",
+                "error": "This agent was not given " + ", ".join(outside) + ". Its owner can pair it again with "
+                         "that key, from Give an agent access in PassBook, or share just that key with it."}
+    return None
+
+
+def _home(root: Path | None) -> Path:
+    import passbook_broker
+    return passbook_broker.store_root(root)
+
+
+def _transact_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path | None) -> dict[str, Any]:
+    """One transaction for PassBook to try, show and sign (passbook_tx). The agent gets what became of it."""
+    import passbook_broker
+    import passbook_tx
+    key = str(request.get("key") or "")
+    if not key:
+        return {"ok": False, "code": "bad-request", "error": "Name the key to sign with, from list_credentials."}
+    refused = _not_given(agent, [key], root)
+    if refused:
+        return refused
+    shared = [held for held in agent.get("shares") or [] if held["key"] == key and _share_live(held)]
+    _HERE.keys = [key]
+    with passbook_broker.active_call():
+        return _trim(passbook_tx.transact(paired_name(agent), request, root=_home(root), broker=passbook_broker,
+                                          workspace=shared[0]["workspace"] if shared else "",
+                                          doing=lambda what: _now_doing(what, root), wait_seconds=OWNER_WAIT))
+
+
 def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path | None,
                 use: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     import passbook_grant
@@ -991,17 +1032,9 @@ def _use_answer(agent: Mapping[str, Any], request: Mapping[str, Any], root: Path
             return {"ok": False, "error": passbook_aws.HOW}
         return {"ok": False, "error": "Name the key to use as {{KEY_NAME}} in an authentication header, "
                                       "for example Authorization: Bearer {{OPENAI_API_KEY}}."}
-    allowed = _allowed_names(agent, root)
-    outside = [key for key in keys if key not in allowed]
-    over = sorted({held["key"] for held in agent.get("shares") or [] if held["key"] in outside})
-    if over:
-        return {"ok": False, "code": "share-over",
-                "error": ", ".join(over) + " was shared with this agent, and that has been used or has run out. Ask its "
-                         "owner to share it again: the Share button on the key, in PassBook."}
-    if outside:
-        return {"ok": False, "code": "not-shared",
-                "error": "This agent was not given " + ", ".join(outside) + ". Its owner can pair it again with "
-                         "that key, from Give an agent access in PassBook, or share just that key with it."}
+    refused = _not_given(agent, keys, root)
+    if refused:
+        return refused
     operation: dict[str, Any] = {
         "keys": keys,
         "operation": f"{method} {urllib.parse.urlsplit(url).hostname or ''}{urllib.parse.urlsplit(url).path}"[:100],
@@ -1061,6 +1094,8 @@ def answer_request(agent: Mapping[str, Any], payload: Mapping[str, Any], *, root
         return _list_answer(agent, root, str(payload.get("search") or "")[:100])
     if kind == "use":
         return _use_answer(agent, payload, root, use=use)
+    if kind == "transact":
+        return _transact_answer(agent, payload, root)
     if kind == "status":
         return _status_answer(agent, str(payload.get("of") or ""), root)
     return {"ok": False, "error": "PassBook does not know that kind of request."}

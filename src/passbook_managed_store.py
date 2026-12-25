@@ -69,8 +69,8 @@ def canonical(value: Any) -> str:
 
 # ── a row's authority is approved by its owner ─────────────────────────────
 #
-# This file is the owner's to write, so any program running as them can add a row. Two kinds of row are
-# authority: a `binding` says whose signature the service obeys and for which workspace, and a `weblink`
+# This file is the owner's to write, so any program running as them can add a row. Three kinds of row are
+# authority: an `allowance` says which transactions an agent may have signed without asking, a `binding` says whose signature the service obeys and for which workspace, and a `weblink`
 # says whose key the whole workspace is sealed to, and where it is posted. Both used to be believed as
 # found: a row inserted by hand had the service hand out values, or seal a workspace to a stranger's key
 # every fifteen minutes (found in a review, 2026-12-02).
@@ -83,6 +83,9 @@ AUTHORITY = {
     "app-operation": ("id", "installationId", "publicKey", "workspace", "operation", "expiresMs", "status"),
     "binding": ("installationId", "publicKey", "workspace", "profile", "app", "background", "deviceFactor"),
     "weblink": ("did", "seal", "fingerprint", "relay", "workspace"),
+    # What an agent may sign without asking (passbook_tx).
+    "allowance": ("id", "agent", "key", "workspace", "network", "wallet", "contract", "selector", "limit", "createdMs",
+                  "expiresMs", "events"),
 }
 
 

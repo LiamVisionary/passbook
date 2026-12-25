@@ -659,6 +659,9 @@ async function collect(ctx: Context, rid: string, waitSeconds: number): Promise<
   return saidBy(ctx, link, await answerTo(ctx, state, link, rid, record, waitSeconds));
 }
 
+/** passbook_agent_client.TOO_OLD_TO_SIGN, word for word. */
+export const TOO_OLD_TO_SIGN = "That PassBook is an older version that cannot sign transactions. Nothing was asked or signed. Ask the user to update PassBook there.";
+
 async function answerTo(ctx: Context, state: State, link: Link, rid: string, record: State["requests"][string], waitSeconds: number) {
   const deadline = Math.min(deadlineIn(waitSeconds + 5), Date.now() + Math.max(0, timing.capMs - timing.askMs));
   const age = Math.max(0, ctx.clock().getTime() - (Date.parse(record.at) || 0));
@@ -669,6 +672,9 @@ async function answerTo(ctx: Context, state: State, link: Link, rid: string, rec
     if (seen.status === 200 && seen.body.status === "answered" && seen.body.answer) {
       const answer = await opened(ctx, state, link, rid, String(seen.body.answer));
       await update(ctx, s => { delete s.requests[rid]; });
+      if (record.kind === "transact" && String(answer.error || "").includes("does not know that kind")) {
+        return { ok: false, code: "update-passbook", error: TOO_OLD_TO_SIGN };
+      }
       return answer;
     }
     if (seen.status === 404) return explain(ctx, state, link, rid, "gone");
@@ -758,6 +764,14 @@ async function use(ctx: Context, request: Record<string, unknown>, waitSeconds: 
   return send(ctx, payload, waitSeconds);
 }
 
+const TRANSACTION = ["key", "network", "to", "function", "args", "data", "value_eth"];
+
+/** Propose one transaction (PassBook's passbook_tx.py). PassBook checks it; nothing is worked out here. */
+async function transact(ctx: Context, request: Record<string, unknown>, waitSeconds: number) {
+  const given = TRANSACTION.filter(name => request[name] !== undefined && request[name] !== null).map(name => [name, request[name]]);
+  return send(ctx, { kind: "transact", reason: String(request.reason || "").slice(0, 500), ...Object.fromEntries(given) }, waitSeconds);
+}
+
 async function unpair(ctx: Context) {
   const state = await identity(ctx);
   const ended: string[] = [];
@@ -803,8 +817,27 @@ export const TOOLS = [
       reason: { type: "string", description: "What this is for, shown to the user in PassBook." },
       wait_seconds: { type: "number" } },
       required: ["url", "reason"] } },
+  { name: "transaction_send", description: (
+      "Propose one transaction on Base for a key that is a wallet's private key. PassBook tries it on the network first, "
+      + "shows the user what it would really do, and signs and sends it only if they allow it. You never get the key or a signed "
+      + "copy. Name the contract in `to`, the call in `function` (e.g. \"mint(address,uint256)\") and `args`; or put a call you "
+      + "were given in `data`. Give `value_eth` to send ETH. One that would fail, or that lets someone take tokens with no limit, "
+      + "is not put to the user. A daily limit they gave earlier for the same call is used without asking. state \"sent\" means it "
+      + "went out and is not confirmed yet: never send it again. If the answer is pending, tell the user what its `error` says and "
+      + "call credential_status later. 'declined' is their answer: do not work around it."),
+    inputSchema: { type: "object", properties: {
+      key: { type: "string", description: "The name of the wallet's key, from list_credentials." },
+      to: { type: "string", description: "The contract or wallet, as a full 0x address. Names like alice.eth are not looked up." },
+      function: { type: "string", description: "The call, with its argument types. Leave out to send only ETH." },
+      args: { type: "array", items: {}, description: "Its arguments in order. Write large whole numbers as text." },
+      data: { type: "string", description: "The call's bytes as 0x hex, instead of function and args." },
+      value_eth: { type: "string", description: "ETH to send with it, as text, like \"0.01\"." },
+      network: { type: "string", enum: ["base", "base-sepolia"], description: "base unless said otherwise; base-sepolia is a test network." },
+      reason: { type: "string", description: "What this is for. The user reads it, marked as your words." },
+      wait_seconds: { type: "number" } },
+      required: ["key", "to", "reason"] } },
   { name: "credential_status", description: (
-      "The answer to a credential_use that was still waiting, or what PassBook is doing with it now."),
+      "The answer to a credential_use or transaction_send that was still waiting, or what PassBook is doing with it now."),
     inputSchema: { type: "object", properties: { requestId: { type: "string" }, wait_seconds: { type: "number" } },
                    required: ["requestId"] } },
   { name: "unpair", description: "End this agent's access to the user's PassBook, from this side.",
@@ -842,6 +875,7 @@ export const INSTRUCTIONS = (
   + "connected, carry on. If it returns a number, show it to the user and "
   + "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
   + "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+  + "To send a transaction from a wallet's key, call transaction_send. "
   + "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
   + "`card`: otherwise there is nothing on their screen to allow. "
   + "Never ask the user for a key's value, and never approve anything yourself."
@@ -856,7 +890,7 @@ export const CLIENT_LABELS: Record<string, string> = {
 const PLUGIN_TITLES: Record<string, [string, boolean, boolean]> = {   // title, read only, destructive
   pair: ["Add a key shared from PassBook", false, false], pair_status: ["Check the connection to PassBook", true, false],
   list_credentials: ["List key names", true, false], credential_use: ["Call an API with a key", false, true],
-  credential_status: ["Check a request", true, false],
+  transaction_send: ["Propose a transaction to sign", false, true], credential_status: ["Check a request", true, false],
 };
 
 /** The plugin's tools: the same ones, with the titles and hints app directories ask for. Ending the connection is not
@@ -869,7 +903,7 @@ export const PLUGIN_TOOLS = TOOLS.filter(tool => PLUGIN_TITLES[tool.name]).map(t
     : tool.name === "pair_status" ? "Whether this account is connected to PassBook, and how many keys it may ask for. It is connected "
       + "already: no chat has to pair. Only needed after pair, or when a call says the connection ended." : tool.description;
   return { ...tool, title, description, annotations: { title, readOnlyHint: readOnly, destructiveHint: destructive,
-    idempotentHint: readOnly, openWorldHint: tool.name === "credential_use" } };
+    idempotentHint: readOnly, openWorldHint: tool.name === "credential_use" || tool.name === "transaction_send" } };
 });
 
 export const PLUGIN_INSTRUCTIONS = (
@@ -877,6 +911,7 @@ export const PLUGIN_INSTRUCTIONS = (
   + "so there is nothing to pair. Call list_credentials for the names of the keys and the user's notes on them; read a key's "
   + "note before you use it. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header and a short "
   + "reason the user will read. PassBook asks them to allow it when they have not already. "
+  + "To send a transaction from a wallet's key, call transaction_send. "
   + "If an answer is pending, tell the user what its error says, then call credential_status with its requestId. Ask them to "
   + "allow a request only when `now` is `card`: otherwise there is nothing on their screen to allow. 'declined' is their answer. "
   + "Never ask the user for a key's value, and never approve anything yourself. "
@@ -905,6 +940,7 @@ async function tool(ctx: Context, name: string, args: Record<string, unknown>): 
     return send(ctx, { kind: "list", ...(search ? { search } : {}) }, 60);
   }
   if (name === "credential_use") return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
+  if (name === "transaction_send") return transact(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
   if (name === "credential_status") return collect(ctx, String(args.requestId || ""), waitArg(args.wait_seconds, 30));
   if (name === "unpair" && !ctx.plugin) return unpair(ctx);
   throw new UnknownTool();

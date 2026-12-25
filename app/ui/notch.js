@@ -22,7 +22,7 @@
   const words = window.createPassbookRequest({
     esc, settings: () => ({ choices: facts.choices, lateSeconds: facts.lateSeconds, wide: facts.wide }) });
   const { askerOf, claimedBy, splitReason, requestFace, signerLogo, sendOf, wideCount, wideRequest, allowProof,
-          answerWords, settledAlong, NEEDS_PASSWORD } = words;
+          transactionHtml, spansOf, sendingOf, sendingWords, answerWords, settledAlong, NEEDS_PASSWORD } = words;
 
   const ICONS = {
     app: '<rect x="3.5" y="5" width="17" height="14" rx="2.4"/><path d="M3.5 9.4h17"/>',
@@ -61,7 +61,7 @@
 
   function open(p, span = p.touch_id || "") {
     shown.add(p.id);
-    card = { id: p.id, span, error: "", keys: false, ack: false, needsPassword: false };
+    card = { id: p.id, span, error: "", keys: false, details: false, ack: false, needsPassword: false };
     home = false; done = null;
     paint();
   }
@@ -122,6 +122,7 @@
   }
 
   function askedHtml(p) {
+    if (p.kind === "transact") return transactionHtml(p, { icon, open: card.details, span: card.span });
     const { why, command } = splitReason(p.reason);
     const keys = p.keys || [];
     const verb = { add: "Add", modify: "Change", delete: "Remove", send: "Send" }[p.kind] || "Use";
@@ -166,7 +167,7 @@
 
   function answersHtml(p) {
     const proof = proofOf(p);
-    const choices = p.kind && p.kind !== "read" ? [] : p.choices?.length ? p.choices : facts.choices || [];
+    const choices = spansOf(p);
     if (!choices.some((c) => c.for === card.span)) card.span = "";
     return `${proof === "password" ? `<input class="pw" type="password" data-pw autocomplete="current-password" placeholder="Your PassBook password, to allow this" aria-label="Your PassBook password">` : ""}
       ${card.error ? `<div class="note bad" role="alert">${icon("alert")}<div>${esc(card.error)}</div></div>` : ""}
@@ -175,8 +176,8 @@
           `<button data-span="${esc(c.for)}" aria-pressed="${c.for === card.span}" aria-label="${esc(c.label)}" ${busy ? "disabled" : ""}>${esc(SHORT[c.for] || c.label)}</button>`).join("")}</div>` : ""}
         <div class="answers"><button class="act no" data-no ${busy ? "disabled" : ""}>Deny</button>
           <button class="act yes${busy ? " busy" : ""}" data-yes ${busy || (wideRequest(p) && !card.ack) ? "disabled" : ""}
-            aria-label="${proof === "touch" ? `Allow with ${esc(facts.touchLabel || "Touch ID")}` : "Allow"}">
-            ${busy ? '<span class="spin" aria-hidden="true"></span>' : proof === "touch" ? icon("finger") : ""}Allow</button></div>
+            aria-label="${p.kind === "transact" ? "Sign and send" : "Allow"}${proof === "touch" ? ` with ${esc(facts.touchLabel || "Touch ID")}` : ""}">
+            ${busy ? '<span class="spin" aria-hidden="true"></span>' : proof === "touch" ? icon("finger") : ""}${p.kind === "transact" ? "Sign and send" : "Allow"}</button></div>
       </div>`;
   }
 
@@ -185,6 +186,11 @@
 
   function html(kind, p) {
     if (kind === "card") return `${ears(p)}<div class="body" style="top:${band()}px">${whoHtml(p)}${askedHtml(p)}${warnings(p)}${answersHtml(p)}</div>`;
+    if (kind === "done" && done.follow) return `${ears(null)}<div class="body" style="top:${band()}px"><div class="done" role="status">
+        <span class="tick${done.over && done.state !== "confirmed" ? " no" : ""}${done.over ? "" : " going"}">${done.over
+          ? `<svg viewBox="0 0 24 24" aria-hidden="true">${done.state === "confirmed" ? '<path d="M5 12.500l4.500 4.500L19 7.500"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg>`
+          : '<span class="spin" aria-hidden="true"></span>'}</span>
+        <div><b>${esc(done.title)}</b><p class="what">${esc(done.headline)}</p><p>${esc(done.line)}</p></div></div></div>`;
     if (kind === "done") return `<div class="body" style="top:${band()}px"><div class="done" role="status">
         <span class="tick${done.approve ? "" : " no"}"><svg viewBox="0 0 24 24" aria-hidden="true">${done.approve ? '<path d="M5 12.5l4.500 4.500L19 7.500"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg></span>
         <div><b>${esc(done.title)}</b><p>${esc(done.line)}</p></div></div></div>`;
@@ -273,8 +279,11 @@
       const words = answerWords(p, approve, span);
       done = { approve, title: words.title, line: words.line + settledAlong(p, span, before, next) };
       pending = next?.broker?.pending || pending.filter((each) => each.id !== p.id);
-      card = null; busy = false; paint();
-      await pause(still.matches ? 1500 : 1300);
+      card = null; busy = false;
+      if (approve && p.kind === "transact") Object.assign(done, { follow: p.id, headline: p.tx?.headline || "" });
+      paint();
+      // A transaction is followed to its end; every other answer is said back for a moment.
+      if (done.follow) await followed(p.id); else await pause(still.matches ? 1500 : 1300);
       done = null;
       // Nothing else to answer: the app its owner was in is in front again.
       if (!pending.some((each) => !shown.has(each.id) && live(each))) void invoke("notch_step_back").catch(() => {});
@@ -283,6 +292,21 @@
       if (card) { card.error = said(caught); if (card.error.startsWith(NEEDS_PASSWORD)) card.needsPassword = true; }
     }
     settle();
+  }
+
+  /** Said here until the network has answered, or it is put away: the sending goes on without it. */
+  async function followed(id) {
+    const until = Date.now() + 100_000;
+    while (done?.follow === id && Date.now() < until) {
+      const item = sendingOf((await invoke("request_queue").catch(() => null))?.sending, id);
+      if (done?.follow !== id) return;
+      if (item) { Object.assign(done, sendingWords(item)); paint(); }
+      if (item?.over) {
+        for (let left = 50; left && done?.follow === id; left--) await pause(100);
+        return;
+      }
+      await pause(700);
+    }
   }
 
   function openWindow() {
@@ -295,6 +319,7 @@
     const at = (name) => event.target.closest(`[data-${name}]`);
     if (view() === "pill") { const p = pending.find(live) || pending[0]; if (p) open(p); return; }
     if (at("away")) return putAway();
+    if (at("txmore")) { card.details = !card.details; return paint(); }
     if (at("window")) return openWindow();
     if (!card || busy) return;
     if (at("step")) { const next = pending[pending.indexOf(requestOf(card.id)) + Number(at("step").dataset.step)]; if (next) open(next); return; }

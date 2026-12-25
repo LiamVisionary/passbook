@@ -9097,7 +9097,8 @@ def cmd_approve(args: argparse.Namespace) -> int:
     waiting = queue.get("pending", [])
     if not args.id:
         if as_json:
-            print(json.dumps({"pending": waiting, **({"sync": queue.get("sync")} if with_sync else {})}))
+            print(json.dumps({"pending": waiting, "sending": queue.get("sending") or [],
+                              **({"sync": queue.get("sync")} if with_sync else {})}))
             return 0
         if not waiting:
             print("Nothing is waiting.")
@@ -9113,6 +9114,18 @@ def cmd_approve(args: argparse.Namespace) -> int:
                          else f"{item.get('keeps') or item.get('host')}, from now on")
                 print(f"          to send to {where}"
                       + (f"; nothing in {', '.join(unnamed)} names this site" if unnamed else ""))
+            if item.get("tx"):
+                # What Base says it does, then the agent's own words, which are not the same thing.
+                shown = item["tx"]
+                print(f"          {shown['headline']}")
+                for more in shown["lines"]:
+                    print(f"          {more['text']}")
+                for warning in shown["warn"] + ([shown["over"]] if shown["over"] else []):
+                    print(f"          ! {warning}")
+                print(f"          on {shown['network']}, from {shown['wallet']} to {shown['to']}. Fee: {shown['fee']}")
+                print("          Limits it can be allowed for:  "
+                      + ("  ".join(f"--for {each['for']} ({each['label']})" for each in item["choices"] if each["for"])
+                         or "none, just once"))
             if item.get("command"):
                 # Guarded keys asked for in a command their guard does not name: the span chosen covers this command.
                 print(f"          in a command they are not set for: {str(item.get('command') or '')[:160]}")
@@ -9140,6 +9153,10 @@ def cmd_approve(args: argparse.Namespace) -> int:
         return _fail(answer.get("detail") or answer.get("error") or "That request is no longer waiting.")
     if args.deny:
         print("Declined.")
+        return 0
+    if str(args.remember).startswith("usd"):
+        print(f"Approved. PassBook signs and sends it now, and this call may spend up to ${args.remember[3:]} a day "
+              "without asking. End it on the key's page.")
         return 0
     print("Approved." + (f" It stands {answer.get('remembered') or 'for ' + args.remember}. End it with:  passbook lock"
                          if args.remember else " This once."))

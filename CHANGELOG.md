@@ -4,6 +4,26 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Sign a transaction an agent proposes, without giving it the key
+
+- **A paired agent can propose one transaction on Base** for a key that is a wallet's private key. PassBook tries it on the
+  network first and shows what it would really do: what is minted, sent, paid or handed over, to whom, and the fee. You
+  sign it with Touch ID or your password. The agent gets the result, never the key or a signed copy.
+- **Small daily limits.** On that card, choose $1, $5 or $20 a day. The same agent can then make the same call on the same
+  contract without asking, with the network fee counted, for 30 days. End it under Permissions or on the key's page.
+- **These ask every time:** ETH sent to a wallet, anything that takes a token or an NFT from you or lets someone else take
+  one, a call that carries other calls, and one that does something PassBook cannot read. The card says so.
+- **These are refused with no card:** an approval with no limit, a transaction that would fail, and one where two network
+  nodes disagree about what it does.
+- PassBook checks again right before it signs, under a daily limit too. If the result or who gets it has changed, nothing
+  is sent. A wallet sends one transaction at a time, and two nodes have to agree before one counts as done. One
+  that is stuck for an hour can be replaced: the next card says which one it takes the place of, and only one of the two
+  can ever go through.
+- If one that was not confirmed goes through later, the agent hears that before it can send the same thing again.
+- What the card shows is the result of trying it. A contract can still act differently once it is sent.
+- You answer on your computer, not on a phone: the relay that carries the phone's page also carries the agent's request.
+- The plugin and the connector have the new tool, `transaction_send`. An older PassBook says it needs an update.
+
 ## [1.10.102] — 2026-12-25
 
 ### A request asks once, and never takes your keyboard

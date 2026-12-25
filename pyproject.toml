@@ -147,6 +147,8 @@ py-modules = [
     "passbook_accounts",
     "passbook_alerts",
     "passbook_aws",
+    "passbook_eth",
+    "passbook_tx",
     "passbook_backup",
     "passbook_cloud_backup",
     "passbook_phone",

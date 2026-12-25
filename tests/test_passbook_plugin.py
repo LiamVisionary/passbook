@@ -329,3 +329,52 @@ def test_many_chats_at_once_each_get_their_own_answer(world):
         assert said.get("ok"), (n, said)
         assert f"/v1/{n}" in json.dumps(said), "each chat is given its own answer"
     assert "sk-owner-secret-1" not in json.dumps(answers)
+
+
+def test_a_transaction_proposed_in_a_chat_is_signed_here_and_the_app_gets_only_the_result(world, monkeypatch):
+    """The whole way: the app, the relay, this PassBook, its owner's yes, a pretend network, and the answer back."""
+    import passbook_broker as broker
+    import passbook_tx as tx
+    from test_passbook_integrations import Installation
+    from test_passbook_tx import FRIEND, KEY, SHOP, Pretend
+    network = Pretend()
+    monkeypatch.setattr(tx, "ask_node", network)
+    monkeypatch.setattr(tx, "CONFIRM_SECONDS", 1)
+    host = Installation(Path(os.environ["HIVE_HOME"]))
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"WALLET_KEY": KEY}})["ok"]
+    broker._PENDING.clear()
+    app = _connected(world)
+    offered = {tool["name"]: tool for tool in app.rpc("tools/list")[1]["result"]["tools"]}["transaction_send"]
+    assert offered["annotations"]["destructiveHint"] and offered["annotations"]["openWorldHint"]
+    stop, cards = threading.Event(), []
+
+    def service():
+        while not stop.is_set():
+            pa.collect()
+            for card in broker.pending():
+                cards.append(card)
+                broker.resolve(card["id"], approve=True, remember="usd5", answerer={"pid": 0})
+            stop.wait(0.05)
+    serving = threading.Thread(target=service, daemon=True)
+    serving.start()
+
+    def propose() -> dict:
+        said = app.tool("transaction_send", key="WALLET_KEY", to=SHOP, function="mint(address)", args=[FRIEND],
+                        reason="Mint one for a friend", wait_seconds=20)
+        for _ in range(5):
+            if said.get("state") != "pending":
+                break
+            said = app.tool("credential_status", requestId=said["requestId"], wait_seconds=10)
+        return said
+    try:
+        first, second = propose(), propose()
+    finally:
+        stop.set()
+        serving.join(5)
+        broker._PENDING.clear()
+    assert first["ok"] and first["state"] == "confirmed" and second["ok"], (first, second)
+    assert len(network.sent) == 2 and len(cards) == 1, "the second is inside the daily limit its owner gave with the first"
+    assert cards[0]["kind"] == "transact" and "Mint one for a friend" in json.dumps(cards[0])
+    told = json.dumps([first, second])
+    assert KEY[2:] not in told and not any(raw[2:] in told for raw in network.sent), "neither the key nor a signed copy"

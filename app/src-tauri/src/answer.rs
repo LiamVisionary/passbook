@@ -167,6 +167,12 @@ pub fn prompt(item: &Value, span: &str, wide_limit: usize) -> String {
         let keeps = clean(text(item, "keeps"), 80);
         return format!("let {who} send {what} to {} from now on", if keeps.is_empty() { host } else { keeps });
     }
+    // A transaction (passbook_tx): what the network says it does, never what the agent says.
+    if text(item, "kind") == "transact" {
+        let does = clean(item.pointer("/tx/headline").and_then(Value::as_str).unwrap_or("something PassBook could not read"), 110);
+        let limit = span.strip_prefix("usd").map(|dollars| format!(", and this same call up to ${} a day", clean(dollars, 6))).unwrap_or_default();
+        return format!("sign one transaction with {what} for {who}: {does}{limit}");
+    }
     let verb = match text(item, "kind") { "add" => "add", "modify" => "change", "delete" => "remove", _ => "use" };
     let label = item.get("choices").and_then(Value::as_array)
         .and_then(|choices| choices.iter().find(|choice| text(choice, "for") == span))
@@ -210,6 +216,10 @@ fn distinct_keys(item: &Value) -> Vec<&str> {
 /// can ask for Touch ID now.
 pub fn plan(snapshot: &Value, link: &AnswerLink, touch: bool) -> Plan {
     let Some(item) = find(snapshot, &link.id) else { return Plan::Gone };
+    // The app that opened the link does not show what a transaction does, so nothing is confirmed from there.
+    if text(item, "kind") == "transact" {
+        return Plan::Window("a transaction is read in PassBook before it is signed");
+    }
     let read = kind_is_read(item);
     let offered: Vec<&str> = item.get("choices").and_then(Value::as_array)
         .map(|choices| choices.iter().map(|choice| text(choice, "for")).collect()).unwrap_or_default();
@@ -289,6 +299,23 @@ mod tests {
             assert_eq!(plan(&one, &link("47196afb", span), true),
                        Plan::TouchId { prompt: words.into(), args: args.into_iter().map(String::from).collect() }, "{span}");
         }
+    }
+
+    #[test]
+    fn a_transaction_is_confirmed_only_where_it_is_shown_and_says_what_it_does() {
+        let mut state = snapshot(json!(["WALLET_KEY"]), "transact");
+        let item = &mut state["broker"]["pending"][0];
+        item["asker"] = json!("Claude (paired agent)");
+        item["reason"] = json!("Claim your free reward");
+        item["choices"] = json!([{"for": "", "label": "Just once"}, {"for": "usd5", "label": "$5 a day"}]);
+        item["tx"] = json!({"headline": "Sends 400 USDC\u{202E} to 0x9B1d…44A7"});
+        for span in ["", "7d"] {
+            assert!(matches!(plan(&state, &link("47196afb", span), true), Plan::Window(_)), "a link never signs");
+        }
+        let said = |span: &str| owner_check(&state, "47196afb", span, true).unwrap();
+        assert_eq!(said(""), (Proof::TouchId, "sign one transaction with WALLET_KEY for Claude (paired agent): Sends 400 USDC to 0x9B1d…44A7".into()));
+        assert!(said("usd5").1.ends_with(", and this same call up to $5 a day"));
+        assert!(!said("").1.contains("reward"), "the agent's own words are not in the prompt");
     }
 
     /// The window as `state` describes it: a request, and whether its workspace's vault opens with a password.

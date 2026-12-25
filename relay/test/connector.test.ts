@@ -175,7 +175,7 @@ test("a chat app initializes the connector, lists its tools, and is answered in 
   assert.deepEqual([notified.status, notified.text], [202, ""]);
   assert.deepEqual((await w.rpc("ping")).body.result, {});
   const tools = (await w.rpc("tools/list")).body.result.tools as { name: string }[];
-  assert.deepEqual(tools.map(t => t.name), ["pair", "pair_status", "list_credentials", "credential_use", "credential_status", "unpair"]);
+  assert.deepEqual(tools.map(t => t.name), ["pair", "pair_status", "list_credentials", "credential_use", "transaction_send", "credential_status", "unpair"]);
   assert.equal((await w.rpc("resources/list")).body.error.code, -32601);
   assert.equal((await w.rpc("tools/call", { name: "nothing" })).body.error.code, -32602);
 

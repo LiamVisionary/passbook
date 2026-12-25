@@ -296,7 +296,7 @@ def test_the_mcp_server_offers_the_pairing_tools():
     assert hello["result"]["serverInfo"]["name"] == "passbook-agent" and state["client"] == "Claude Code"
     names = [tool["name"] for tool in client.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, state)
              ["result"]["tools"]]
-    assert names == ["pair", "pair_status", "list_credentials", "credential_use", "credential_status", "unpair"]
+    assert names == ["pair", "pair_status", "list_credentials", "credential_use", "transaction_send", "credential_status", "unpair"]
     bad = client.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                          "params": {"name": "pair", "arguments": {"code": "nope"}}}, state)
     assert bad["result"]["isError"] is True and "pba1" in bad["result"]["structuredContent"]["error"]
@@ -1015,6 +1015,26 @@ def test_the_chat_app_connector_says_the_same_words():
     assert said.returncode == 0, said.stderr
     import json
     assert json.loads(said.stdout) == [client.waiting_words(now, "PassBook on A", "r1") for now in states]
+
+
+def test_the_chat_app_connector_offers_the_same_tools():
+    if not _node_ok():
+        pytest.skip("the relay's code needs Node 23.6 or newer")
+    said = subprocess.run(["node", "--input-type=module", "-e",
+                           "import { TOOLS, TOO_OLD_TO_SIGN } from './relay/src/connector.ts';"
+                           "console.log(JSON.stringify([TOOLS, TOO_OLD_TO_SIGN]));"],
+                          cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert said.returncode == 0, said.stderr
+    import json
+    assert json.loads(said.stdout) == [client.TOOLS, client.TOO_OLD_TO_SIGN]
+
+
+def test_a_transaction_to_a_passbook_from_before_it_says_to_update(world, quick, monkeypatch):
+    _connected(world)
+    monkeypatch.setattr(pa, "_transact_answer", lambda *a: {
+        "ok": False, "error": "PassBook does not know that kind of request."})
+    said = _while_serving(lambda: client.transact({"key": "WALLET_KEY", "to": "0x" + "c1" * 20, "reason": "x"}, wait_seconds=20))
+    assert said["code"] == "update-passbook" and "cannot sign transactions" in said["error"] and not said["ok"]
 
 
 def test_a_paired_agents_card_stays_up_longer_than_a_commands(monkeypatch):

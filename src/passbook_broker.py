@@ -418,6 +418,9 @@ def _ping_phone(root: Path) -> None:
 
 _PENDING: dict[str, dict[str, Any]] = {}
 _PENDING_LOCK = threading.Lock()
+TRANSACT = "transact"  # a request to sign one transaction (passbook_tx, `ask_transaction`)
+_SENDING: dict[str, dict[str, Any]] = {}  # allowed ones, by their card's id, until a little after they end (`_sending`)
+SENDING_SHOWN_SECONDS = 120
 
 # ── an answer that comes after its agent stopped waiting ──────────────────
 #
@@ -684,7 +687,8 @@ def _queue(app: str, keys: list[str], reason: str,
            host: str = "", matches: Mapping[str, str] | None = None,
            once_only: bool = False, command: str = "", operation: bool = False,
            send: Mapping[str, str] | None = None,
-           also_send: dict[str, Any] | None = None) -> tuple[str, threading.Event]:
+           also_send: dict[str, Any] | None = None,
+           transaction: Mapping[str, Any] | None = None) -> tuple[str, threading.Event]:
     party = _party_of(caller)
     where = _where_of(caller)
     workspace = workspace or _here(root)
@@ -755,7 +759,10 @@ def _queue(app: str, keys: list[str], reason: str,
             # draws this request (the window, a host app) offers these and no others.
             "wait": int(_approval_timeout()),
             "choices": ([dict(choice) for choice in access.GRANT_CHOICES if not once_only or not choice["for"]]
-                        if kind == "read" else []),
+                        if kind == "read" else list((transaction or {}).get("choices") or [])),
+            # A transaction to sign (`ask_transaction`): what the network says it does, in the words every surface
+            # shows, and where the allowance its owner picked is written.
+            **({"tx": dict(transaction["shown"]), "_picked": transaction["picked"]} if transaction else {}),
             # Asked by a program PassBook cannot name: a yes is for this use, and no span is offered or taken.
             "_once": bool(once_only),
             **({"operation": True} if operation else {}),
@@ -1151,7 +1158,8 @@ def notify(kind: str, app: str, keys: list[str], *, host: str = "") -> None:
         return
     named = ", ".join(keys[:3]) + (f" and {len(keys) - 3} more" if len(keys) > 3 else "")
     verb = {"add": "wants to add", "modify": "wants to change",
-            "delete": "wants to remove", "send": "wants to send"}.get(kind, "is asking to use")
+            "delete": "wants to remove", "send": "wants to send",
+            TRANSACT: "wants to sign a transaction with"}.get(kind, "is asking to use")
     body = f"{app} {verb} {named or 'a credential'}" + (f" to {host}" if kind == "send" and host else "")
     try:
         if sys.platform == "darwin":
@@ -1190,7 +1198,10 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             return {"ok": False, "detail": "No request is waiting under that id."}
         waiting = dict(item)
     remember = str(remember or "").strip() if approve else ""
-    if remember:
+    if remember and waiting["kind"] == TRANSACT:
+        if remember not in {choice["for"] for choice in waiting.get("choices") or []}:
+            return {"ok": False, "detail": "That is not something this transaction can be allowed for."}
+    elif remember:
         if waiting["kind"] != "read":
             return {"ok": False, "detail": "Only a request to use a key can be remembered. "
                                            "A change is approved one at a time."}
@@ -1201,6 +1212,13 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             access.parse_grant_duration(remember)
         except ValueError as error:
             return {"ok": False, "detail": str(error)}
+    if approve and waiting["kind"] == TRANSACT:
+        # Neither shows what a transaction does, so neither may allow one, with a password or without. A phone's page
+        # comes from the relay, as a paired agent's requests do: a relay that was taken over could propose and allow.
+        if answerer is None or (_owner_check_on() and _answered_through(
+                answerer, [waiting.get("_party") or 0], said_agent) == "HivemindOS"):
+            return {"ok": False, "code": OWNER_REQUIRED,
+                    "detail": "A transaction is allowed in PassBook on this computer, where it says what it does."}
     # A password that came with an answer is that answer's proof, wherever it came from: the
     # window sends one for a request for many keys on a device without Touch ID, and a wrong
     # one must not be passed over because nothing else about the answer looked wrong. A right
@@ -1231,6 +1249,11 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                             else "an approval with no proof of the owner was not accepted")[:200],
                     workspace=waiting["workspace"], root=Path(waiting["_root"]))
             return {"ok": False, "code": OWNER_REQUIRED, "detail": refusal}
+        if waiting["kind"] == TRANSACT and how not in ("PassBook window", "unchecked"):
+            # Where no signature can say which program answered, being outside the asking session is not enough: a paired
+            # agent has no session here to be outside of.
+            return {"ok": False, "code": OWNER_REQUIRED,
+                    "detail": "A transaction needs your vault password here. Allow it in PassBook's window."}
         if how in ("PassBook window", "HivemindOS"):
             # What the system vouched for, in place of what the caller called itself (`--by` is free text).
             approved_by = how
@@ -1240,6 +1263,8 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
             return {"ok": False, "detail": "That request has already been answered."}
         item["decision"] = "approve" if approve else "deny"
         item["approved_by"] = approved_by
+        if item["kind"] == TRANSACT:
+            item["_picked"].update(span=remember, by=approved_by)
         event = item["event"]
         # Its agent stopped waiting: nothing will collect this answer but its next try.
         late = bool(item.get("_stopped_at")) and not item.get("_waiters")
@@ -1265,7 +1290,7 @@ def resolve(request_id: str, *, approve: bool, remember: str = "", approved_by: 
                 workspace=item["workspace"], root=Path(item["_root"]))
 
     unlock, settled = None, {}
-    if approve and remember:
+    if approve and remember and item["kind"] != TRANSACT:  # an allowance is written by passbook_tx, as it signs
         unlock = access.open_session(
             duration=remember, keys=item["keys"], app=item["app"], agent=item.get("agent") or "",
             reason=f"approved: {item['reason']}"[:200], approved_by=approved_by,
@@ -1410,6 +1435,64 @@ def _guard_commands(allowed: list[str], refused: list, command: Sequence[str], p
                   " so tell its owner and try again once they are at PassBook")
         refused.extend((key, "declined" if decision == "deny" else waited) for key in unbound)
     return keeping
+
+
+def _allowances(root: Path | None) -> list[dict[str, Any]]:
+    try:
+        import passbook_tx
+        return passbook_tx.allowances(store_root(root), lambda workspace: _held_dek(workspace)[0])
+    except Exception:  # noqa: BLE001 - a list that cannot be read must not take the whole status with it
+        return []
+
+
+def ask_transaction(*, agent: str, key: str, workspace: str, root: Path | None, reason: str, shown: Mapping[str, Any],
+                    choices: Sequence[Mapping[str, str]]) -> tuple[str, str, Any]:
+    """Put one transaction to its owner and wait: ("approve" | "deny" | "timeout", the daily limit picked or "", a
+    function that says how far it has come, for the page they allowed it on).
+
+    `shown` is what the network says it does (passbook_tx.card). No standing yes, late pass or span for the key covers
+    a transaction, and no other request ever joins its card: one yes, for exactly this one."""
+    with _PENDING_LOCK:
+        if any(item["kind"] == TRANSACT and item.get("agent") == agent and not item["decision"] for item in _PENDING.values()):
+            busy = True
+        else:
+            busy = False
+    if busy:
+        import passbook_tx
+        raise passbook_tx.Stop("one-at-a-time", "Another transaction from this agent is waiting for its owner. Send this one "
+                                                "once that is answered.")
+    _ASKING.paired = agent.startswith(access.PAIRED) and not agent.endswith(access.UNVOUCHED)
+    picked: dict[str, str] = {}
+    try:
+        request_id, event = _queue(agent, [key], reason, TRANSACT, workspace=workspace, root=root, agent=agent,
+                                   transaction={"shown": shown, "choices": choices, "picked": picked})
+        _record("ask", [key], app=agent, granted=False, reason=f"to sign: {shown.get('headline')}"[:200], workspace=workspace,
+                root=root)
+        decision = _await_decision(request_id, event)
+    finally:
+        _ASKING.paired = False
+    if decision != "approve":
+        _record("denied", [key], app=agent, granted=False, workspace=workspace, root=root,
+                reason=f"{'no answer in time' if decision == 'timeout' else 'declined'}: {shown.get('headline')}"[:200])
+        return decision, "", lambda **_said: None
+    _record("approve", [key], app=agent, granted=True, workspace=workspace, root=root,
+            reason=f"{shown.get('headline')} (answered by {picked.get('by') or 'owner'})"[:200])
+
+    def tell(**said: Any) -> None:
+        with _PENDING_LOCK:
+            _SENDING[request_id] = {"id": request_id, "asker": access.agent_label(agent), "keys": [key],
+                                    "headline": shown.get("headline"), **said, "_at": time.time()}
+    tell(state="checking", title="Checking it once more", line="Then PassBook signs it and sends it.")
+    return decision, picked.get("span", ""), tell
+
+
+def _sending() -> list[dict[str, Any]]:
+    """Transactions their owner allowed, from the yes until a little after the network's answer."""
+    with _PENDING_LOCK:
+        for done in [ident for ident, item in _SENDING.items()
+                     if item.get("over") and time.time() - item["_at"] > SENDING_SHOWN_SECONDS]:
+            _SENDING.pop(done)
+        return [{name: value for name, value in item.items() if not name.startswith("_")} for item in _SENDING.values()]
 
 
 def _await_decision(request_id: str, event: threading.Event) -> str:
@@ -5096,6 +5179,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": True, "default": policy["default"], "apps": sorted(policy["apps"]),
                 "keys": passbook.key_names(selected), "workspace": selected["HIVE_WORKSPACE"],
                 "sessions": access.sessions(root=root), "pending": pending(), "activeCalls": _active_calls(),
+                "allowances": _allowances(root), "sending": _sending(),
                 "sync": _LIVE.status() if _LIVE else {}}
     if operation == "scan":
         return _scan_step(payload, root, caller)
@@ -5103,7 +5187,7 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return _guardsync(payload, root, caller)
     if operation == "pending":
         progress = {"sync": _LIVE.status()} if payload.get("sync") and _LIVE else {}
-        return {"ok": True, "pending": pending(kept=bool(payload.get("kept"))), **progress}
+        return {"ok": True, "pending": pending(kept=bool(payload.get("kept"))), "sending": _sending(), **progress}
     if operation == "owner-copy":
         return _owner_copy(payload, root, caller)
     if operation == "repair-plaintext":
@@ -5144,9 +5228,16 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
                 workspace=unlock["workspace"], root=root)
         return {"ok": True, "session": unlock, "settled": _settle_covered(unlock, root=root)}
     if operation == "lock":
-        closed = access.close_session(str(payload.get("id") or ""), root=root)
+        wanted = str(payload.get("id") or "")
+        closed = access.close_session(wanted, root=root)
         if closed["closed"]:
             _record("lock", ["*"], app="passbook-cli", granted=True, reason="unlock ended early")
+        # What an agent may sign without asking is ended the same way, one by its id or all with everything else.
+        import passbook_tx
+        for ended in passbook_tx.end_allowances(store_root(root), ident=wanted):
+            closed["closed"] += 1
+            _record("lock", [ended["key"]], app=ended["agent"], granted=True, workspace=ended["workspace"], root=root,
+                    reason=f"${ended['limit']} a day for {ended['call']} ended by its owner"[:200])
         return {"ok": True, **closed}
     if operation == "seal_values":
         return _seal_values(payload, root, caller)
@@ -6482,6 +6573,8 @@ def status(*, root: Path | None = None) -> dict[str, Any]:
         "apps": sorted(policy["apps"]),
         "sessions": access.sessions(root=root),
         "pending": (live or {}).get("pending", []),
+        "sending": (live or {}).get("sending", []),
+        "allowances": (live or {}).get("allowances", []),
         "activeCalls": (live or {}).get("activeCalls", 0),
         "sync": (live or {}).get("sync", {}),
         "keys": (live or {}).get("keys", []),

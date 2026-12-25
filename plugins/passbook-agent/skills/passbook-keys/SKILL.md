@@ -46,6 +46,23 @@ If `pair` says the code expired or was used, ask the user for a new message.
   screen to allow, and `error` says what is happening instead.
 - `declined` is the user's answer. Do not retry it another way.
 
+## Sending a transaction
+
+When a key is a wallet's private key, `transaction_send` proposes one transaction on Base: `key`, `to` (a full 0x address),
+`function` with its types and `args`, `value_eth` if it pays, and a `reason`. There is no way to ask for a signature on
+its own.
+
+- PassBook tries it on the network first and shows the user what it would really do, beside your reason. One that would
+  fail comes back with why, and the user is not asked.
+- They allow it once, or give a small daily limit for that same call on that contract. Later ones inside the limit are
+  sent without asking. They read and allow it on their computer, never on a phone.
+- `confirmed` means the network has it. `sent` means it went out and is not confirmed yet: look at `link` and never send it
+  again. `changed` means it would now do something else than what they allowed, and nothing was sent.
+- One wallet sends one at a time. `still-sending` means an earlier one is not confirmed yet: wait, then propose it again.
+- `went-through` means one you proposed before, and was not confirmed then, has landed. Propose it again only if the user
+  wants a second one.
+- An approval with no limit is refused: approve the exact amount.
+
 ## Never
 
 - Never ask the user to paste a key into the chat, and never print one.

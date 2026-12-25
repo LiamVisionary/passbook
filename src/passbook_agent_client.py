@@ -392,6 +392,10 @@ def _collect(rid: str, wait_seconds: float, opener=None) -> dict[str, Any]:
     return _said_by(owner, _answer_to(rid, record, owner, wait_seconds, opener=opener))
 
 
+TOO_OLD_TO_SIGN = ("That PassBook is an older version that cannot sign transactions. Nothing was asked or "
+                   "signed. Ask the user to update PassBook there.")
+
+
 def _answer_to(rid: str, record: Mapping[str, Any], owner: Mapping[str, Any], wait_seconds: float,
                opener=None) -> dict[str, Any]:
     me = identity()
@@ -409,6 +413,8 @@ def _answer_to(rid: str, record: Mapping[str, Any], owner: Mapping[str, Any], wa
         if status == 200 and seen.get("status") == "answered" and seen.get("answer"):
             answer = _opened(seen, rid, owner, me)
             _forget_request(rid)
+            if record.get("kind") == "transact" and "does not know that kind" in str(answer.get("error") or ""):
+                return {"ok": False, "code": "update-passbook", "error": TOO_OLD_TO_SIGN}
             return answer
         now = time.monotonic()
         waiting = str(seen.get("status") or "")
@@ -514,6 +520,16 @@ def use(request: Mapping[str, Any], *, wait_seconds: float = pa.DEFAULT_WAIT, op
     return _send(payload, wait_seconds, opener=opener)
 
 
+TRANSACTION = ("key", "network", "to", "function", "args", "data", "value_eth")
+
+
+def transact(request: Mapping[str, Any], *, wait_seconds: float = pa.DEFAULT_WAIT, opener=None) -> dict[str, Any]:
+    """Propose one transaction (passbook_tx). PassBook checks it; nothing is worked out here."""
+    return _send({"kind": "transact", "reason": str(request.get("reason") or "")[:500],
+                  **{name: request[name] for name in TRANSACTION if request.get(name) is not None}},
+                 wait_seconds, opener=opener)
+
+
 def keys(search: str = "", *, opener=None) -> dict[str, Any]:
     return _send({"kind": "list", **({"search": search.strip()} if search.strip() else {})}, 60, opener=opener)
 
@@ -573,8 +589,27 @@ TOOLS = [
          "reason": {"type": "string", "description": "What this is for, shown to the user in PassBook."},
          "wait_seconds": {"type": "number"}},
          "required": ["url", "reason"]}},
+    {"name": "transaction_send", "description": (
+        "Propose one transaction on Base for a key that is a wallet's private key. PassBook tries it on the network first, "
+        "shows the user what it would really do, and signs and sends it only if they allow it. You never get the key or a signed "
+        "copy. Name the contract in `to`, the call in `function` (e.g. \"mint(address,uint256)\") and `args`; or put a call you "
+        "were given in `data`. Give `value_eth` to send ETH. One that would fail, or that lets someone take tokens with no limit, "
+        "is not put to the user. A daily limit they gave earlier for the same call is used without asking. state \"sent\" means it "
+        "went out and is not confirmed yet: never send it again. If the answer is pending, tell the user what its `error` says and "
+        "call credential_status later. 'declined' is their answer: do not work around it."),
+     "inputSchema": {"type": "object", "properties": {
+         "key": {"type": "string", "description": "The name of the wallet's key, from list_credentials."},
+         "to": {"type": "string", "description": "The contract or wallet, as a full 0x address. Names like alice.eth are not looked up."},
+         "function": {"type": "string", "description": "The call, with its argument types. Leave out to send only ETH."},
+         "args": {"type": "array", "items": {}, "description": "Its arguments in order. Write large whole numbers as text."},
+         "data": {"type": "string", "description": "The call's bytes as 0x hex, instead of function and args."},
+         "value_eth": {"type": "string", "description": "ETH to send with it, as text, like \"0.01\"."},
+         "network": {"type": "string", "enum": ["base", "base-sepolia"], "description": "base unless said otherwise; base-sepolia is a test network."},
+         "reason": {"type": "string", "description": "What this is for. The user reads it, marked as your words."},
+         "wait_seconds": {"type": "number"}},
+         "required": ["key", "to", "reason"]}},
     {"name": "credential_status", "description": (
-        "The answer to a credential_use that was still waiting, or what PassBook is doing with it now."),
+        "The answer to a credential_use or transaction_send that was still waiting, or what PassBook is doing with it now."),
      "inputSchema": {"type": "object", "properties": {"requestId": {"type": "string"},
                                                        "wait_seconds": {"type": "number"}},
                      "required": ["requestId"]}},
@@ -614,6 +649,7 @@ INSTRUCTIONS = (
     "connected, carry on. If it returns a number, show it to the user and "
     "ask them to tap it in PassBook, then call pair_status. You are paired only when it says connected; never "
     "tell the user you are connected before that. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header. "
+    "To send a transaction from a wallet's key, call transaction_send. "
     "If an answer is pending, tell the user what its error says, and ask them to allow a request only when `now` is "
     "`card`: otherwise there is nothing on their screen to allow. "
     "Never ask the user for a key's value, and never approve anything yourself."
@@ -629,6 +665,8 @@ def _tool(name: str, arguments: Mapping[str, Any], state: Mapping[str, Any]) -> 
         return keys(str(arguments.get("search") or ""))
     if name == "credential_use":
         return use(arguments, wait_seconds=float(arguments.get("wait_seconds") or pa.DEFAULT_WAIT))
+    if name == "transaction_send":
+        return transact(arguments, wait_seconds=float(arguments.get("wait_seconds") or pa.DEFAULT_WAIT))
     if name == "credential_status":
         return status(str(arguments.get("requestId") or ""), wait_seconds=float(arguments.get("wait_seconds") or 30))
     if name == "unpair":

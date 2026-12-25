@@ -1285,6 +1285,42 @@
                      mask-image: linear-gradient(to bottom, transparent, #000 28px); }
   .rq-all.fade-top.fade-bottom { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 28px), transparent);
                                  mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
+  /* A transaction to sign (request.js transactionHtml), and what an agent may sign without asking. */
+  .tx { display: grid; gap: 10px; font-size: 13px; line-height: 1.45; color: var(--ink2); }
+  .tx p { margin: 0; } .tx-head { font-size: 19px; font-weight: 660; line-height: 1.25; letter-spacing: -.01em; color: var(--ink1); overflow-wrap: anywhere; }
+  .tx-lines { list-style: none; margin: -4px 0 0; padding: 0; color: var(--ink1); } .tx-lines .in, .tx-lines .quiet { color: var(--ink2); }
+  .tx-note { display: flex; gap: 8px; padding: 9px 11px; border-radius: 9px; background: color-mix(in srgb, #e0a100 14%, transparent); color: var(--ink1); }
+  .tx-note.bad { background: var(--warn-soft); } .tx-note svg { flex: 0 0 15px; width: 15px; height: 15px; margin-top: 2px; } .tx-note.bad svg { color: var(--warn); }
+  .tx-rows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; margin: 0; padding-top: 10px; border-top: 1px solid var(--line); }
+  .tx-rows dt { color: var(--ink3); } .tx-rows dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; color: var(--ink1); min-width: 0; overflow-wrap: anywhere; }
+  .tx-rows .mono { font-size: 12px; min-width: 0; } .tx-key { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; max-width: 100%; } .tx-key svg { flex: none; width: 14px; height: 14px; margin: 0; color: var(--accent); }
+  .tx-mark { width: 16px; height: 16px; flex: none; border-radius: 50%; box-shadow: 0 0 0 1px var(--line); } .tx.open .tx-rows { max-height: 190px; overflow-y: auto; }
+  .tx-more { justify-self: start; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--accent); background: none; border: 0; padding: 2px 0; }
+  .tx-cover { min-height: 2.9em; } .tx-cover b { color: var(--ink1); }
+  /* One that changes several things, in a window without the height for it: wider, in two columns, nothing left out. */
+  @media (max-height: 900px) and (min-width: 700px) {
+    #req .rstack:has(.tx-lines) { width: min(800px, 100%); } #req .rcard:has(.tx-lines) { gap: 12px; padding: 18px 24px 16px; }
+    #req .tx:has(.tx-lines) { display: block; columns: 2; column-gap: 28px; } #req .tx:has(.tx-lines) > * { break-inside: avoid; margin: 0 0 10px; }
+    /* Opened: what it does on the left, every value beside it, which scrolls by itself. */
+    #req .rstack:has(.tx.open) { width: min(800px, 100%); } #req .rcard:has(.tx.open) { gap: 12px; padding: 18px 24px 16px; }
+    #req .tx.open { display: grid; columns: auto; gap: 0 28px; align-items: start; grid-template: auto repeat(8, auto) 1fr / minmax(0, 1fr) minmax(0, 1.2fr); }
+    #req .tx.open > * { grid-column: 1; margin: 0 0 10px; } #req .tx.open > .tx-head { grid-column: 1 / -1; }
+    #req .tx.open > .tx-rows { grid-area: 2 / 2 / 11 / 3; max-height: 260px; border-top: 0; padding-top: 0; }
+    /* With changes to list as well, the words go under the values. */
+    #req .tx.open:has(.tx-lines) { grid-auto-flow: dense; }
+    #req .tx.open:has(.tx-lines) > .tx-rows { grid-area: 2 / 2 / 3 / 3; max-height: 152px; }
+    #req .tx.open:has(.tx-lines) > :is(.tx-tried, .tx-said, .tx-cover) { grid-column: 2; } #req .tx.open:has(.tx-lines) > .tx-said { max-height: 2.9em; overflow-y: auto; }
+    #req .tx:has(.tx-lines) > .tx-head { column-span: all; } #req .tx:has(.tx-lines) > .tx-rows { border-top: 0; padding-top: 0; }
+  }
+  @media (max-height: 700px) and (min-width: 700px) {
+    #req .tx.open:has(.tx-lines) { font-size: 12px; line-height: 1.38; } #req .tx.open:has(.tx-lines) > .tx-head { font-size: 17px; }
+    #req .tx.open:has(.tx-lines) > * { margin-bottom: 7px; } #req .tx.open:has(.tx-lines) > .tx-rows { max-height: 150px; }
+  }
+  .allow .rq-av { flex: none; width: 30px; height: 30px; min-width: 30px; font-size: 13px; } .allow .rq-av img { width: 100%; height: 100%; object-fit: contain; }
+  .allows .row.allow { padding: 0; border: 0; } .allows .row.allow + .row.allow { margin-top: 12px; } .allow .meter { height: 5px; border-radius: 3px; background: var(--chip2); margin: 6px 0 4px; overflow: hidden; }
+  .allow .meter i { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+  .spin.big { width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--chip2); border-top-color: var(--accent); animation: spin .9s linear infinite; }
+  @media (prefers-reduced-motion: reduce) { .spin.big { animation-duration: 3s; } }
   .rq-facts { display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; font-size: 12px; margin: 0;
               padding-top: 11px; border-top: 1px solid var(--line); }
   .rq-facts dt { color: var(--ink3); }
@@ -1825,7 +1861,7 @@
   const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
   // What a request says, shared with the notch (request.js). Up here because the notification is drawn from early on.
   const { appName, askerOf, claimedBy, plainReason, splitReason, whenWords, requestFace, signerLogo, sendOf, wideCount,
-          wideRequest, allowProof: proofFor, answerWords, settledAlong, NEEDS_PASSWORD } = window.createPassbookRequest({
+          transactionHtml, spansOf, sendingOf, sendingWords, allowanceHtml, wideRequest, allowProof: proofFor, answerWords, settledAlong, NEEDS_PASSWORD } = window.createPassbookRequest({
     esc, settings: () => ({ choices: state?.access?.grant_choices, lateSeconds: lateSeconds(), wide: state?.access?.wide_request }) });
 
   /** How long a revealed value stays on screen before it hides itself.
@@ -1934,6 +1970,7 @@ Use the copy button to put it on the clipboard."
     question: '<circle cx="12" cy="12" r="8.6"/><path d="M9.7 9.5a2.4 2.4 0 1 1 2.9 2.6v1.4"/><circle cx="12.5" cy="16.4" r=".9" fill="currentColor" stroke="none"/>',
     chevron: '<path d="M9.8 5.8 16 12l-6.2 6.2"/>',
     pencil: '<path d="M4 20h4L19.1 8.9a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="M14.5 6.4 17.6 9.5"/>',
+    clock: '<circle cx="12" cy="12" r="8.4"/><path d="M12 7.6V12l3 1.8"/>',
     alert: '<path d="M12 4.6 21 20H3Z"/><path d="M12 10v4.4"/><circle cx="12" cy="17.4" r="1" fill="currentColor" stroke="none"/>',
     inbox: '<path d="M4 13.6h4.2l1.3 2.3h5l1.3-2.3H20"/><path d="M4.6 13.6 7 5.9A1.6 1.6 0 0 1 8.5 4.8h7A1.6 1.6 0 0 1 17 5.9l2.4 7.7v4.4A1.6 1.6 0 0 1 17.8 19.6H6.2A1.6 1.6 0 0 1 4.6 18Z"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.2 2.4 3.4 5.3 3.4 8.5S14.2 18.1 12 20.5c-2.2-2.4-3.4-5.3-3.4-8.5S9.8 5.9 12 3.5Z"/>',
@@ -2505,11 +2542,26 @@ Use the copy button to put it on the clipboard."
     setTimeout(() => { if (!focusReq.id) { reqLayer.hidden = true; reqLayer.innerHTML = ""; reqLayer.classList.remove("leaving"); } }, 460);
   }
 
+  /** An allowed transaction, said on its card until the network has answered. Closing the card leaves it sending;
+   *  Requests shows it meanwhile (`sendingRows`). */
+  async function followSending(id, headline) {
+    const until = Date.now() + 100_000;
+    while (focusReq.id === id && focusReq.done && !focusReq.done.closed && Date.now() < until) {
+      const item = sendingOf((await invoke("request_queue").catch(() => null))?.sending, id);
+      if (focusReq.id !== id || focusReq.done?.closed) return;
+      if (item) { focusReq.done.words = { ...sendingWords(item), headline }; paintFocusedRequest(); }
+      if (item?.over) { for (let left = 45; left && !focusReq.done?.closed; left--) await pause(100); return; }
+      await pause(700);
+    }
+  }
+
   function paintFocusedRequest() {
     if (!focusReq.id) return;
     if (focusReq.done) {
       reqLayer.hidden = false;
-      reqLayer.innerHTML = `<div class="rstack" data-behind="${Math.min(2, focusReq.done.behind || 0)}"><section class="rcard" role="status">${doneHtml(focusReq.done.words, focusReq.done.approve)}</section></div>`;
+      reqLayer.innerHTML = `<div class="rstack" data-behind="${Math.min(2, focusReq.done.behind || 0)}"><section class="rcard" role="status">${doneHtml(focusReq.done.words, focusReq.done.approve)}${focusReq.done.words.state
+        ? '<div class="go"><button data-doneclose>Close</button></div>' : ""}</section></div>`;
+      reqLayer.querySelectorAll("[data-doneclose]").forEach((b) => b.onclick = () => { focusReq.done.closed = true; });
       return;
     }
     const waiting = state?.broker?.pending || [];
@@ -2519,14 +2571,14 @@ Use the copy button to put it on the clipboard."
     if (!shown) { closeFocusedRequest(false); return; }
     focusReq.last = shown;
     const keys = shown.keys || [];
-    const choices = shown.kind && shown.kind !== "read" ? [] : (shown.choices?.length ? shown.choices : state.access?.grant_choices || []);
+    const choices = spansOf(shown);
     const span = choices.some((c) => c.for === focusReq.span) ? focusReq.span : "";
     const sending = shown.kind === "send"
       ? `wants to send ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} to ${shown.host || "a website"}`
       : shown.command
       ? `wants to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`} in a command you have not allowed before: ${shown.command}`
       : "";
-    const doing = sending || ({ add: "wants to add", modify: "wants to change", delete: "wants to remove" }[shown.kind]
+    const doing = sending || ({ add: "wants to add", modify: "wants to change", delete: "wants to remove", transact: "wants to sign a transaction with" }[shown.kind]
       || `is asking to use ${keys.length === 1 ? "this key" : `these ${keys.length} keys`}`);
     const reason = plainReason(shown.reason);
     const others = waiting.filter((each) => each.id !== shown.id).length;
@@ -2535,7 +2587,8 @@ Use the copy button to put it on the clipboard."
     const step = (by) => waiting[at + by];
     const label = choices.find((c) => c.for === span)?.label || "";
     const wide = wideRequest(shown);
-    const allowWords = allowProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
+    const allowWords = shown.kind === "transact" ? "Sign and send" + (allowProof(shown) === "touch" ? ` with ${biometry.label || "Touch ID"}` : "")
+      : allowProof(shown) === "touch" ? `Allow with ${biometry.label || "Touch ID"}`
       : label && span ? `Allow for ${label.toLowerCase()}` : "Allow";
     // The password box lives in this layer, not in `main`, so the paint that keeps typing there does not reach it.
     const typed = heldTyping(reqLayer);
@@ -2568,6 +2621,7 @@ Use the copy button to put it on the clipboard."
     focusReq.fresh = false;
     restoreTyping(typed);
     wireKeyLists(reqLayer, paintFocusedRequest);
+    wireTransactions(reqLayer, paintFocusedRequest);
     wireWide(reqLayer);
     reqLayer.querySelectorAll("[data-rspan]").forEach((b) => b.onclick = () => { focusReq.span = b.dataset.rspan; paintFocusedRequest(); });
     reqLayer.querySelectorAll("[data-rall]").forEach((b) => b.onclick = () => closeFocusedRequest(true));
@@ -2593,7 +2647,8 @@ Use the copy button to put it on the clipboard."
         const rest = next?.broker?.pending || [];
         focusReq.done = { approve, words, behind: rest.length };
         paintFocusedRequest();
-        await pause(1150);
+        if (approve && shown.kind === "transact") await followSending(shown.id, shown.tx?.headline || "");
+        else await pause(1150);
         state = next; notice = "";
         paint();
         // More are waiting: the next one takes this one's place, so a stack is answered in one go.
@@ -2662,8 +2717,10 @@ Use the copy button to put it on the clipboard."
       const rest = (request.keys || []).length - 3;
       const named = `${names || "a key"}${rest > 0 ? ` and ${rest} more` : ""}`;
       const verb = { add: "wants to add", modify: "wants to change",
-                     delete: "wants to remove", send: "wants to send" }[request.kind] || "is asking to use";
+                     delete: "wants to remove", send: "wants to send",
+                     transact: "wants to sign a transaction with" }[request.kind] || "is asking to use";
       const to = request.kind === "send" && request.host ? ` to ${request.host}`
+        : request.tx ? `: ${request.tx.headline}`
         : request.command ? ` in: ${String(request.command).slice(0, 120)}` : "";
       const reason = splitReason(request.reason).why;
       if (typeof document === "undefined" || !document.hasFocus()) unseenAnnounced += 1;
@@ -3359,6 +3416,7 @@ Use the copy button to put it on the clipboard."
         </section>
         <section class="kscard"><h4>About this key</h4>
           ${field("Available on", `${scopePicker(k)}<p class="kshint">${esc(whereLine(k))}</p>`)}
+          ${allowancesHtml(k) ? field("Signs without asking", `<div class="allows">${allowancesHtml(k)}</div>`) : ""}
           ${limit ? field("Where it may go", `<p class="kshint">${limit}</p>`) : ""}
           ${accountRows(k)}
         </section>
@@ -6235,6 +6293,9 @@ Use the copy button to put it on the clipboard."
   }
 
   function requestWhy(p) {
+    if (p.kind === "transact") {
+      return transactionHtml(p, { icon, open: txOpen[p.id], span: focusReq.id === p.id ? focusReq.span : askSpan[p.id] ?? "" });
+    }
     const keys = p.keys || [];
     const reason = splitReason(p.reason).why;
     const verb = { add: "wants to add", modify: "wants to change", delete: "wants to remove",
@@ -6377,6 +6438,10 @@ Use the copy button to put it on the clipboard."
 
   /** What an answer now means, in one line, for the moment it is said back. */
   function doneHtml(words, approve) {
+    // A transaction still on its way turns; one that did not go through is not a tick.
+    if (words.state && !words.over) return `<div class="donebox"><span class="spin big" aria-hidden="true"></span>
+      <b>${esc(words.title)}</b><p>${esc(words.headline || "")}</p><p>${esc(words.line)}</p></div>`;
+    if (words.state) approve = words.state === "confirmed";
     return `<div class="donebox"><span class="donemark${approve ? "" : " no"}"><svg viewBox="0 0 24 24" aria-hidden="true">
         ${approve ? '<path d="M5 12.5l4.5 4.5L19 7.5"/>' : '<path d="M7 7l10 10M17 7L7 17"/>'}</svg></span>
       <b>${esc(words.title)}</b><p>${esc(words.line)}</p></div>`;
@@ -6431,9 +6496,22 @@ Use the copy button to put it on the clipboard."
     }
   }
 
+  const txOpen = {};
+  function wireTransactions(root, again) {
+    root.querySelectorAll("[data-txmore]").forEach((b) => b.onclick = () => { txOpen[b.dataset.txmore] = !txOpen[b.dataset.txmore]; again(); });
+  }
+  /** Transactions on their way, allowed here or in the notch. */
+  const sendingRows = () => (state?.broker?.sending || []).map((each) => `<div class="group"><div class="row" role="status">
+      <div class="grow"><strong>${esc(each.title)}</strong><div class="sub">${esc(each.headline)}</div><div class="sub">${esc(each.line)}</div></div></div></div>`).join("");
+  /** What an agent may sign without asking, for one key or all of them. */
+  function allowancesHtml(key = "") {
+    const rows = (state?.broker?.allowances || []).filter((row) => !key || row.key === key);
+    return rows.map((row) => allowanceHtml(row, { busy, onKey: Boolean(key) })).join("");
+  }
+
   function askCard(p) {
     const keys = p.keys || [];
-    const choices = p.kind && p.kind !== "read" ? [] : (p.choices?.length ? p.choices : state.access?.grant_choices || []);
+    const choices = spansOf(p);
     const picked = askSpan[p.id] ?? p.touch_id ?? "";
     const span = choices.some((c) => c.for === picked) ? picked : "";
     const doing = { add: "wants to add", modify: "wants to change", delete: "wants to remove",
@@ -6456,7 +6534,7 @@ Use the copy button to put it on the clipboard."
         ${passwordBox(p, "p")}
         <div class="go">
           <button class="yes" data-ok="${esc(p.id)}" data-for="${esc(span)}"
-            ${busy || (wide && !wideAck[p.id]) ? "disabled" : ""}>${allowProof(p) === "touch" ? `Allow with ${esc(biometry.label || "Touch ID")}` : "Allow"}</button>
+            ${busy || (wide && !wideAck[p.id]) ? "disabled" : ""}>${p.kind === "transact" ? "Sign and send" : "Allow"}${allowProof(p) === "touch" ? ` with ${esc(biometry.label || "Touch ID")}` : ""}</button>
           <button data-no="${esc(p.id)}" ${busy ? "disabled" : ""}>Don\u2019t allow</button>
           ${standing ? `<span class="hint">You can end it here at any time.</span>` : ""}
         </div>
@@ -6473,6 +6551,7 @@ Use the copy button to put it on the clipboard."
       ${offline ? `<div class="group"><div class="row"><div class="grow">
         <strong>Can’t reach the background service</strong><div class="sub">Retrying automatically. The list may be out of date.</div></div>
         <button class="act" data-goto="broker">Check service</button></div></div>` : ""}
+      ${sendingRows()}
       ${waiting.map(askCard).join("")}
       ${!waiting.length && !offline ? `<div class="group inboxempty">
         ${icon("inbox")}<strong>No requests waiting</strong>
@@ -6542,6 +6621,7 @@ Use the copy button to put it on the clipboard."
                 ? `<span class="mono">${esc(u.keys.join(", "))}</span>` : "Every key"}</div></div>
             <span class="tag on">${u.forever ? "until you end it" : esc(timeLeft(u.remaining_seconds))}</span>
             <button class="act" data-lock="${esc(u.id)}" ${busy ? "disabled" : ""}>End</button></div>`).join("")}
+        ${allowancesHtml()}
         ${open.some((u) => !(u.keys || []).length && !u.app && !u.agent) ? "" : `
           <div class="row"><div class="grow">Answer everything without asking, for a while.
              It closes on its own.</div>
@@ -9501,6 +9581,7 @@ Use the copy button to put it on the clipboard."
       call("set_mode", { app: APP, key: b.dataset.key, mode: b.dataset.mode }));
     main.querySelectorAll("[data-unlock]").forEach((b) => b.onclick = () =>
       call("unlock", { duration: b.dataset.unlock, reason: "from PassBook" }));
+    wireTransactions(main, paint);
     main.querySelectorAll("[data-lock]").forEach((b) => b.onclick = () => call("lock", { id: b.dataset.lock }));
     main.querySelectorAll("[data-span]").forEach((b) => b.onclick = () => {
       askSpan[b.dataset.span] = b.dataset.for; paint();
@@ -10179,7 +10260,7 @@ Use the copy button to put it on the clipboard."
     readingQueue = true;
     const previous = queueError;
     try {
-      const { pending, sync } = await invoke("request_queue");
+      const { pending, sync, sending } = await invoke("request_queue");
       if (sync && state?.broker) {
         const changed = JSON.stringify(sync) !== JSON.stringify(state.broker.sync);
         state.broker.sync = sync;
@@ -10190,8 +10271,9 @@ Use the copy button to put it on the clipboard."
       if (!Array.isArray(pending) || settling || focusReq.busy) return;
       queueError = false;
       announce(pending);
-      if (!previous && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) { presentWaiting(); return; }
-      state.broker = { ...state.broker, pending, running: true };
+      const moved = JSON.stringify(sending || []) !== JSON.stringify(state.broker?.sending || []);
+      if (!previous && !moved && JSON.stringify(pending) === JSON.stringify(state.broker?.pending)) { presentWaiting(); return; }
+      state.broker = { ...state.broker, pending, sending: sending || [], running: true };
       queueVersion++;
     } catch { queueError = true; if (previous) return; }
     finally { readingQueue = false; }

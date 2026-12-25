@@ -501,12 +501,12 @@ def test_its_card_ends_even_when_following_it_breaks(ask, net, monkeypatch):
             raise OSError
         return real(*given)
     monkeypatch.setattr(tx, "_follow", follow)
-    broker._SENDING.clear()
     ask("")
+    its = ask.cards[0]["id"]  # by its id: another test's may still be ending
     until = time.monotonic() + 5
-    while time.monotonic() < until and not all(item.get("over") for item in broker._SENDING.values()):
+    while time.monotonic() < until and not broker._SENDING[its].get("over"):
         time.sleep(0.01)
-    assert [item["title"] for item in broker._SENDING.values()] == ["Not confirmed yet"]
+    assert broker._SENDING[its]["title"] == "Not confirmed yet" and broker._SENDING[its]["over"]
 
 
 # ── what the card may not leave out ────────────────────────────────────────

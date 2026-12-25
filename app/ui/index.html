@@ -1495,6 +1495,10 @@
   .agopt[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); }
   .agopt i { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line2); margin-top: 1px; }
   .agopt[aria-checked="true"] i { border: 5px solid var(--accent); }
+  .agapp { align-items: center; width: 100%; }
+  .agapp .grow { flex: 1; }
+  .agapp:hover { border-color: var(--accent); }
+  .agsteps { margin: 0; padding-left: 22px; display: grid; gap: 8px; font-size: 13.5px; line-height: 1.45; color: var(--ink); }
   .agopt small { display: block; color: var(--ink3); font-size: 12px; font-weight: 400; margin-top: 2px; }
   .agmsg { background: var(--soft); border: 1px solid var(--line2); border-radius: 12px; padding: 12px 14px;
     font-size: 12px; line-height: 1.55; color: var(--ink); max-height: 220px; overflow: auto; white-space: pre-wrap;
@@ -6024,8 +6028,8 @@ Use the copy button to put it on the clipboard."
         <div class="row"><div class="grow">Any agent, in any app. It uses your keys to make calls, and never sees them.</div>
           ${agentButton()}</div>
         ${addAgent.listHtml()}
-        ${aside(`<p>Connect Claude, ChatGPT or another app once, and every chat on that account can ask. In its settings, under
-          Connectors or Plugins, add a custom connector with this address and press Connect:</p>
+        ${aside(`<p>Add agent connects Claude or ChatGPT once, and every chat on that account can ask. Any other app that takes a
+          remote MCP server connects the same way. Give it this address and press Connect:</p>
           <pre class="snippet">https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp</pre>
           <p>PassBook opens, and you tap the number the page shows. Nothing is paired again after that.</p>`, "Every chat at once")}
         ${aside(`<p>An agent on this Mac can also ask directly, one credential at a time:</p>

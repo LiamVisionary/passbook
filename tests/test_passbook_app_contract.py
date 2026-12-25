@@ -21,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -2256,7 +2257,7 @@ def test_the_agent_sheet_calls_only_commands_the_app_has_and_proves_the_owner_fi
     rust = RUST.read_text(encoding="utf-8")
     handler = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", re.search(r"tauri::generate_handler!\[(.*?)\]", rust, re.S).group(1)))
     called = _called_from(AGENT_UI.read_text(encoding="utf-8"))
-    assert {"agent_invite", "pending_agent_connect", "agent_connect", "agent_invite_status", "agent_approve", "agent_approve_password",
+    assert {"agent_invite", "agent_app", "pending_agent_connect", "agent_connect", "agent_invite_status", "agent_approve", "agent_approve_password",
             "agent_decline", "agent_cancel", "agent_list", "agent_end"} <= called
     for name in sorted(called):
         assert name in commands and name in handler, f'addagent.js calls invoke("{name}") and the app does not have it'
@@ -2280,9 +2281,32 @@ def test_a_plugins_request_is_answered_through_the_same_sheet_and_nothing_else()
     answer = _rust_function("agent_connect")
     assert '"connect"' in answer and '"approve"' not in answer
     load = sheet[sheet.index("async function loadConnect()"):sheet.index("async function loadChoices()")]
-    assert '"agent_connect"' not in load and "makeInvite" not in load, "opening the link answers nothing by itself"
+    assert '"agent_connect"' not in load
+    # A link answers nothing by itself, but for the one the owner is waiting for: the app they picked here, by the site its
+    # answer goes to, with the keys they picked for it, in the last twenty minutes. Its number and proof still follow.
+    assert load.count("makeInvite") == 1 and "if (ready) void makeInvite();" in load
+    ready = load[load.index("const ready ="):load.index("reset();")]
+    for needed in ('step === "go"', "Date.now() < expected", 'next.kind === "known"', "next.name === APPS[app].name"):
+        assert needed in ready
+    assert "agent_approve" not in load
     # A relay in the middle of a plugin can read requests; a message pasted into an agent is sealed end to end.
     assert sheet.index("PassBook's relay can read requests") < sheet.index("Requests and answers are end-to-end encrypted.")
+
+
+def test_connecting_claude_or_chatgpt_opens_that_app_and_no_other_page():
+    """Liam, 2026-12-25, of adding the address by hand and pasting a message: "users shouldnt have to do all this"."""
+    import passbook_agents as pa
+    claude = pa.app_page("claude")
+    assert claude["address"] == pa.default_relay() + "/mcp"
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(claude["url"]).query)
+    assert claude["url"].startswith("https://claude.ai/customize/connectors?")
+    assert query == {"modal": ["add-custom-connector"], "connectorName": ["PassBook"], "connectorUrl": [claude["address"]]}
+    assert pa.app_page("chatgpt")["url"].startswith("https://chatgpt.com/")
+    with pytest.raises(pa.AgentError):
+        pa.app_page("https://evil.example")
+    opener = _rust_function("agent_app")
+    assert 'app != "claude" && app != "chatgpt"' in opener, "the page names an app, never an address"
+    assert set(re.findall(r"^    (\w+): \{ name:", AGENT_UI.read_text(encoding="utf-8"), re.M)) == set(pa.APP_PAGES)
 
 
 SHARE_UI = REPO / "app" / "ui" / "sharekey.js"

@@ -64,6 +64,11 @@ const SCRIPT = String.raw`
     pasted = text;
     if (!asking) ask();
   };
+  // PassBook 1.10.100 and older say they do not know this link. No page can hear that, so when nothing has come of the
+  // press, the other way in opens by itself.
+  el("open-app").onclick = function () {
+    setTimeout(function () { if (at === "open") { el("other-way").open = true; el("older").hidden = false; } }, 8000);
+  };
   el("again").onclick = function () { location.reload(); };
   // A page left behind another window is slowed by the browser; look again the moment it is back in front.
   document.addEventListener("visibilitychange", function () { if (!document.hidden && at !== "connected" && at !== "over") ask(); });
@@ -143,12 +148,13 @@ export function connectPage({ ticket, app, link, cancel }: { ticket: string; app
 <h1>Connect ${name} to PassBook</h1>
 <p>${name} can then ask to use your keys. You do this once, and ${everyChat} is connected. You still allow requests in PassBook, and it never sees a key.</p>
 ${warning}
-<a class="go" href="${esc(link)}">Open PassBook</a>
+<a class="go" id="open-app" href="${esc(link)}">Open PassBook</a>
 <a class="plain" href="${esc(cancel)}">Cancel</a>
-<details>
+<details id="other-way">
 <summary class="quiet">PassBook didn't open, or it is on another computer</summary>
 <form id="paste-form">
-<p class="quiet"><label for="paste-text">In PassBook choose Add agent, copy the message, and paste it here.</label></p>
+<p class="quiet" id="older" hidden>If PassBook said it does not know this link, it needs an update. This works without one.</p>
+<p class="quiet"><label for="paste-text">In PassBook choose Add agent, then Another agent if it asks. Copy the message and paste it here.</label></p>
 <textarea id="paste-text" spellcheck="false" autocomplete="off"></textarea>
 <p class="bad" id="paste-error" role="alert" hidden></p>
 <button class="go">Connect</button>

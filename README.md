@@ -1321,12 +1321,15 @@ marked so.
 ### Connect an app once, for every chat
 
 PassBook is a plugin for Claude, ChatGPT, Codex and any other app that can use a remote MCP server. Connecting it is the
-same handshake as Add agent, done once for the account instead of once for each agent:
+same handshake as before, done once for the account instead of once for each agent:
 
-1. Add PassBook in the app, with the address `https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp`, and press
-   Connect.
-2. A page opens PassBook. Choose which keys the app may ask for.
-3. Tap the number the page shows, and use Touch ID or your password.
+1. In PassBook press Add agent, choose Claude or ChatGPT, and choose which keys it may ask for.
+2. The app opens in your browser. Claude has the name and address filled in: add it, then press Connect. For ChatGPT,
+   PassBook copies the address for you to paste.
+3. Press Open PassBook, tap the number the page shows, and use Touch ID or your password.
+
+You can also start in the app. Add a custom connector with the address
+`https://hivemindos-passbook-relay.hivemindos.workers.dev/mcp` and press Connect.
 
 Every chat on that account can now see the names of those keys and ask to use one. Each request comes up on the same card
 as always. No chat pairs again, and none is ever given a key.

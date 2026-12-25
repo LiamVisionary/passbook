@@ -196,6 +196,20 @@ def test_an_account_connects_once_and_the_number_is_the_same_handshake(world):
     assert [row["name"] for row in pa.agents()] == ["Claude"], "the owner sees one agent, not one for each chat"
 
 
+def test_asking_if_it_is_connected_does_not_list_hundreds_of_keys(world):
+    """The first real account had 676 keys, and every chat that checked its connection was handed all their names."""
+    passbook.set_values({f"SERVICE_{n}_KEY": f"value-{n}-made-up" for n in range(30)}, overwrite=True)
+    app = App(world)
+    app.press_connect()
+    made, shown = _owner_answers(app, keys=[f"SERVICE_{n}_KEY" for n in range(30)])
+    pa.approve(made["inviteId"], shown["number"])
+    app.tokens = app.trade(app.until("connected")["back"])[1]
+    said = app.tool("pair_status")
+    assert said["state"] == "connected" and said["keyCount"] == 30 and "keys" not in said
+    told = {tool["name"]: tool["description"] for tool in app.rpc("tools/list")[1]["result"]["tools"]}
+    assert "no chat has to pair" in told["pair_status"]
+
+
 def test_a_wrong_number_connects_nothing(world):
     app = App(world)
     app.press_connect()

@@ -7635,7 +7635,7 @@ def cmd_link_invite(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    """One entry for both sides of an agent pairing. PassBook's side: invite, connect-info, connect, invite-status,
+    """One entry for both sides of an agent pairing. PassBook's side: invite, app, connect-info, connect, invite-status,
     approve, decline, cancel, list, end. The agent's side: pair, wait, use, status, keys, unpair, mcp."""
     import passbook_agents as pa
     import passbook_agent_client as client
@@ -7648,6 +7648,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if action == "invite":
             wanted = "all" if args.keys.strip().lower() == "all" else [k for k in args.keys.split(",") if k.strip()]
             answer = pa.invite(keys=wanted, relay=args.relay or "")
+        elif action == "app":
+            answer = pa.app_page(args.app)
+            if args.open and not _open_page(answer["url"]):
+                raise pa.AgentError("Your browser could not be opened. Open this address yourself: " + answer["url"], "no-browser")
         elif action == "connect-info":
             answer = pa.connect_info(args.request_id, relay=args.relay or "")
         elif action == "connect":
@@ -11076,6 +11080,8 @@ def build_parser() -> argparse.ArgumentParser:
     invite_id = (("invite_id",), {"help": "the pairing's id"})
     _agent("invite", "start a pairing: prints the message to give your agent",
            (("--keys",), {"default": "all", "help": "all, or KEY1,KEY2"}), (("--relay",), {"default": ""}))
+    _agent("app", "where Claude or ChatGPT adds PassBook once for every chat, and the address to give it",
+           (("app",), {"choices": ["claude", "chatgpt"]}), (("--open",), {"action": "store_true", "help": "open it in the browser"}))
     connect_id = (("request_id",), {"help": "the request in the passbook://agent link the app's Connect page opened"})
     _agent("connect-info", "which app is asking to connect with the PassBook plugin", connect_id,
            (("--relay",), {"default": ""}))

@@ -489,6 +489,24 @@ def invite(*, keys: Any = "all", relay: str = "", root: Path | None = None, open
 # keeps the pairing, so every chat in it is this one agent.
 
 
+# Where an app adds the plugin. Claude's page takes the name and address in its link and shows them for a yes
+# (claude.com/docs/connectors/building/directory-vs-custom); ChatGPT has no such link, so its address is pasted.
+APP_PAGES = {
+    "claude": "https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=PassBook&connectorUrl={address}",
+    "chatgpt": "https://chatgpt.com/plugins",
+}
+
+
+def app_page(app: str) -> dict[str, Any]:
+    """The page where this app adds PassBook, and the address it is given there."""
+    if app not in APP_PAGES:
+        raise AgentError("PassBook does not know that app.", "bad-request")
+    import passbook_join
+    address = passbook_join.relay_url("").rstrip("/") + "/mcp"     # the relay this machine uses, which may be its owner's
+    return {"ok": True, "app": app, "address": address,
+            "url": APP_PAGES[app].format(address=urllib.parse.quote(address, safe=""))}
+
+
 def _connect_call(request_id: str, relay: str, method: str, body: Mapping[str, Any] | None, root: Path | None,
                   opener) -> tuple[str, dict[str, Any]]:
     """One call about a plugin's request, only ever to a relay this machine already trusts."""

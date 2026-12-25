@@ -6,9 +6,9 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ### Connect an app once, for every chat
 
-- **PassBook is a plugin for Claude, ChatGPT, Codex and other apps.** Press Connect in the app. A page opens PassBook,
-  you pick the keys, tap the number the page shows, and use Touch ID. Every chat on that account can then ask to use your
-  keys, and none of them pairs again.
+- **PassBook is a plugin for Claude, ChatGPT, Codex and other apps.** Press Add agent and choose Claude. It opens with
+  PassBook's name and address filled in: add it, press Connect, tap the number, and use Touch ID. Every chat on that
+  account can then ask to use your keys, and none of them pairs again. ChatGPT works the same, with an address to paste.
 - **Asking is unchanged.** Agents see the names of your keys, never the keys, and requests come up on the same card.
 - **PassBook says who is asking by where the answer goes**, not by the name an app gives itself, and warns you about a
   site it does not know.

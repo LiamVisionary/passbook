@@ -865,7 +865,9 @@ export const PLUGIN_TOOLS = TOOLS.filter(tool => PLUGIN_TITLES[tool.name]).map(t
   const [title, readOnly, destructive] = PLUGIN_TITLES[tool.name];
   const description = tool.name === "pair" ? "Only when the user pastes a message from PassBook with a pba1. code in it, such as "
     + "one that shares a single key. You are connected to PassBook already and do not need this to use their keys. If it "
-    + "returns a number, show it to the user, ask them to tap it in PassBook, then call pair_status." : tool.description;
+    + "returns a number, show it to the user, ask them to tap it in PassBook, then call pair_status."
+    : tool.name === "pair_status" ? "Whether this account is connected to PassBook, and how many keys it may ask for. It is connected "
+      + "already: no chat has to pair. Only needed after pair, or when a call says the connection ended." : tool.description;
   return { ...tool, title, description, annotations: { title, readOnlyHint: readOnly, destructiveHint: destructive,
     idempotentHint: readOnly, openWorldHint: tool.name === "credential_use" } };
 });
@@ -881,6 +883,9 @@ export const PLUGIN_INSTRUCTIONS = (
   + "Requests and their answers pass through PassBook's relay, which can read them, but never one of the user's keys."
 );
 
+/** As many key names as the plugin's pair_status gives by name; above it, how many there are. */
+const FEW_KEYS = 20;
+
 const waitArg = (value: unknown, fallback: number) => Number(value) || fallback;
 
 async function tool(ctx: Context, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -888,7 +893,13 @@ async function tool(ctx: Context, name: string, args: Record<string, unknown>): 
     const state = await identity(ctx);
     return pair(ctx, String(args.code || ""), String(args.name || state.client || ""));
   }
-  if (name === "pair_status") return wait(ctx, waitArg(args.wait_seconds, 60));
+  if (name === "pair_status") {
+    const answer = await wait(ctx, waitArg(args.wait_seconds, 60));
+    // An account may ask for hundreds of keys, and every chat would be handed all their names for asking if it is connected.
+    if (!ctx.plugin || !Array.isArray(answer.keys) || answer.keys.length <= FEW_KEYS) return answer;
+    const { keys, ...rest } = answer;
+    return { ...rest, keyCount: (keys as unknown[]).length, say: rest.say ?? "Call list_credentials, with a search, for their names." };
+  }
   if (name === "list_credentials") {
     const search = String(args.search || "").trim();
     return send(ctx, { kind: "list", ...(search ? { search } : {}) }, 60);

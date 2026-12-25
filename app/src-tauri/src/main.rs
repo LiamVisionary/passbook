@@ -1235,6 +1235,18 @@ fn agent_invite(keys: Vec<String>) -> Result<Value, String> {
     agent_json(&["agent", "invite", "--keys", chosen.as_str(), "--json"], "")
 }
 
+/// Where Claude or ChatGPT adds PassBook, opened in the browser if asked. The command line holds the addresses, so the
+/// page here can open these two and nothing else.
+#[tauri::command(async)]
+fn agent_app(app: String, open: bool) -> Result<Value, String> {
+    if app != "claude" && app != "chatgpt" {
+        return Err("Which app?".into());
+    }
+    let mut args = vec!["agent", "app", app.as_str(), "--json"];
+    if open { args.push("--open"); }
+    agent_json(&args, "")
+}
+
 /// The PassBook plugin's request to connect, if a link just brought one: which app, and where its answer goes.
 #[tauri::command(async)]
 fn pending_agent_connect() -> Result<Option<Value>, String> { plugin::take() }
@@ -5550,7 +5562,7 @@ fn main() {
             account_set, account_lookup,
             update_state, update_install, set_automatic_updates,
             link_choices, link_invite, link_complete, link_cancel, link_refresh,
-            agent_invite, pending_agent_connect, agent_connect, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
+            agent_invite, agent_app, pending_agent_connect, agent_connect, agent_invite_status, agent_check, agent_decline, agent_cancel, agent_approve, agent_approve_password,
             agent_share, agent_share_password, agent_share_status, agent_share_cancel,
             agent_list, agent_end,
             plan_status, plan_subscribe, plan_cancel, plan_resume, plan_seats, plan_billing,

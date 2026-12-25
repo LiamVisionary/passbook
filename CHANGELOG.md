@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.103] — 2026-12-26
+
 ### Sign a transaction an agent proposes, without giving it the key
 
 - **A paired agent can propose one transaction on Base** for a key that is a wallet's private key. PassBook tries it on the

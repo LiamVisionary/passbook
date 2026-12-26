@@ -4,6 +4,16 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### The plugin stops asking in the app every time
+
+- **"Always allow" in Claude now works for everyday calls.** Claude keeps checking a tool that is marked destructive, whatever
+  you set, and the plugin had one tool for every request, so it had to be marked. `credential_use` now reads, asks and
+  creates, without that mark. A request that changes or deletes something goes through the new `credential_change`, which
+  has it. The relay looks at each request and sends nothing when it came through the wrong one.
+- **Pairing again keeps your longer answers.** A chat with the plugin that was also given a pasted message renamed the
+  account's connection, and every "1 week" given before it was lost. A connection now keeps its name.
+- PassBook's own card is unchanged: it asks once for a key, and not again for as long as you chose.
+
 ### An update is installed at the first quiet moment, not at a lucky one
 
 - **Automatic updates no longer wait for a coincidence.** PassBook replaces itself only while nothing is using it,

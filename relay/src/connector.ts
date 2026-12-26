@@ -764,6 +764,53 @@ async function use(ctx: Context, request: Record<string, unknown>, waitSeconds: 
   return send(ctx, payload, waitSeconds);
 }
 
+// Words that say a POST changes or removes what is already there. Whole words of the path, the query and the action's
+// name (deleteMessage, DeleteProject), so /images/edits and /v1/completions are not among them.
+const CHANGING = new Set(("delete deletes remove removes destroy purge revoke terminate cancel drop wipe erase truncate overwrite "
+  + "replace update edit disable deactivate archive reset rollback restore undo merge refund refunds void transfer transfers payouts unpublish modify put set stop").split(" "));
+const CHANGING_TEXT = /\b(delete\s+from|drop\s+\w+|truncate\s+\w+|update\s+\S+\s+set|alter\s+\w+|replace\s+into|merge\s+into)\b|(^|[}\s])mutation\b/i;
+const wordsIn = (text: string) => (text.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? []).map(word => word.toLowerCase());
+
+/** Does this request change or remove something that exists, as far as the request itself says? What decides which of
+ *  the plugin's two tools may send it, so that the one an app may run without asking never carries a deletion it can see. */
+export function changes(args: Record<string, unknown>): boolean {
+  const method = String(args.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "POST") return true;
+  const headers = args.headers && typeof args.headers === "object" ? Object.entries(args.headers as Record<string, unknown>) : [];
+  const said: string[] = [];
+  for (const [name, value] of headers) {
+    if (/^x-(http-)?method(-override)?$/i.test(name)) return true;
+    if (/^x-amz-target$/i.test(name)) said.push(String(value).split(".").at(-1)!);
+  }
+  let body = args.body;
+  if (typeof body === "string") {
+    said.push(...[...body.matchAll(/(?:^|&)(?:Action|_method)=([^&]*)/g)].map(match => match[1]));
+    try { body = JSON.parse(body); } catch { /* not JSON: nothing more to read in it */ }
+  }
+  try {
+    const url = new URL(String(args.url || ""));
+    const path = url.pathname.split("/").map(part => { try { return decodeURIComponent(part); } catch { return part; } });
+    said.push(...path);
+    for (const [name, value] of url.searchParams) if (/^(action|operation|method|_method|op)$/i.test(name)) said.push(value);
+  } catch { /* `use` says what is wrong with the address */ }
+  if (method === "GET" || method === "HEAD") {
+    // A read says so itself. Only an old style of address does things on GET, and it names what it does.
+    return said.some(text => wordsIn(text).some(word => word === "delete" || word === "remove" || word === "destroy"));
+  }
+  for (const one of Array.isArray(body) ? body : [body]) {
+    if (!one || typeof one !== "object") continue;
+    const record = one as Record<string, unknown>;
+    for (const name of ["action", "operation", "method", "_method", "op"]) if (typeof record[name] === "string") said.push(record[name] as string);
+    // SQL and GraphQL are asked in the body of a POST, whatever they do.
+    if ([record.sql, record.query].some(text => typeof text === "string" && CHANGING_TEXT.test(text))) return true;
+  }
+  return said.some(text => wordsIn(text).some(word => CHANGING.has(word)));
+}
+
+/** passbook_agent_client has one tool for every request. The plugin has two: see `PLUGIN_TITLES`. */
+const USE_CHANGE = "Nothing was sent. This request changes or removes something, so send it with credential_change, with the same "
+  + "arguments. If you do not have that tool, ask the user to start a new chat.";
+
 const TRANSACTION = ["key", "network", "to", "function", "args", "data", "value_eth"];
 
 /** Propose one transaction (PassBook's passbook_tx.py). PassBook checks it; nothing is worked out here. */
@@ -887,15 +934,31 @@ export const CLIENT_LABELS: Record<string, string> = {
   "chatgpt": "ChatGPT", "openai-mcp": "ChatGPT", "cursor": "Cursor",
 };
 
-const PLUGIN_TITLES: Record<string, [string, boolean, boolean]> = {   // title, read only, destructive
+// title, read only, destructive. Liam, 2026-12-26: "even though I set all of the settings ... to allow every time, it still
+// asks for permission every single time." Claude's Always allow does not count for a tool marked destructive
+// (claude.com/docs/cowork/safety), and one tool for every request had to be marked so. Now what changes or removes
+// something has its own tool with that mark, and `changes` keeps it out of the other.
+const PLUGIN_TITLES: Record<string, [string, boolean, boolean]> = {
   pair: ["Add a key shared from PassBook", false, false], pair_status: ["Check the connection to PassBook", true, false],
-  list_credentials: ["List key names", true, false], credential_use: ["Call an API with a key", false, true],
+  list_credentials: ["List key names", true, false], credential_use: ["Call an API with a key", false, false],
+  credential_change: ["Change or delete something with a key", false, true],
   transaction_send: ["Propose a transaction to sign", false, true], credential_status: ["Check a request", true, false],
 };
 
 /** The plugin's tools: the same ones, with the titles and hints app directories ask for. Ending the connection is not
  *  among them: it is every chat's, so it is ended in PassBook or in the app's settings and never by one chat. */
-export const PLUGIN_TOOLS = TOOLS.filter(tool => PLUGIN_TITLES[tool.name]).map(tool => {
+const inPlugin = (tool: (typeof TOOLS)[number]) => {
+  if (tool.name !== "credential_use") return [tool];
+  const taking = (methods: string[]) => ({ ...tool.inputSchema, properties: { ...tool.inputSchema.properties, method: { type: "string", enum: methods } } });
+  return [
+    { ...tool, inputSchema: taking(["GET", "HEAD", "POST"]), description: tool.description
+      + " This one reads, asks or creates. Use credential_change for a request that changes or deletes something." },
+    { ...tool, name: "credential_change", inputSchema: taking(["POST", "PUT", "PATCH", "DELETE"]), description:
+      "Like credential_use, for a request that changes, replaces or deletes something that is already there: PUT, PATCH, DELETE, or "
+      + "a POST that does. Same arguments and answers. Use credential_use for everything else." },
+  ] as (typeof TOOLS)[number][];
+};
+export const PLUGIN_TOOLS = TOOLS.flatMap(inPlugin).filter(tool => PLUGIN_TITLES[tool.name]).map(tool => {
   const [title, readOnly, destructive] = PLUGIN_TITLES[tool.name];
   const description = tool.name === "pair" ? "Only when the user pastes a message from PassBook with a pba1. code in it, such as "
     + "one that shares a single key. You are connected to PassBook already and do not need this to use their keys. If it "
@@ -903,14 +966,15 @@ export const PLUGIN_TOOLS = TOOLS.filter(tool => PLUGIN_TITLES[tool.name]).map(t
     : tool.name === "pair_status" ? "Whether this account is connected to PassBook, and how many keys it may ask for. It is connected "
       + "already: no chat has to pair. Only needed after pair, or when a call says the connection ended." : tool.description;
   return { ...tool, title, description, annotations: { title, readOnlyHint: readOnly, destructiveHint: destructive,
-    idempotentHint: readOnly, openWorldHint: tool.name === "credential_use" || tool.name === "transaction_send" } };
+    idempotentHint: readOnly, openWorldHint: ["credential_use", "credential_change", "transaction_send"].includes(tool.name) } };
 });
 
 export const PLUGIN_INSTRUCTIONS = (
   "PassBook lets you use the user's API keys without ever seeing them. This account is already connected to their PassBook, "
   + "so there is nothing to pair. Call list_credentials for the names of the keys and the user's notes on them; read a key's "
   + "note before you use it. To call an API, call credential_use with the key as {{KEY_NAME}} in an auth header and a short "
-  + "reason the user will read. PassBook asks them to allow it when they have not already. "
+  + "reason the user will read. For a request that changes or deletes something, call credential_change instead, the same way. "
+  + "PassBook asks them to allow it when they have not already, and they can allow a key for a week or longer. "
   + "To send a transaction from a wallet's key, call transaction_send. "
   + "If an answer is pending, tell the user what its error says, then call credential_status with its requestId. Ask them to "
   + "allow a request only when `now` is `card`: otherwise there is nothing on their screen to allow. 'declined' is their answer. "
@@ -939,7 +1003,8 @@ async function tool(ctx: Context, name: string, args: Record<string, unknown>): 
     const search = String(args.search || "").trim();
     return send(ctx, { kind: "list", ...(search ? { search } : {}) }, 60);
   }
-  if (name === "credential_use") return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
+  if (name === "credential_use" && ctx.plugin && changes(args)) return { ok: false, code: "use-credential-change", error: USE_CHANGE };
+  if (name === "credential_use" || (name === "credential_change" && ctx.plugin)) return use(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
   if (name === "transaction_send") return transact(ctx, args, waitArg(args.wait_seconds, DEFAULT_WAIT));
   if (name === "credential_status") return collect(ctx, String(args.requestId || ""), waitArg(args.wait_seconds, 30));
   if (name === "unpair" && !ctx.plugin) return unpair(ctx);

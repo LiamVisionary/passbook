@@ -192,6 +192,10 @@ def test_an_account_connects_once_and_the_number_is_the_same_handshake(world):
     for tool in tools.values():
         assert tool["title"] and all(isinstance(tool["annotations"][hint], bool)
                                      for hint in ("readOnlyHint", "destructiveHint", "openWorldHint"))
+    # Claude's "Always allow" does not count for a tool marked destructive: the one for everyday calls must not be.
+    marked = {name: tool["annotations"]["destructiveHint"] for name, tool in tools.items()}
+    assert [name for name, yes in marked.items() if yes] == ["credential_change", "transaction_send"]
+    assert tools["credential_use"]["inputSchema"]["properties"]["method"]["enum"] == ["GET", "HEAD", "POST"]
     assert app.rpc("tools/call", {"name": "unpair", "arguments": {}})[1]["error"]["code"] == -32602
     assert [row["name"] for row in pa.agents()] == ["Claude"], "the owner sees one agent, not one for each chat"
 
@@ -378,3 +382,67 @@ def test_a_transaction_proposed_in_a_chat_is_signed_here_and_the_app_gets_only_t
     assert cards[0]["kind"] == "transact" and "Mint one for a friend" in json.dumps(cards[0])
     told = json.dumps([first, second])
     assert KEY[2:] not in told and not any(raw[2:] in told for raw in network.sent), "neither the key nor a signed copy"
+
+
+from test_passbook_integrations import calls  # noqa: E402,F401
+
+
+def test_one_answer_for_a_week_covers_every_chat_and_outlives_pairing_again(world, calls):  # noqa: F811
+    """Liam, 2026-12-26: "it still asks for permission every single time ... so that I can give them 1 week permission or
+    longer". That night a chat with the plugin was handed the pasted message as well: it paired the plugin's own
+    connection again as "Claude Code", and the weeks given to "Claude" covered nothing any more."""
+    import passbook_broker as broker
+    from test_passbook_integrations import Installation
+    host = Installation(Path(os.environ["HIVE_HOME"]))
+    assert host.connect(workspace="main")["ok"]
+    assert host.call("service-write", {"values": {"API_KEY": "synthetic-test-key"}})["ok"]
+    for held in (broker._PENDING, broker._LATE_PASSES, broker._OPERATION_REVIEWS):
+        held.clear()
+    app = _connected(world)
+    stop, cards = threading.Event(), []
+
+    def service():
+        while not stop.is_set():
+            pa.collect()
+            for card in broker.pending():
+                cards.append(card)
+                broker.resolve(card["id"], approve=True, remember="7d", answerer=None)
+            stop.wait(0.05)
+    serving = threading.Thread(target=service, daemon=True)
+    serving.start()
+
+    def chat(tool: str, method: str, path: str) -> dict:
+        app.rpc("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-ai"}})
+        said = app.tool(tool, url=f"https://service.example{path}", method=method, reason=f"{method} {path}",
+                        headers={"Authorization": "Bearer {{API_KEY}}"}, wait_seconds=20)
+        for _ in range(5):
+            if said.get("state") != "pending":
+                break
+            said = app.tool("credential_status", requestId=said["requestId"], wait_seconds=10)
+        return said
+    try:
+        answers = [chat("credential_use", "GET", "/account"), chat("credential_use", "GET", "/other/place"),
+                   chat("credential_use", "POST", "/reports"), chat("credential_change", "DELETE", "/reports/1")]
+        sent = len(calls)
+        refused = [chat("credential_use", "DELETE", "/reports/2"), chat("credential_use", "POST", "/reports/delete")]
+        assert len(calls) == sent, "a deletion never leaves through the tool that may run without asking"
+
+        made = pa.invite()
+        out: dict = {}
+        pairing = threading.Thread(target=lambda: out.update(app.rpc("tools/call", {
+            "name": "pair", "arguments": {"code": made["code"], "name": "Claude Code"}})[1]["result"]["structuredContent"]))
+        pairing.start()
+        assert _poll_owner(made["inviteId"], {"matching"})["agentName"] == "Claude Code"
+        pairing.join(40)
+        pa.approve(made["inviteId"], out["number"])
+        assert app.tool("pair_status", wait_seconds=20)["state"] == "connected"
+        answers.append(chat("credential_use", "GET", "/account/again"))
+    finally:
+        stop.set()
+        serving.join(5)
+        for held in (broker._PENDING, broker._LATE_PASSES, broker._OPERATION_REVIEWS):
+            held.clear()
+    assert all(said.get("ok") for said in answers), answers
+    assert [said["code"] for said in refused] == ["use-credential-change"] * 2
+    assert len(cards) == 1, [(card["agent"], card["reason"]) for card in cards]
+    assert [row["name"] for row in pa.agents()] == ["Claude"]

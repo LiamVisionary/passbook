@@ -25,11 +25,16 @@ and there is no code to ask for. If the tools say you are not connected, ask the
    - Anthropic: `{"x-api-key": "{{ANTHROPIC_API_KEY}}", "anthropic-version": "2023-06-01"}`
    - AWS takes a signature, not the key. When that PassBook can sign, `list_credentials` has an `aws` field that says how
      to ask. If it is not there, the user needs to update PassBook: do not put an AWS secret in a header.
+   For a request that changes, replaces or deletes something that is already there, call `credential_change` instead, with
+   the same arguments. `credential_use` sends such a request nowhere and says so.
 3. If the answer is `pending`, tell the user what its `error` says, then call `credential_status` with the `requestId`.
    Ask them to allow it only when `now` is `card`. With any other `now` there is nothing on their screen to allow.
 
 A `{{KEY}}` never goes in the URL. If the user pastes a message that shares one key (it has a code starting `pba1.`), call
 `pair` with that code and carry on.
+
+The user can allow a key once, or for a week, a month or until they end it. After that PassBook does not ask again about
+that key. Do not ask them to allow something they have allowed already.
 
 ## Sending a transaction
 

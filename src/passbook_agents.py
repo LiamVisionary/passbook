@@ -699,7 +699,11 @@ def _connect(invite_id: str, record: Mapping[str, Any], root: Path | None, opene
             shares = [held for held in shares if held["key"] != share["key"]] + [dict(share)]
             agent["keys"] = []
             if before:
-                agent.update({name: before[name] for name in ("name", "keys", "pairedAt", "lastUsed") if name in before})
+                agent.update({name: before[name] for name in ("keys", "pairedAt", "lastUsed") if name in before})
+        if before:
+            # The same agent, whatever it calls itself this time. What its owner allowed it for a week or a month is kept
+            # under this name (`paired_name`), and a chat that pasted a message into the plugin renamed it and lost it all.
+            agent["name"] = before.get("name") or agent["name"]
         if shares:
             agent["shares"] = shares
         state["agents"][did] = agent

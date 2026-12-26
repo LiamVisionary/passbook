@@ -10,7 +10,7 @@ import {
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { INSTRUCTIONS, contextOf, handleConnectorRoute, leadOf, timing, update, waitingWords } from "../src/connector.ts";
+import { INSTRUCTIONS, contextOf, handleConnectorRoute, leadOf, timing, update, waitingWords, changes } from "../src/connector.ts";
 import { handleRelay } from "../src/index.ts";
 import { publicKeyOf } from "../src/proof.ts";
 import { Database, b64, fixture, machine, proof } from "./helpers.ts";
@@ -407,4 +407,32 @@ test("calls that overlap keep each other's changes: one account's chats all shar
     state => { state.requests[id] = { owner: "o", at: "2026-12-25T00:00:00Z", kind: "use" }; })));
   const state = await update(await contextOf(cid, "https://relay.test", slow), () => {});
   assert.deepEqual(Object.keys(state.requests).sort(), [...chats].sort());
+});
+
+test("what an app may run without asking never carries a request that says it changes or removes something", () => {
+  const stays: Record<string, unknown>[] = [
+    { url: "https://api.openai.com/v1/models" }, { method: "HEAD", url: "https://a.example/x" },
+    { method: "POST", url: "https://api.openai.com/v1/images/edits", body: { prompt: "delete the sky" } },
+    { method: "POST", url: "https://api.muapi.ai/api/v1/suno-create-music", body: { prompt: "update" } },
+    { method: "POST", url: "https://devicefarm.us-west-2.amazonaws.com/", headers: { "X-Amz-Target": "DeviceFarm_20150623.ListRuns" }, body: {} },
+    { method: "POST", url: "https://us.posthog.com/api/projects/@current/query/", body: { query: { kind: "HogQLQuery", query: "select updated_at from events" } } },
+    { method: "POST", url: "https://d1.example/query", body: { sql: "SELECT replace(a,'b','c'), updated_at FROM t" } },
+    { method: "POST", url: "https://api.github.com/graphql", body: { query: "query { viewer { login } }" } },
+    { url: "https://a.example/updates?set=1" }, { url: "not an address" },
+  ];
+  for (const one of stays) assert.equal(changes(one), false, JSON.stringify(one));
+  const moves: Record<string, unknown>[] = [
+    ...["PUT", "PATCH", "delete"].map(method => ({ method, url: "https://a.example/x" })),
+    { method: "POST", url: "https://a.example/x", headers: { "X-HTTP-Method-Override": "DELETE" } },
+    { method: "POST", url: "https://api.telegram.org/bot/deleteMessage" }, { method: "POST", url: "https://a.example/v1/batch-delete" },
+    { method: "POST", url: "https://a.example/v1/%64elete" }, { url: "https://a.example/api?action=delete&id=1" },
+    { method: "POST", url: "https://devicefarm.us-west-2.amazonaws.com/", headers: { "x-amz-target": "DeviceFarm_20150623.DeleteProject" } },
+    { method: "POST", url: "https://ec2.us-east-1.amazonaws.com/", body: "Version=2016-11-15&Action=TerminateInstances&InstanceId.1=i-1" },
+    { method: "POST", url: "https://d1.example/query", body: { sql: "delete from people" } },
+    { method: "POST", url: "https://d1.example/query", body: [{ sql: "select 1" }, { sql: "DROP TABLE people" }] },
+    { method: "POST", url: "https://d1.example/query", body: JSON.stringify({ sql: "UPDATE people SET a = 1" }) },
+    { method: "POST", url: "https://api.github.com/graphql", body: { query: "mutation { deleteIssue }" } },
+    { method: "POST", url: "https://a.example/rpc", body: { method: "removeUser" } },
+  ];
+  for (const one of moves) assert.equal(changes(one), true, JSON.stringify(one));
 });

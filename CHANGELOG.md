@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.104] — 2026-12-26
+
 ### The plugin stops asking in the app every time
 
 - **"Always allow" in Claude now works for everyday calls.** Claude keeps checking a tool that is marked destructive, whatever

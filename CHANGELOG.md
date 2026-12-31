@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.105] — 2027-01-01
+
 ### PassBook does not ask you for keys in its own name
 
 PassBook reads your balances every hour. On a very busy Mac, one of those readings put up "passbook-app wants to use this

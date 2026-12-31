@@ -4,6 +4,8 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+## [1.10.106] — 2027-01-01
+
 ### On Windows and Linux too, PassBook does not ask you for its own work
 
 macOS tells PassBook which programs its signed app started. Windows and Linux do not, so with a connected app the window's

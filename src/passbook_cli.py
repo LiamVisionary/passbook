@@ -10201,6 +10201,9 @@ def cmd_phone(args: argparse.Namespace) -> int:
         return 1
 
 
+PING_REASON = "tell your phone a request is waiting"
+
+
 def _phone_ping() -> int:
     """Tell the owner's Telegram bot a request is waiting. Run by the broker; silent, and never an error.
 
@@ -10214,7 +10217,7 @@ def _phone_ping() -> int:
         url = passbook_phone.page_url()
         if not record["on"] or not url or record["key"] not in set(passbook.key_names()):
             return 0
-        reason = "tell your phone a request is waiting"
+        reason = PING_REASON
         got = _balance_values("passbook-phone", [record["key"]], reason)
         if isinstance(got, int):
             return 0

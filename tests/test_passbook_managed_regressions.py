@@ -236,6 +236,30 @@ def test_passbook_own_app_reads_a_managed_key_without_a_card_and_an_agent_is_sti
     assert owner.asked[-1] == ["MANAGED_ONLY"] and not agent["granted"], "an agent is asked wherever it runs"
 
 
+@pytest.mark.parametrize("operation", ["request", "spawn"])
+def test_a_busy_mac_cannot_make_passbook_ask_about_one_of_its_own_keys(
+        root, inherited_managed_main, owner, monkeypatch, operation):
+    """2027-01-01: the process list took 51 seconds for one key of 47, came back empty, and PassBook put up
+    "passbook-app wants to use this key" for that one. Who is asking is settled once for a request."""
+    import passbook_lineage
+    import passbook_peer
+    app_pid, cli_pid, looked = 4242, 4343, []
+
+    def table():
+        looked.append(1)
+        return {cli_pid: app_pid, app_pid: 1} if len(looked) == 1 else {}  # every later look runs out of time
+
+    monkeypatch.setattr(passbook_lineage, "table", table)
+    monkeypatch.setattr(passbook_peer, "satisfies",
+                        lambda pid, requirement: pid == app_pid if requirement == passbook_peer.PASSBOOK_APP else False)
+    monkeypatch.setattr(broker, "_managed_owned_names", lambda workspace, root: {"MANAGED_ONLY", "LOCAL_ONLY"})
+    result = broker._handle({"op": operation, "workspace": "legacy", "app": "passbook-app",
+                             "reason": "read service balances", "keys": ["MANAGED_ONLY", "LOCAL_ONLY"],
+                             "command": [sys.executable, "-c", "pass"]}, root, caller={"pid": cli_pid})
+    assert owner.asked == [] and result["denied"] == []
+    assert len(looked) == 1, "one request is one process: it is looked up once"
+
+
 @pytest.mark.parametrize("connected", [True, False])
 def test_what_the_signed_hivemindos_app_starts_is_linked_and_its_agents_are_still_asked(
         root, inherited_managed_main, owner, monkeypatch, connected):

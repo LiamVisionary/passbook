@@ -212,3 +212,155 @@ def test_the_requirements_name_the_program_not_only_who_signed_it():
         assert requirement.startswith('identifier "') and "certificate leaf[subject.OU]" in requirement
     source = (Path(__file__).resolve().parents[1] / "src/passbook_broker.py").read_text(encoding="utf-8")
     assert "PASSBOOK_TEAM_ID" not in source, "a team read from the environment is one the caller can choose"
+
+
+# ── PassBook's own work, and its name ──────────────────────────────────────
+
+
+@pytest.fixture
+def desk(machine, tmp_path, monkeypatch):
+    """A service of the signed app's own, a store with three keys, and an owner who says no to every card."""
+    monkeypatch.setenv("HIVE_HOME", str(tmp_path))
+    team = peer.requirement_for_team(peer.PASSBOOK_TEAM)
+    monkeypatch.setattr(peer, "satisfies", lambda pid, requirement: (
+        pid == os.getpid() if requirement == team else SIGNED.get(int(pid or 0)) == requirement))
+    (tmp_path / ".env").write_text("ASKED=synthetic-asked\nNEVER=synthetic-never\nBOUND=synthetic-bound\n")
+    policy = access.read_policy(tmp_path)
+    policy["apps"] = {"*": {"keys": {"ASKED": {"mode": "ask"}, "NEVER": {"mode": "never"}}}}
+    access.set_guard("BOUND", policy, commands=["wrangler deploy*"])
+    access.write_policy(policy, tmp_path)
+    cards: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(broker, "_queue", lambda app, keys, *a, **k: cards.append((app, sorted(keys))) or ("id", None))
+    monkeypatch.setattr(broker, "_await_decision", lambda request_id, event: "deny")
+
+    def ask(pid, op="request", **said):
+        return broker._handle(_as(pid, **{"op": op, "app": "passbook-app", "reason": "read service balances",
+                                          "workspace": "main", "command": [sys.executable, "-c", "pass"], **said}),
+                              tmp_path, caller={"pid": pid, "status": "verified"})
+    ask.cards = cards
+    return ask
+
+
+@pytest.mark.parametrize("operation", ["request", "spawn"])
+def test_passbook_never_asks_for_its_own_work_and_never_is_still_never(desk, operation):
+    """Liam, 2027-01-01: "passbook is the source, so it should just use it. It shouldn't be asking"."""
+    said = desk(101, operation, keys=["ASKED", "NEVER"])
+    assert desk.cards == [] and said["denied"] == ["NEVER"]
+    assert desk(101, "spawn", keys=["BOUND"])["denied"] == [] and desk.cards == [], "nor about its own command"
+
+
+def test_showing_a_key_in_the_window_is_not_passbooks_own_work(desk):
+    desk(101, "spawn", keys=["ASKED"], reason="ran passbook-app")
+    assert desk.cards == [("passbook-app", ["ASKED"])], "the card is where its owner proves who they are"
+
+
+def test_what_counts_as_own_work_is_what_the_command_line_says():
+    import inspect
+    import passbook_alerts
+    import passbook_cli as cli
+    import passbook_github
+    import passbook_oauth
+    named = {cli.BALANCES_REASON, cli.ACCOUNT_REASON, cli.STALE_REASON, cli.PING_REASON, passbook_alerts.REASON}
+    said = {inspect.getsource(cli._github_token): "use the GitHub connection",
+            inspect.getsource(passbook_github.broker_transport): "GitHub secrets",
+            inspect.getsource(passbook_oauth._client_secret): "client secret"}
+    assert all(f'"{reason}"' in source for source, reason in said.items())
+    assert broker.OWN_WORK == named | set(said.values())
+    assert 'reason=f"sign-in {' in inspect.getsource(passbook_oauth.token_values) and broker.OWN_WORK_ON == ("sign-in ",)
+
+
+@pytest.mark.parametrize("reason", ["send balance alerts", "use the GitHub connection", "client secret",
+                                    "sign-in google-work", "tell your phone a request is waiting"])
+def test_no_feature_of_passbooks_asks_for_the_key_it_was_given(desk, reason):
+    """Liam, 2027-01-01: "it should just work automatically. It shouldn't be asking itself for permission"."""
+    assert "ASKED" in desk(101, app="passbook-oauth", keys=["ASKED"], reason=reason)["granted"] and not desk.cards
+    desk(501, app="my-tool", keys=["ASKED"], reason=reason)
+    assert desk.cards == [("my-tool", ["ASKED"])], "the reason alone is only a claim"
+
+
+@pytest.mark.parametrize("reason", ["keep a linked machine current", "back up to the relay", "export to keys.pbk",
+                                    "push ASKED to the services that hold it"])
+def test_a_copy_that_leaves_passbook_still_follows_ask(desk, reason):
+    desk(101, app="passbook-link", keys=["ASKED"], reason=reason)
+    assert desk.cards == [("passbook-link", ["ASKED"])]
+
+
+def test_a_command_the_window_ran_is_not_passbook(desk):
+    """The window's Rotate runs the commands attached to a key's services, and an agent can attach one."""
+    assert desk(102, keys=["ASKED"])["why"] == {"ASKED": broker.BORROWED_NAME} and not desk.cards
+    desk(102, app="passbook-alerts", keys=["ASKED"])
+    assert desk.cards == [("passbook-alerts", ["ASKED"])]
+
+
+def test_the_services_own_jobs_are_passbook_while_they_run(desk, tmp_path, monkeypatch):
+    """The hourly reading for alerts and the phone's ping are started by the service, which the system starts, so
+    the app is not above them. A connected store asked for every key they read."""
+    slow = tmp_path / "passbook_cli.py"
+    slow.write_text("import sys\nsys.stdin.read()\nimport time\ntime.sleep(60)\n")
+    monkeypatch.setattr(broker, "__file__", str(tmp_path / "passbook_broker.py"))
+    monkeypatch.setenv("CLAUDECODE", "1")
+    child = broker._start_own(["balances", "--json", "--app", "passbook-alerts"], tmp_path)
+    try:
+        caller = {"pid": child.pid}
+        assert broker._linked_owner(caller, "main", tmp_path) == "PassBook"
+        for reason in ("read service balances", "tell your phone a request is waiting"):
+            said = desk(child.pid, app="passbook-alerts", keys=["ASKED", "NEVER"], reason=reason)
+            assert list(said["granted"]) == ["ASKED"] and said["denied"] == ["NEVER"] and not desk.cards
+    finally:
+        child.kill()
+        child.wait()
+    assert broker._linked_owner(caller, "main", tmp_path) == "", "its number means nothing once it has ended"
+
+
+@pytest.mark.parametrize("operation", ["request", "spawn", "proxy", "chat_offer"])
+@pytest.mark.parametrize("name", ["passbook-app", "PassBook", "PassBook.app", "Pass Book"])
+def test_nothing_else_can_put_up_a_card_in_passbooks_name(desk, operation, name):
+    """The same: "it's going to make people think that someone's trying to imitate the passbook"."""
+    for pid in (501, 600, 202):
+        said = desk(pid, operation, app=name, keys=["ASKED"], url="https://example.com/")
+        assert desk.cards == [] and said["denied"] == ["ASKED"] and not said.get("granted")
+        assert said["why"] == {"ASKED": broker.BORROWED_NAME}
+    said = desk(501, operation, app="tool", agent=name, keys=["ASKED"], url="https://example.com/")
+    assert desk.cards == [] and said["denied"] == ["ASKED"], "nor as an agent called PassBook"
+
+
+def test_a_streamed_run_in_passbooks_name_is_refused_too(desk, tmp_path):
+    import json
+    sent: list[dict] = []
+
+    class Line:
+        def sendall(self, raw):
+            sent.append(json.loads(raw))
+    broker._spawn_streaming({"op": "spawn", "stream": True, "app": "passbook-app", "keys": ["ASKED"],
+                             "command": ["true"]}, tmp_path, {"pid": 501}, Line())
+    assert [frame["t"] for frame in sent] == ["end"] and sent[0]["error"] == broker.BORROWED_NAME and not desk.cards
+
+
+def test_the_name_is_judged_only_where_it_can_be(desk, monkeypatch):
+    """Other names still ask; a child this service started keeps its name; a build of somebody else's asks as before."""
+    desk(501, app="my-tool", keys=["ASKED"])
+    assert desk.cards == [("my-tool", ["ASKED"])]
+    assert not broker._borrows_our_name({"app": "passbook-app"}, {"pid": 101})
+    monkeypatch.setattr(broker, "_placed", lambda payload: {"app": "my-tool", "keys": ["ASKED"]})
+    assert broker._borrows_our_name({"app": "passbook-app"}, {"pid": 501}), "started for somebody else"
+    monkeypatch.setattr(broker, "_placed", lambda payload: {"app": "passbook-app", "keys": ["ASKED"]})
+    assert not broker._borrows_our_name({"app": "passbook-app"}, {"pid": 501})
+    monkeypatch.setattr(broker, "_placed", lambda payload: None)
+    assert broker._borrows_our_name({"app": "passbook-app"}, {"pid": 501})
+    monkeypatch.setattr(peer, "satisfies", lambda pid, requirement: False)
+    assert not broker._borrows_our_name({"app": "passbook-app"}, {"pid": 501})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="asks the macOS kernel")
+def test_the_process_list_starts_no_program_on_a_mac_and_agrees_with_ps(monkeypatch):
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        listed = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+        ps = {int(line.split()[0]): int(line.split()[1]) for line in listed.splitlines()}
+        monkeypatch.setattr(lineage.subprocess, "run", lambda *a, **k: pytest.fail("started a program"))
+        found = lineage.table()
+        assert found[child.pid] == os.getpid() and found[os.getpid()] == os.getppid()
+        assert all(found[pid] == ps[pid] for pid in lineage.chain(os.getpid(), ps))
+    finally:
+        child.communicate(b"\n")

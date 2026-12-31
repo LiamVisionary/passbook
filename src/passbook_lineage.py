@@ -75,10 +75,51 @@ def peer_pid(connection: Any) -> int | None:
     return None
 
 
+# <sys/proc_info.h>: the short record of a process, which the kernel gives for anyone's process. Its first two
+# fields are the pid and the parent's pid.
+_PROC_PIDT_SHORTBSDINFO = 13
+_SHORTBSDINFO_BYTES = 64
+
+
+def _kernel_table() -> dict[int, int]:
+    """`table` straight from the macOS kernel, with no program started. {} where that cannot be asked."""
+    if sys.platform != "darwin":
+        return {}
+    try:
+        library = ctypes.CDLL("/usr/lib/libproc.dylib")
+        library.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        library.proc_listallpids.restype = ctypes.c_int
+        library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        library.proc_pidinfo.restype = ctypes.c_int
+        room = library.proc_listallpids(None, 0)
+        if room <= 0:
+            return {}
+        pids = (ctypes.c_int * (room + 256))()  # more may start between the two calls
+        count = library.proc_listallpids(pids, ctypes.sizeof(pids))
+        found: dict[int, int] = {}
+        record = ctypes.create_string_buffer(_SHORTBSDINFO_BYTES)
+        for pid in pids[:max(0, count)]:
+            if pid > 0 and library.proc_pidinfo(pid, _PROC_PIDT_SHORTBSDINFO, 0, record,
+                                                _SHORTBSDINFO_BYTES) == _SHORTBSDINFO_BYTES:
+                said, parent = struct.unpack_from("II", record)
+                found[int(said)] = int(parent)
+    except (OSError, AttributeError, ValueError, struct.error):
+        return {}
+    # A list without this very process in it is not a list to judge anybody by.
+    return found if os.getpid() in found else {}
+
+
 def table() -> dict[int, int]:
-    """Every process and its parent. Pids only: never arguments, never an environment."""
+    """Every process and its parent. Pids only: never arguments, never an environment.
+
+    On macOS the kernel is asked directly. `ps` was started for this until 2027-01-01, when one start of it took
+    51 seconds on a busy Mac: it ran out of its five, the table came back empty, and PassBook did not know its own
+    app from a stranger's.
+    """
     if os.name == "nt":
         return {}
+    if known := _kernel_table():
+        return known
     try:
         listed = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True,
                                 text=True, timeout=5, check=False).stdout

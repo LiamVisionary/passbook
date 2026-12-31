@@ -4,6 +4,24 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### PassBook does not ask you for keys in its own name
+
+PassBook reads your balances every hour. On a very busy Mac, one of those readings put up "passbook-app wants to use this
+key" for one key of 47, which looked like something pretending to be PassBook.
+
+- **Its own work never asks.** Balances and their alerts, looking up who owns a key, finding old copies of a replaced
+  key, telling your phone a request waits, your GitHub connection and your sign-ins use the keys they need. A key set to
+  "never", or kept to another app, workspace or project, is still left out.
+- **The hourly check for balance alerts, and the ping to your phone, are known as PassBook's too.** The background service
+  runs them, not the window, so with a connected app they would have asked for every key they read.
+- **A copy that leaves PassBook is unchanged.** Showing a key, an export, a backup, another computer or a service it is
+  pushed to still puts up a card when you set that key to "ask".
+- **Nothing else can ask as PassBook.** On a Mac, a program or agent that uses PassBook's name and was not started by the
+  signed app is refused with no card, and Activity records it as "not PassBook". A command attached to a key's services
+  is not PassBook either, even when the window runs it.
+- **The cause:** PassBook knows its own app by looking at which process started which. It ran `ps` for that, again for
+  every key, and one of those took 51 seconds and came back with nothing. It now asks macOS directly, once for a request.
+
 ## [1.10.104] — 2026-12-26
 
 ### The plugin stops asking in the app every time

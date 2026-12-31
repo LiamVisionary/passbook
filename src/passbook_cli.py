@@ -5482,6 +5482,9 @@ def cmd_oauth_refresh(args: argparse.Namespace) -> int:
         return 1
     try:
         grant = module.find_grant(args.id)
+        if os.environ.get("PASSBOOK_OWN_STEP") and not module.at_its_provider(grant):
+            # The service renews nobody's sign-in at an address that changed since it looked (passbook_broker._own_step).
+            return _fail(f"{args.id} does not renew at its provider's own address.")
         keys = module.grant_keys(grant)
         values = module.token_values(grant, app="passbook-cli")
         fresh = module.exchange_refresh(grant, values.get(keys["refresh_token"], ""))
@@ -11621,6 +11624,19 @@ def main(argv: list[str] | None = None) -> int:
                       f"machine's credentials ({names})", file=sys.stderr)
                 print("passbook: they read it at the start of a session; "
                       "`passbook brief remove` undoes it", file=sys.stderr)
+
+    # A feature of PassBook's own, where nothing can tell the window from any other program: the service does it.
+    if sys.platform != "darwin" and argv and argv[0] in ("balances", "account", "oauth", "github"):
+        try:
+            import passbook_broker
+
+            done = passbook_broker.own_step(argv)
+        except Exception:  # noqa: BLE001 - then it is done here, by the ordinary door
+            done = None
+        if done is not None:
+            sys.stdout.write(done["out"])
+            sys.stderr.write(done["err"])
+            return int(done["exit_code"])
 
     # Handled before dispatch, because `--version` has no subcommand and every
     # other path here requires one.

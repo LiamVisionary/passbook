@@ -4,6 +4,18 @@ All notable changes to PassBook are recorded here. Dates are ISO-8601.
 
 ## [Unreleased]
 
+### On Windows and Linux too, PassBook does not ask you for its own work
+
+macOS tells PassBook which programs its signed app started. Windows and Linux do not, so with a connected app the window's
+own balances, account lookups, sign-ins and GitHub pages put up a card for the keys they read.
+
+- **The background service now does that work itself** and hands the window the result. No key's value is in the answer,
+  and nobody is asked. Setting up balance alerts works the same way. An agent is asked as before.
+- **Only those features.** The service runs a short list of its own commands for this. Showing a key, an export, a backup
+  or a push is not on it.
+- **A card that says "PassBook" there says "(not verified)"**, since nothing on those systems can prove it.
+- **Only a Telegram bot's token is sent to Telegram.** Which key holds it is a setting, and any key named there was sent.
+
 ## [1.10.105] — 2027-01-01
 
 ### PassBook does not ask you for keys in its own name

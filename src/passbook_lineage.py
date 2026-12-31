@@ -50,7 +50,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
-__all__ = ["chain", "inside", "party", "peer_pid", "started_under", "table", "where_from"]
+__all__ = ["chain", "inside", "parent_of", "party", "peer_pid", "started_under", "table", "where_from"]
 
 # Far more than any real ancestry, and a stop for a table that loops.
 _MAX_DEPTH = 64
@@ -131,6 +131,39 @@ def table() -> dict[int, int]:
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             found[int(parts[0])] = int(parts[1])
     return found
+
+
+def parent_of(pid: int) -> int:
+    """The process that started `pid`, or 0 where that cannot be read. On Windows too, where `table` says nothing."""
+    if os.name != "nt":
+        return int(table().get(int(pid or 0), 0))
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("name", wintypes.WCHAR * 260)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for step in (kernel.Process32FirstW, kernel.Process32NextW):
+        step.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        step.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    listed = kernel.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if listed in (None, ctypes.c_void_p(-1).value):
+        return 0
+    try:
+        entry = Entry(size=ctypes.sizeof(Entry))
+        more = kernel.Process32FirstW(listed, ctypes.byref(entry))
+        while more:
+            if entry.pid == pid:
+                return int(entry.parent)
+            more = kernel.Process32NextW(listed, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(listed)
+    return 0
 
 
 def chain(pid: int, parents: Mapping[int, int]) -> list[int]:

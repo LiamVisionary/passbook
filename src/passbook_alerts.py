@@ -40,6 +40,7 @@ API = "https://api.telegram.org"
 MARKS = {"info": "ℹ️", "warning": "⚠️", "error": "\U0001f6a8", "recovery": "✅"}
 
 _CHAT = re.compile(r"^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$")
+_TOKEN = re.compile(r"^[0-9]{1,20}:[A-Za-z0-9_-]{20,128}\Z")
 _KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 
 
@@ -182,7 +183,12 @@ def settle(state: dict, cid: str, message: Mapping[str, Any], sent: bool, now: f
 
 def _call(token: str, method: str, payload: Mapping[str, Any] | None = None, *, timeout: float = 15.0) -> tuple[bool, Any]:
     """(ok, result or a plain reason). The reason never holds the token: nothing built from the address
-    or from an exception's own text is returned, only Telegram's description or a status."""
+    or from an exception's own text is returned, only Telegram's description or a status.
+
+    Only a bot's token goes into that address. Which key holds it is a setting anybody on this machine can change, and
+    any other key named there would have been sent to Telegram."""
+    if not _TOKEN.match(str(token or "")):
+        return False, "That key does not hold a Telegram bot token. Copy the whole token from @BotFather."
     request = urllib.request.Request(f"{API}/bot{token}/{method}", method="POST",
                                      data=json.dumps(payload or {}).encode("utf-8"),
                                      headers={"Content-Type": "application/json", "User-Agent": "passbook-alerts"})

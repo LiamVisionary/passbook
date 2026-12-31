@@ -223,6 +223,13 @@ def find_grant(grant_id: str, *, root: Path | None = None) -> dict[str, Any]:
     raise GrantError(f"No such sign-in: {grant_id}")
 
 
+def at_its_provider(grant: Mapping[str, Any]) -> bool:
+    """Whether this sign-in renews at an address PassBook knows for its providers. The address is kept in a file any
+    program here can write, and a renewal carries the sign-in's secrets."""
+    known = {str(entry.get("token_url") or "") for entry in PROVIDERS.values()} - {""}
+    return str(grant.get("token_url") or "") in known
+
+
 def add_grant(
     provider: str,
     label: str = "",

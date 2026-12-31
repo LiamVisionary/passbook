@@ -736,7 +736,7 @@ def _queue(app: str, keys: list[str], reason: str,
             "id": request_id, "app": app, "keys": sorted(keys), "reason": reason,
             "kind": kind,
             # The identity the service established for the request and its display name.
-            "agent": agent, "asker": access.agent_label(agent) if agent else app,
+            "agent": agent, "asker": _asker(app, agent),
             # Who signed the agent that asked, when its signature was checked: the card says so, so a borrowed
             # name ("Claude Code (not verified)") is the exception that stands out. Liam, 2026-12-18: "We need
             # to try to find a way to verify apps properly so that we have a much better sense of like what we
@@ -2700,31 +2700,145 @@ _OWN_CHILDREN: dict[int, subprocess.Popen] = {}
 _OWN_CHILDREN_LOCK = threading.Lock()
 
 
-def _start_own(words: Sequence[str], home: Path | None) -> subprocess.Popen:
+def _start_own(words: Sequence[str], home: Path | None, *, environ: Mapping[str, str] | None = None,
+               answering: bool = False) -> subprocess.Popen:
     """Run PassBook's own command line for this service's own work, and remember the process as ours (`_is_ours`).
 
     The service is started by the system, not by the app, so nothing above its children is the app: the hourly
     reading for balance alerts and the phone's ping were strangers, and asked for the keys they need. Held under the
-    lock until it is remembered, so its first request cannot arrive before that."""
-    env = access.without_agent_markers(os.environ)
+    lock until it is remembered, so its first request cannot arrive before that. `answering`: what it prints is kept."""
+    env = access.without_agent_markers(environ)
     if home is not None:
         env["HIVE_HOME"] = str(home)
     for inherited in ("PASSBOOK_GRANT", "PASSBOOK_REASON"):
         env.pop(inherited, None)
+    env[OWN_STEP_ENV] = "1"
+    kept = subprocess.PIPE if answering else subprocess.DEVNULL
+    if answering:
+        env["PYTHONIOENCODING"] = "utf-8"
+    quiet = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
     with _OWN_CHILDREN_LOCK:
         for pid in [pid for pid, child in _OWN_CHILDREN.items() if child.poll() is not None]:
             del _OWN_CHILDREN[pid]
         child = subprocess.Popen([sys.executable, str(Path(__file__).with_name("passbook_cli.py")), *words], env=env,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdin=subprocess.DEVNULL, stdout=kept, stderr=kept, **quiet)
         _OWN_CHILDREN[child.pid] = child
     return child
 
 
 def _is_own_child(caller: Mapping[str, Any] | None) -> bool:
     """Whether this service started the caller for its own work (`_start_own`), and it is still running."""
-    with _OWN_CHILDREN_LOCK:
-        child = _OWN_CHILDREN.get(int((caller or {}).get("pid") or 0))
-        return child is not None and child.poll() is None
+    pid = int((caller or {}).get("pid") or 0)
+
+    def running(number: int) -> bool:
+        with _OWN_CHILDREN_LOCK:
+            child = _OWN_CHILDREN.get(number)
+            return child is not None and child.poll() is None
+    if not pid or running(pid):
+        return bool(pid)
+    if os.name == "nt" and getattr(sys, "_base_executable", sys.executable) != sys.executable:
+        # The python.exe of a virtual environment on Windows is a starter: the interpreter is the process under it.
+        import passbook_lineage
+        return running(passbook_lineage.parent_of(pid))
+    return False
+
+
+# ── the window's own features, where nothing can say which program is the window ──
+#
+# macOS says which processes the signed app started. Windows and Linux do not, so the window's reading of balances was
+# a program asking for 46 keys, and got a card with PassBook's name on it. There the window asks for the RESULT, and
+# this service does the work in a process it starts itself (`_start_own`), which is its own and asks nobody.
+#
+# Anything running as the owner can ask for these too, since nothing can say that it is not the window. So each is
+# written out here, answers with no key's value, and sends a key only to the provider it belongs to. What an agent
+# says or is known to be still counts: an agent is refused, and asks for its keys like any agent.
+OWN_STEP_ENV = "PASSBOOK_OWN_STEP"  # set for the service's own processes, which do the work and hand it to nobody
+OWN_STEP_SECONDS = 600.0
+_OWN_STEP_SLOTS = threading.BoundedSemaphore(4)
+_WORD = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}"
+_NAMED = r"(?: --app [A-Za-z0-9][A-Za-z0-9._-]{0,63})?"
+_OWN_STEPS = tuple(re.compile(pattern) for pattern in (
+    rf"balances(?: list {_WORD})?(?: --fresh)? --json{_NAMED}",
+    rf"balances known {_WORD} (?:[0-9]{{1,12}}(?:\.[0-9]{{1,6}})?|clear){_NAMED}",
+    rf"balances alerts (?:on|test|chats) --json{_NAMED}(?: --key [A-Z][A-Z0-9_]{{0,127}})?(?: --chat=[@A-Za-z0-9_-]{{1,40}})?",
+    rf"account lookup [A-Z][A-Z0-9_]{{0,127}}(?: --fresh)? --json{_NAMED}",
+    r"oauth --json", rf"oauth refresh {_WORD}",
+    r"github targets --json", rf"github environments {_REPO} --json",
+    rf"github check(?: [A-Za-z_][A-Za-z0-9_]{{0,127}}){{1,200}}(?: --repo {_REPO}| --org {_WORD})(?: --env {_WORD})?"
+    r"(?: --visibility (?:private|all))? --json"))
+
+
+def is_own_step(words: Any) -> bool:
+    """Whether this command line is one the service may run for whoever asks. A word with a space in it never is."""
+    if not isinstance(words, (list, tuple)) or not all(isinstance(word, str) and word and not re.search(r"\s", word)
+                                                       for word in words):
+        return False
+    line = " ".join(words)
+    return len(line) < 20_000 and any(pattern.fullmatch(line) for pattern in _OWN_STEPS)
+
+
+def _renews_with_its_provider(identifier: str, root: Path | None) -> bool:
+    import passbook_oauth
+    try:
+        return passbook_oauth.at_its_provider(passbook_oauth.find_grant(identifier, root=root))
+    except passbook_oauth.GrantError:
+        return False
+
+
+def _own_step(payload: Mapping[str, Any], root: Path | None, caller: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Run one of the window's own features here and answer with what it printed. `code` "not-here" sends the caller
+    back to doing it itself, by the ordinary door."""
+    refused = {"ok": False, "code": "not-here"}
+    try:
+        import passbook_peer
+        if passbook_peer.satisfies(os.getpid(), passbook_peer.PASSBOOK_APP) is not None:
+            return refused  # the system can say who the window is, so nobody else is served as if they were
+    except ImportError:
+        pass
+    words = payload.get("words")
+    if _agent_of(payload) or _placed(payload) is not None or _is_own_child(caller) or not is_own_step(words):
+        return refused
+    words = list(words)
+    if words[:2] == ["oauth", "refresh"] and not _renews_with_its_provider(words[2], root):
+        return refused
+    try:
+        env = _workspace_environ(str(payload.get("workspace") or ""), root)
+    except ValueError:
+        return {"ok": False, "error": "invalid workspace"}
+    if env["HIVE_WORKSPACE"] != passbook.ROOT_WORKSPACE_ID and env["HIVE_WORKSPACE"] not in passbook.workspaces(env):
+        return {"ok": False, "error": "unknown workspace"}
+    project = str(payload.get("project") or "")
+    if project and passbook.project({passbook.PROJECT_ENV_VAR: project}) != project:
+        return {"ok": False, "error": "invalid project"}
+    env[passbook.PROJECT_ENV_VAR] = project
+    if not _OWN_STEP_SLOTS.acquire(timeout=60):
+        return refused
+    try:
+        child = _start_own(words, root, environ=env, answering=True)
+        try:
+            out, err = child.communicate(timeout=OWN_STEP_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            return {"ok": False, "error": "it took too long"}
+    except OSError:
+        return refused
+    finally:
+        _OWN_STEP_SLOTS.release()
+    out, err = (said.decode("utf-8", "replace").replace("\r\n", "\n") for said in (out, err))
+    return {"ok": True, "exit_code": child.returncode, "out": out, "err": err}
+
+
+def own_step(words: Sequence[str], *, root: Path | None = None) -> dict[str, Any] | None:
+    """Have the service do this command itself. None when it will not, or there is none: do it here instead."""
+    if sys.platform == "darwin" or os.environ.get(OWN_STEP_ENV) or os.environ.get("PASSBOOK_GRANT"):
+        return None
+    if not is_own_step(words) or _agent_here():
+        return None
+    answer = _ask({"op": "own_step", "words": list(words), "workspace": _here(root), "project": passbook.project()},
+                  root=root, timeout=OWN_STEP_SECONDS + 90.0)
+    return answer if answer and answer.get("ok") and "out" in answer else None
 
 
 def _is_ours(caller: Mapping[str, Any] | None) -> bool:
@@ -2833,6 +2947,21 @@ def _is_own_work(payload: Mapping[str, Any], caller: Mapping[str, Any] | None) -
 
 def _is_own_name(name: Any) -> bool:
     return re.sub(r"[^a-z0-9]", "", str(name or "").casefold()) in {"passbook", "passbookapp"}
+
+
+def _asker(app: str, agent: str) -> str:
+    """Who a card says is asking. PassBook's own name is refused where it can be checked (`_borrows_our_name`); where
+    it cannot, the card says that nobody checked it."""
+    if agent:
+        return access.agent_label(agent)
+    if _is_own_name(app):
+        try:
+            import passbook_peer
+            if passbook_peer.satisfies(os.getpid(), passbook_peer.PASSBOOK_APP) is None:
+                return f"{app} (not verified)"
+        except ImportError:
+            pass
+    return app
 
 
 BORROWED_NAME = "Only the PassBook app itself may ask as PassBook, and this request did not come from it."
@@ -3051,7 +3180,7 @@ def _chat_card(app: str, asked: list[str], reason: str, workspace: str, project:
                             "command_sha": command_sha, "transcript": transcript,
                             "tool_use_id": tool_use_id, "session": session,
                             "question": question, "created": now, "roots": list(roots), "reason": reason}
-    return {"ticket": ticket, "app": app, "asker": access.agent_label(agent) if agent else app,
+    return {"ticket": ticket, "app": app, "asker": _asker(app, agent),
             "keys": sorted(asked), "reason": reason,
             "workspace": workspace, "project": project, "choices": choices,
             # Longer spans the chat may offer: picked, they grant nothing there and raise Touch ID in PassBook.
@@ -3786,7 +3915,7 @@ def _chat_answered(payload: Mapping[str, Any], root: Path | None,
             _PENDING[request_id] = {
                 "id": request_id, "app": app, "keys": sorted(keys),
                 "reason": str(held.get("reason") or "asked in Claude Code's question card"),
-                "kind": "read", "agent": agent, "asker": access.agent_label(agent) if agent else app,
+                "kind": "read", "agent": agent, "asker": _asker(app, agent),
                 "account": "", "where": _where_of(caller), "picture": "", "agent_kind": "",
                 "workspace": workspace, "project": project, "_root": str(store_root(root)), "_waiters": 0,
                 "asked": access._stamp(access._now()), "decision": "", "event": threading.Event(),
@@ -5280,6 +5409,8 @@ def _handle(payload: Mapping[str, Any], root: Path | None = None,
         return {"ok": False, "error": "PassBook's own scan does not ask for keys"}
     if operation in {"request", "spawn", "proxy", "chat_offer"} and _borrows_our_name(payload, caller):
         return _refuse_borrowed_name(payload, root)
+    if operation == "own_step":
+        return _own_step(payload, root, caller)
     if operation == "agent_approve":
         return _agent_approve(payload, root, caller)
     if operation == "agent_share":
